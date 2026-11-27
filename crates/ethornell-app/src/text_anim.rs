@@ -1265,4 +1265,58 @@ mod tests {
         assert_eq!(runtime.tick(16), Some((7, "赤字".to_string())));
         assert_eq!(runtime.visible_style_spans()[0].end_char, 2);
     }
+
+    #[test]
+    fn version_text_font_commands_capture_actual_line_pitch() {
+        let input = "a<fs 40>b</fs>\nc<mxfs 60>d<2x>e</2x>";
+        let parsed = super::parse_message_markup_with_version(
+            input,
+            &mut RubyRegistry::default(),
+            None,
+            true,
+        );
+        let style = |i: usize| {
+            parsed
+                .style_spans
+                .iter()
+                .find(|s| s.start_char <= i && i < s.end_char)
+                .map(|s| s.style)
+                .unwrap_or_default()
+        };
+        let size = |i: usize| style(i).font_size.unwrap_or(20) as f32;
+        let params = crate::text_layout::LayoutParams {
+            x: 0.0,
+            y: 0.0,
+            size: 20.0,
+            bitmap_width: 1000.0,
+            spacing: 0.0,
+            pitch_percent: 20,
+            kinsoku: false,
+            kinsoku_margin: 10.0,
+            hanging_ignores_margin: true,
+            indent_brackets: false,
+        };
+        let (layout, heights) = crate::text_layout::layout_text_variable(
+            &parsed.text,
+            &params,
+            &|i, _| size(i) * 0.5 * (1 << style(i).width_power) as f32,
+            &size,
+            &parsed.line_metrics,
+            true,
+        );
+        assert_eq!(heights, [44, 64]);
+        assert_eq!(layout.lines, 2);
+        assert_eq!(layout.glyphs[0].y, 20.0);
+        assert_eq!(layout.glyphs[1].y, 0.0);
+        assert_eq!(style(5).width_power, 1);
+        assert!(style(5).bold);
+        let legacy = super::parse_message_markup_with_version(
+            input,
+            &mut RubyRegistry::default(),
+            None,
+            false,
+        );
+        assert!(legacy.style_spans.is_empty());
+        assert!(legacy.line_metrics.is_empty());
+    }
 }

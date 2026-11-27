@@ -340,7 +340,9 @@ impl Vm {
                 let bytes = self.pop_native_string_bytes()?;
                 let output = self.pop_ptr()?;
                 let text = encoding_rs::SHIFT_JIS.decode(&bytes).0.into_owned();
-                self.write_version_utf8(output, &text)?;
+                if output != 0 {
+                    self.write_version_utf8(output, &text)?;
+                }
                 Value::None
             }
             (0x81, 0x27) => {
