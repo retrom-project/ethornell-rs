@@ -147,35 +147,36 @@ pub fn composite_native_rgba(
     match classify_native_blend(selector) {
         NativeBlendPath::Additive => {
             for channel in 0..3 {
-                destination[channel] = (destination[channel] as f32
-                    + source[channel] as f32 * source_alpha)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                destination[channel] =
+                    (destination[channel] as f32 + source[channel] as f32 * source_alpha + 0.5)
+                        .min(255.0) as u8;
             }
         }
         NativeBlendPath::Subtractive => {
             for channel in 0..3 {
-                destination[channel] = (destination[channel] as f32
-                    - source[channel] as f32 * source_alpha)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                destination[channel] =
+                    ((destination[channel] as f32 - source[channel] as f32 * source_alpha).max(0.0)
+                        + 0.5)
+                        .min(255.0) as u8;
             }
         }
         NativeBlendPath::DefaultCopy | NativeBlendPath::Unrecovered(_) => {
             let inverse_alpha = 1.0 - source_alpha;
             for channel in 0..3 {
                 destination[channel] = (source[channel] as f32 * source_alpha
-                    + destination[channel] as f32 * inverse_alpha)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                    + destination[channel] as f32 * inverse_alpha
+                    + 0.5)
+                    .min(255.0) as u8;
             }
         }
         NativeBlendPath::ConstantInterpolation => unreachable!("handled above"),
     }
-    let destination_alpha = destination[3] as f32 / 255.0;
-    destination[3] = ((source_alpha + destination_alpha * (1.0 - source_alpha)) * 255.0)
-        .round()
-        .clamp(0.0, 255.0) as u8;
+    if destination[3] != 255 {
+        let destination_alpha = destination[3] as f32 * (1.0 / 255.0);
+        destination[3] =
+            ((source_alpha + destination_alpha * (1.0 - source_alpha)) * 255.0 + 0.5).min(255.0)
+                as u8;
+    }
 }
 
 #[cfg(test)]

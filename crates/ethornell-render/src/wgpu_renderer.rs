@@ -1,9 +1,7 @@
-#[cfg(test)]
-use ab_glyph::Font;
-use ab_glyph::FontArc;
+use ab_glyph::{Font, FontArc};
 use ethornell_core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
 use ethornell_image::DecodedImage;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(feature = "desktop-window")]
 use winit::window::Window;
 
@@ -88,6 +86,14 @@ struct TextureRecord {
     height: u32,
     opaque: bool,
 }
+
+struct TextCacheEntry {
+    handle: TextureHandle,
+    last_used_frame: u64,
+}
+
+const TEXT_CACHE_GRACE_FRAMES: u64 = 120;
+const TEXT_CACHE_MAX_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TextCacheKey {
@@ -201,10 +207,15 @@ pub struct Renderer<'w> {
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     textures: BTreeMap<TextureId, TextureRecord>,
-    text_cache: BTreeMap<TextCacheKey, TextureHandle>,
+    text_cache: BTreeMap<TextCacheKey, TextCacheEntry>,
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
+    vertex_buffer: Option<wgpu::Buffer>,
+    vertex_capacity: usize,
+    frame_counter: u64,
+    dirty: bool,
     font: FontArc,
+    fallback_font: Option<FontArc>,
     virtual_width: f32,
     virtual_height: f32,
     surface_suspended: bool,
@@ -434,7 +445,12 @@ impl<'w> Renderer<'w> {
             text_cache: BTreeMap::new(),
             next_texture_id: 1,
             commands: Vec::new(),
+            vertex_buffer: None,
+            vertex_capacity: 0,
+            frame_counter: 0,
+            dirty: true,
             font,
+            fallback_font: None,
             virtual_width: 1280.0,
             virtual_height: 720.0,
             surface_suspended: false,
@@ -540,8 +556,17 @@ impl<'w> Renderer<'w> {
         Self::from_surface(&instance, surface, width, height, font).await
     }
 
+    pub fn set_fallback_font(&mut self, fallback: Option<FontArc>) {
+        self.fallback_font = fallback;
+        self.text_cache.clear();
+        self.dirty = true;
+    }
+
     pub fn set_presentation_scale(&mut self, scale: PresentationScale) {
-        self.presentation_scale = scale;
+        if self.presentation_scale != scale {
+            self.presentation_scale = scale;
+            self.dirty = true;
+        }
     }
 
     /// Game-to-surface scale (x, y) and offset (x, y).
@@ -556,8 +581,17 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn set_virtual_size(&mut self, width: f32, height: f32) {
-        self.virtual_width = width.max(1.0);
-        self.virtual_height = height.max(1.0);
+        let width = width.max(1.0);
+        let height = height.max(1.0);
+        if self.virtual_width != width || self.virtual_height != height {
+            self.virtual_width = width;
+            self.virtual_height = height;
+            self.dirty = true;
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     pub fn surface_size(&self) -> (u32, u32) {
@@ -622,6 +656,7 @@ impl<'w> Renderer<'w> {
             .ok_or_else(|| EthornellError::Other("texture ID space exhausted".into()))?;
         let record = self.create_texture_record(image, known_opaque);
         self.textures.insert(id, record);
+        self.dirty = true;
         Ok(TextureHandle {
             id,
             width: image.width,
@@ -678,6 +713,7 @@ impl<'w> Renderer<'w> {
             let record = self.create_texture_record(image, known_opaque);
             self.textures.insert(handle.id, record);
         }
+        self.dirty = true;
         Ok(TextureHandle {
             id: handle.id,
             width: image.width,
@@ -686,8 +722,10 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn remove_texture(&mut self, texture: TextureId) {
-        self.textures.remove(&texture);
-        self.text_cache.retain(|_, handle| handle.id != texture);
+        if self.textures.remove(&texture).is_some() {
+            self.dirty = true;
+        }
+        self.text_cache.retain(|_, entry| entry.handle.id != texture);
     }
 
     fn validate_texture_size(&self, image: &DecodedImage) -> Result<()> {
@@ -814,10 +852,14 @@ impl<'w> Renderer<'w> {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.surface_suspended = false;
+        self.dirty = true;
         Ok(())
     }
 
     pub fn submit(&mut self, commands: &[RenderCommand]) {
+        if self.commands == commands {
+            return;
+        }
         self.commands.clear();
         for command in commands {
             if let RenderCommand::Clear { color } = command {
@@ -830,6 +872,7 @@ impl<'w> Renderer<'w> {
             }
             self.commands.push(command.clone());
         }
+        self.dirty = true;
     }
 
     pub fn render(&mut self) -> Result<()> {
@@ -842,21 +885,24 @@ impl<'w> Renderer<'w> {
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
+                self.dirty = true;
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                self.dirty = true;
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 return Err(EthornellError::Other("surface validation failed".into()));
             }
         };
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let frame_counter = self.frame_counter;
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut draw_items = Vec::new();
         let mut frame_vertices = Vec::<Vertex>::new();
-        let mut active_text_keys = BTreeSet::new();
         let mut draw_commands: Vec<_> = self
             .commands
             .iter()
@@ -939,19 +985,58 @@ impl<'w> Renderer<'w> {
                     clip,
                     ..
                 } => {
-                    FontProvider::require_coverage(&self.font, &text)?;
-                    let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
-                    active_text_keys.insert(key.clone());
-                    let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
-                        handle
+                    // Factor uniform text opacity into the draw quad when no
+                    // nonlinear glow halo is active so fading text/shadows hit
+                    // the texture cache across every animation frame.
+                    let (raster_color, draw_opacity) = if glow.is_none() {
+                        if color[3] <= 0.0 {
+                            continue;
+                        }
+                        ([color[0], color[1], color[2], 1.0], color[3])
                     } else {
-                        let mut image =
-                            rasterize_text(&self.font, &text, size, line_height, color, &styles);
+                        (color, 1.0)
+                    };
+                    let key =
+                        TextCacheKey::new(&text, size, line_height, raster_color, &styles, glow);
+                    let handle = if let Some(entry) = self.text_cache.get_mut(&key) {
+                        entry.last_used_frame = frame_counter;
+                        entry.handle.clone()
+                    } else {
+                        let missing: Vec<char> = FontProvider::missing_glyphs(&self.font, &text)
+                            .into_iter()
+                            .filter(|&ch| {
+                                self.fallback_font
+                                    .as_ref()
+                                    .is_none_or(|fb| fb.glyph_id(ch).0 == 0)
+                            })
+                            .collect();
+                        if !missing.is_empty() {
+                            tracing::warn!(
+                                count = missing.len(),
+                                sample = %missing.iter().take(4).collect::<String>(),
+                                "font lacks glyphs for text run; continuing with fallback rendering"
+                            );
+                        }
+                        let mut image = crate::shared::rasterize_text_with_fallback(
+                            &self.font,
+                            self.fallback_font.as_ref(),
+                            &text,
+                            size,
+                            line_height,
+                            raster_color,
+                            &styles,
+                        );
                         if let Some(glow) = glow {
                             image = apply_text_glow(&image, glow);
                         }
                         let handle = self.insert_rgba(&image)?;
-                        self.text_cache.insert(key, handle.clone());
+                        self.text_cache.insert(
+                            key,
+                            TextCacheEntry {
+                                handle: handle.clone(),
+                                last_used_frame: frame_counter,
+                            },
+                        );
                         handle
                     };
                     (
@@ -964,7 +1049,7 @@ impl<'w> Renderer<'w> {
                         0.0,
                         handle.width as f32,
                         handle.height as f32,
-                        1.0,
+                        draw_opacity,
                         false,
                         1,
                         0.0,
@@ -1049,28 +1134,55 @@ impl<'w> Renderer<'w> {
 
         let stale_text_keys = self
             .text_cache
-            .keys()
-            .filter(|key| !active_text_keys.contains(*key))
-            .cloned()
+            .iter()
+            .filter(|(_, entry)| {
+                frame_counter.wrapping_sub(entry.last_used_frame) > TEXT_CACHE_GRACE_FRAMES
+            })
+            .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in stale_text_keys {
-            if let Some(handle) = self.text_cache.remove(&key) {
-                self.textures.remove(&handle.id);
+            if let Some(entry) = self.text_cache.remove(&key) {
+                self.textures.remove(&entry.handle.id);
+            }
+        }
+        if self.text_cache.len() > TEXT_CACHE_MAX_ENTRIES {
+            let mut evictable = self
+                .text_cache
+                .iter()
+                .filter(|(_, entry)| entry.last_used_frame != frame_counter)
+                .map(|(key, entry)| (entry.last_used_frame, key.clone()))
+                .collect::<Vec<_>>();
+            evictable.sort_by_key(|(used, _)| *used);
+            let excess = self.text_cache.len().saturating_sub(TEXT_CACHE_MAX_ENTRIES);
+            for (_, key) in evictable.into_iter().take(excess) {
+                if let Some(entry) = self.text_cache.remove(&key) {
+                    self.textures.remove(&entry.handle.id);
+                }
             }
         }
 
-        // The target renderer preserves the submitted composition order, but it
-        // does not require one host GPU allocation per sprite.  Keep all quads
-        // in one frame-local vertex buffer so a scene with many display objects
-        // does not create hundreds of tiny Metal/D3D/Vulkan buffers every frame.
-        let frame_vertex_buffer = (!frame_vertices.is_empty()).then(|| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        // Reuse one persistent growable vertex buffer across frames so normal
+        // ticks upload only vertex bytes without allocating GPU buffers.
+        let vertex_byte_len =
+            (frame_vertices.len() * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress;
+        if !frame_vertices.is_empty() {
+            if frame_vertices.len() > self.vertex_capacity || self.vertex_buffer.is_none() {
+                let new_capacity = frame_vertices.len().next_power_of_two().max(256);
+                let byte_size =
+                    (new_capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress;
+                self.vertex_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("ethornell-frame-vertices"),
-                    contents: bytemuck::cast_slice(&frame_vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-        });
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.vertex_capacity = new_capacity;
+            }
+            if let Some(vertex_buffer) = self.vertex_buffer.as_ref() {
+                self.queue
+                    .write_buffer(vertex_buffer, 0, bytemuck::cast_slice(&frame_vertices));
+            }
+        }
 
         let mut encoder = self
             .device
@@ -1094,49 +1206,74 @@ impl<'w> Renderer<'w> {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some(vertex_buffer) = frame_vertex_buffer.as_ref() {
-                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            if vertex_byte_len > 0
+                && let Some(vertex_buffer) = self.vertex_buffer.as_ref()
+            {
+                pass.set_vertex_buffer(0, vertex_buffer.slice(..vertex_byte_len));
             }
+            let mut current_pipeline: Option<NativePipelineKind> = None;
+            let mut current_blend_bits: Option<u32> = None;
+            let mut current_scissor: Option<(u32, u32, u32, u32)> = None;
+            let mut current_bind: Option<(TextureId, bool)> = None;
             for (texture, vertex_range, scissor, pipeline_kind, opacity, linear_sampling) in
                 &draw_items
             {
-                let pipeline = match pipeline_kind {
-                    NativePipelineKind::Replace => &self.replace_pipeline,
-                    NativePipelineKind::Additive => &self.additive_pipeline,
-                    NativePipelineKind::Subtractive => &self.subtractive_pipeline,
-                    NativePipelineKind::Alpha => &self.alpha_pipeline,
-                    NativePipelineKind::ConstantInterpolation => {
-                        &self.constant_interpolation_pipeline
-                    }
-                };
-                pass.set_pipeline(pipeline);
-                if *pipeline_kind == NativePipelineKind::ConstantInterpolation {
-                    let factor = f64::from(opacity.clamp(0.0, 1.0));
-                    pass.set_blend_constant(wgpu::Color {
-                        r: factor,
-                        g: factor,
-                        b: factor,
-                        a: factor,
-                    });
+                if current_pipeline != Some(*pipeline_kind) {
+                    let pipeline = match pipeline_kind {
+                        NativePipelineKind::Replace => &self.replace_pipeline,
+                        NativePipelineKind::Additive => &self.additive_pipeline,
+                        NativePipelineKind::Subtractive => &self.subtractive_pipeline,
+                        NativePipelineKind::Alpha => &self.alpha_pipeline,
+                        NativePipelineKind::ConstantInterpolation => {
+                            &self.constant_interpolation_pipeline
+                        }
+                    };
+                    pass.set_pipeline(pipeline);
+                    current_pipeline = Some(*pipeline_kind);
                 }
-                if let Some((x, y, width, height)) = scissor {
-                    pass.set_scissor_rect(*x, *y, *width, *height);
-                } else {
-                    pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                if *pipeline_kind == NativePipelineKind::ConstantInterpolation {
+                    let factor = opacity.clamp(0.0, 1.0);
+                    let bits = factor.to_bits();
+                    if current_blend_bits != Some(bits) {
+                        let factor = f64::from(factor);
+                        pass.set_blend_constant(wgpu::Color {
+                            r: factor,
+                            g: factor,
+                            b: factor,
+                            a: factor,
+                        });
+                        current_blend_bits = Some(bits);
+                    }
+                }
+                let target_scissor =
+                    scissor.unwrap_or((0, 0, self.config.width, self.config.height));
+                if current_scissor != Some(target_scissor) {
+                    pass.set_scissor_rect(
+                        target_scissor.0,
+                        target_scissor.1,
+                        target_scissor.2,
+                        target_scissor.3,
+                    );
+                    current_scissor = Some(target_scissor);
                 }
                 if let Some(record) = self.textures.get(texture) {
-                    let bind_group = if *linear_sampling {
-                        &record.linear_bind_group
-                    } else {
-                        &record.nearest_bind_group
-                    };
-                    pass.set_bind_group(0, bind_group, &[]);
+                    let bind_key = (*texture, *linear_sampling);
+                    if current_bind != Some(bind_key) {
+                        let bind_group = if *linear_sampling {
+                            &record.linear_bind_group
+                        } else {
+                            &record.nearest_bind_group
+                        };
+                        pass.set_bind_group(0, bind_group, &[]);
+                        current_bind = Some(bind_key);
+                    }
                     pass.draw(vertex_range.clone(), 0..1);
                 }
             }
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+        self.dirty = false;
         Ok(())
     }
 
@@ -1596,7 +1733,6 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-use wgpu::util::DeviceExt;
 
 #[cfg(test)]
 mod glow_tests {

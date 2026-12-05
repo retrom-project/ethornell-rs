@@ -23,11 +23,25 @@ pub(crate) struct NativeFilter {
     mask: Option<(i32, u64)>,
 }
 #[derive(PartialEq)]
+pub(crate) struct EffectorCacheEntry {
+    object: i32,
+    state: native_graph_sys91::Graph91EffectorState,
+    alpha: i32,
+    filter: Option<i32>,
+    vector_revision: u64,
+    modern_gradient_blur: bool,
+    bindings: Vec<(i32, u64)>,
+    transform: [i32; 5],
+    waves: Vec<i16>,
+}
+
+#[derive(PartialEq)]
 pub(crate) struct FilterCacheSignature {
     size: (u32, u32),
     items: Vec<RuntimeGraphDrawItem>,
     revisions: Vec<(String, u64)>,
     filters: Vec<(i32, NativeFilter, i32, Option<(String, u64, Option<RuntimeClipRect>)>)>,
+    effectors: Vec<EffectorCacheEntry>,
 }
 
 pub(super) fn blank(w: u32, h: u32) -> DecodedImage {
@@ -374,106 +388,191 @@ impl RuntimeTraceApi {
             && self.native_effector_rasters.is_empty()
             && self.native_landscapes.is_empty()
         {
+            self.native_filter_prefix_cache = None;
             return;
         }
         let mut items = self.graph_output_draw_items();
-        // Only the prefix up to the last visible destination-reading effect
-        // contributes to any result. Registered but hidden filters need no
-        // CPU frame, and ordinary sprites after the last filter are GPU work.
-        let Some(last_effect) = items.iter().rposition(|item| {
+        let is_effect = |item: &RuntimeGraphDrawItem| {
             item.owner_object.is_some_and(|object| {
                 self.native_filters.contains_key(&object)
                     || self.native_effector_rasters.contains_key(&object)
             }) || item.key.starts_with("runtime:landscape:")
-        }) else { return; };
+        };
+        // Only the prefix up to the last visible destination-reading effect
+        // contributes to any result. Registered but hidden filters need no
+        // CPU frame, and ordinary sprites after the last filter are GPU work.
+        let Some(last_effect) = items.iter().rposition(is_effect) else {
+            self.native_filter_prefix_cache = None;
+            return;
+        };
         items.truncate(last_effect + 1);
         let (w, h) = snapshot::runtime_frame_size(self);
-        // Feedback effectors and landscapes must keep ticking even with
-        // unchanged inputs. Cache only ordinary filters, whose output is a
-        // pure function of this display prefix and its resource revisions.
+        // Feedback effectors (mode 4) and landscapes must keep ticking even
+        // with unchanged inputs. Ordinary filters and stateless effectors
+        // (modes 0..=3: displacement, blur, wave, affine) are pure functions
+        // of this display prefix, its resource revisions, and their state.
         let cacheable = items.iter().all(|item| {
             !item.key.starts_with("runtime:landscape:")
-                && !item.owner_object.is_some_and(|o| self.native_effector_rasters.contains_key(&o))
+                && !item.owner_object.is_some_and(|o| {
+                    self.native_effector_rasters.contains_key(&o)
+                        && self.graph91_effectors.get(&o).is_none_or(|e| e.mode == 4)
+                })
         });
         let mut signature = cacheable.then(|| {
-            let mut revisions = items.iter().map(|item| {
-                (item.key.clone(), self.graph_image_revision(&item.key))
-            }).collect::<Vec<_>>();
-            let filters = items.iter().filter_map(|item| {
-                let object = item.owner_object?;
-                let state = self.native_filters.get(&object)?.clone();
-                let parameter = self.graph_object_properties.get(&object)
-                    .map_or(0, |p| p.transparency_parameter());
-                let mask = state.mask.and_then(|(bitmap, _)| self.graph_resources.get(&bitmap))
-                    .map(|resource| (resource.key.clone(), resource.generation, resource.source_rect));
-                if let Some((key, _, _)) = &mask {
-                    revisions.push((key.clone(), self.graph_image_revision(key)));
-                }
-                Some((object, state, parameter, mask))
-            }).collect();
-            FilterCacheSignature { size: (w, h), items: items.clone(), revisions, filters }
+            let mut revisions = items
+                .iter()
+                .map(|item| (item.key.clone(), self.graph_image_revision(&item.key)))
+                .collect::<Vec<_>>();
+            let filters = items
+                .iter()
+                .filter_map(|item| {
+                    let object = item.owner_object?;
+                    let state = self.native_filters.get(&object)?.clone();
+                    let parameter = self
+                        .graph_object_properties
+                        .get(&object)
+                        .map_or(0, |p| p.transparency_parameter());
+                    let mask = state
+                        .mask
+                        .and_then(|(bitmap, _)| self.graph_resources.get(&bitmap))
+                        .map(|resource| {
+                            (
+                                resource.key.clone(),
+                                resource.generation,
+                                resource.source_rect,
+                            )
+                        });
+                    if let Some((key, _, _)) = &mask {
+                        revisions.push((key.clone(), self.graph_image_revision(key)));
+                    }
+                    Some((object, state, parameter, mask))
+                })
+                .collect();
+            let effectors = items
+                .iter()
+                .filter_map(|item| {
+                    let object = item.owner_object?;
+                    let raster = self.native_effector_rasters.get(&object)?;
+                    let state = self.graph91_effectors.get(&object)?.clone();
+                    let properties = self.graph_object_properties.get(&object)?;
+                    let alpha = properties.transparency_parameter();
+                    let filter = properties.properties.get(&255).map(|v| v.0);
+                    let bindings = raster
+                        .bindings
+                        .iter()
+                        .map(|&(bitmap, generation)| {
+                            let current = self
+                                .graph_resources
+                                .get(&bitmap)
+                                .map_or(0, |r| r.generation);
+                            (bitmap, if current == generation { generation } else { u64::MAX })
+                        })
+                        .collect();
+                    Some(EffectorCacheEntry {
+                        object,
+                        state,
+                        alpha,
+                        filter,
+                        vector_revision: self.effects.vector_revision,
+                        modern_gradient_blur: self.modern_gradient_blur,
+                        bindings,
+                        transform: raster.transform,
+                        waves: raster.waves.clone(),
+                    })
+                })
+                .collect();
+            FilterCacheSignature {
+                size: (w, h),
+                items: items.clone(),
+                revisions,
+                filters,
+                effectors,
+            }
         });
         if signature.is_some() && self.native_filter_cache == signature {
             return;
         }
         self.native_filter_cache = None;
-        let mut frame = blank(w, h);
-        for px in frame.rgba.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+        let first_effect = items.iter().position(is_effect).unwrap_or(0);
+        let prefix_key: Vec<(RuntimeGraphDrawItem, u64)> = items[..first_effect]
+            .iter()
+            .map(|item| (item.clone(), self.graph_image_revision(&item.key)))
+            .collect();
+        let byte_len = w as usize * h as usize * 4;
+        let mut frame = std::mem::replace(&mut self.native_filter_frame_scratch, blank(0, 0));
+        if frame.width != w || frame.height != h || frame.rgba.len() != byte_len {
+            frame.width = w;
+            frame.height = h;
+            frame.rgba.resize(byte_len, 0);
         }
-        for item in items {
+        let start_idx = if first_effect > 0
+            && let Some((cached_key, cached_frame)) = self.native_filter_prefix_cache.as_ref()
+            && cached_frame.width == w
+            && cached_frame.height == h
+            && cached_key == &prefix_key
+        {
+            frame.rgba.copy_from_slice(&cached_frame.rgba);
+            first_effect
+        } else {
+            for px in frame.rgba.as_chunks_mut::<4>().0 {
+                *px = [0, 0, 0, 255];
+            }
+            for item in &items[..first_effect] {
+                if let Some(image) = self.graph_images.get(&item.key) {
+                    snapshot::composite_runtime_item(&mut frame, image, item);
+                }
+            }
+            if first_effect > 0 {
+                self.native_filter_prefix_cache = Some((prefix_key, frame.clone()));
+            } else {
+                self.native_filter_prefix_cache = None;
+            }
+            first_effect
+        };
+        let last_idx = items.len().saturating_sub(1);
+        for (idx, item) in items.into_iter().enumerate().skip(start_idx) {
             if let Some(object) = item
                 .owner_object
                 .filter(|o| self.native_filters.contains_key(o))
             {
                 let state = self.native_filters[&object].clone();
-                let mut image = blank(item.src_width as u32, item.src_height as u32);
+                let iw = item.src_width as u32;
+                let ih = item.src_height as u32;
+                let mut image = blank(iw, ih);
                 let mask = state.mask.and_then(|(bitmap, generation)| {
                     self.graph_resources
                         .get(&bitmap)
                         .filter(|r| r.generation == generation)?;
-                    self.graph_bitmap_image(bitmap)
+                    self.graph_bitmap_image_cow(bitmap)
                 });
                 let parameter = self
                     .graph_object_properties
                     .get(&object)
                     .map_or(0, |p| p.transparency_parameter());
-                for y in 0..image.height {
-                    for x in 0..image.width {
-                        let dx = item.x as i64 + x as i64;
-                        let dy = item.y as i64 + y as i64;
-                        if dx < 0 || dy < 0 || dx >= w as i64 || dy >= h as i64 {
-                            continue;
-                        }
-                        let from = ((dy * w as i64 + dx) * 4) as usize;
-                        let to = ((y * image.width + x) * 4) as usize;
-                        let pixel = &mut image.rgba[to..to + 4];
-                        pixel.copy_from_slice(&frame.rgba[from..from + 4]);
-                        if state.mask.is_some() && mask.is_none() {
-                            continue;
-                        }
-                        let mask_value = mask
-                            .as_ref()
-                            .and_then(|m| m.rgba.get(((y * m.width + x) * 4) as usize))
-                            .copied();
-                        filter_pixel(
-                            pixel,
-                            state.mode,
-                            state.color,
-                            parameter,
-                            state.shift,
-                            mask_value,
-                        );
-                    }
+                apply_native_filter_rect(
+                    &mut image,
+                    &frame,
+                    item.x as i64,
+                    item.y as i64,
+                    state.mode,
+                    state.color,
+                    parameter,
+                    state.shift,
+                    state.mask.is_some(),
+                    mask.as_deref(),
+                );
+                if idx < last_idx {
+                    snapshot::composite_runtime_item(&mut frame, &image, &item);
                 }
-                snapshot::composite_runtime_item(&mut frame, &image, &item);
                 self.store_graph_image(item.key.clone(), image);
             } else if let Some(object) = item
                 .owner_object
                 .filter(|o| self.native_effector_rasters.contains_key(o))
             {
                 if let Some(image) = self.render_native_effector(object, &frame) {
-                    snapshot::composite_runtime_item(&mut frame, &image, &item);
+                    if idx < last_idx {
+                        snapshot::composite_runtime_item(&mut frame, &image, &item);
+                    }
                     self.store_graph_image(item.key.clone(), image);
                 }
             } else if item.key.starts_with("runtime:landscape:") {
@@ -485,7 +584,9 @@ impl RuntimeTraceApi {
                         .and_then(|s| s.parse::<u32>().ok()),
                 ) {
                     if let Some(image) = self.render_native_landscape_stage(object, depth, &frame) {
-                        snapshot::composite_runtime_item(&mut frame, &image, &item);
+                        if idx < last_idx {
+                            snapshot::composite_runtime_item(&mut frame, &image, &item);
+                        }
                         self.store_graph_image(item.key.clone(), image);
                     }
                 }
@@ -493,6 +594,7 @@ impl RuntimeTraceApi {
                 snapshot::composite_runtime_item(&mut frame, image, &item);
             }
         }
+        self.native_filter_frame_scratch = frame;
         if let Some(signature) = signature.as_mut() {
             // These include generated filter outputs. Record their revisions
             // after producing them so our own writes do not invalidate reuse.
@@ -501,6 +603,194 @@ impl RuntimeTraceApi {
             }
         }
         self.native_filter_cache = signature;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_native_filter_rect(
+    image: &mut DecodedImage,
+    frame: &DecodedImage,
+    item_x: i64,
+    item_y: i64,
+    mode: i32,
+    color_packed: i32,
+    p: i32,
+    shift: i32,
+    has_mask_binding: bool,
+    mask: Option<&DecodedImage>,
+) {
+    let fw = i64::from(frame.width);
+    let fh = i64::from(frame.height);
+    let iw = i64::from(image.width);
+    let ih = i64::from(image.height);
+    let x_start = (-item_x).clamp(0, iw) as usize;
+    let x_end = (fw - item_x).clamp(0, iw) as usize;
+    let y_start = (-item_y).clamp(0, ih) as usize;
+    let y_end = (fh - item_y).clamp(0, ih) as usize;
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let cols = x_end - x_start;
+    let row_bytes = cols * 4;
+    let frame_stride = frame.width as usize * 4;
+    let img_stride = image.width as usize * 4;
+    let src_x0_bytes = (item_x + x_start as i64) as usize * 4;
+    let dst_x0_bytes = x_start * 4;
+
+    if has_mask_binding && mask.is_none() {
+        for y in y_start..y_end {
+            let fy = (item_y + y as i64) as usize;
+            let s_off = fy * frame_stride + src_x0_bytes;
+            let d_off = y * img_stride + dst_x0_bytes;
+            image.rgba[d_off..d_off + row_bytes]
+                .copy_from_slice(&frame.rgba[s_off..s_off + row_bytes]);
+        }
+        return;
+    }
+
+    let color = [
+        ((color_packed as u32 >> 16) & 255) as i32,
+        ((color_packed as u32 >> 8) & 255) as i32,
+        (color_packed as u32 & 255) as i32,
+    ];
+
+    if let Some(mask_img) = mask {
+        let shift_u = (shift as u32) & 31;
+        let base_keep = 256i32.wrapping_sub(p.wrapping_mul(1i32.wrapping_shl(shift_u).wrapping_add(1)));
+        let keep_lut: [i32; 256] =
+            std::array::from_fn(|m| base_keep.wrapping_add((m as i32).wrapping_shl(shift_u)));
+        let mw = mask_img.width as usize;
+        let mh = mask_img.height as usize;
+        let c_u8 = [color[0] as u8, color[1] as u8, color[2] as u8];
+        for y in y_start..y_end {
+            let fy = (item_y + y as i64) as usize;
+            let s_off = fy * frame_stride + src_x0_bytes;
+            let d_off = y * img_stride + dst_x0_bytes;
+            let s_row = &frame.rgba[s_off..s_off + row_bytes];
+            let d_row = &mut image.rgba[d_off..d_off + row_bytes];
+            if y < mh && x_end <= mw {
+                let m_row = &mask_img.rgba[(y * mw + x_start) * 4..(y * mw + x_end) * 4];
+                for ((dst_px, src_px), m_px) in d_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(s_row.as_chunks::<4>().0)
+                    .zip(m_row.as_chunks::<4>().0)
+                {
+                    let keep = keep_lut[usize::from(m_px[0])];
+                    if keep >= 256 {
+                        *dst_px = *src_px;
+                    } else if keep <= 0 {
+                        dst_px[0] = c_u8[0];
+                        dst_px[1] = c_u8[1];
+                        dst_px[2] = c_u8[2];
+                        dst_px[3] = src_px[3];
+                    } else {
+                        let kh = keep >> 1;
+                        dst_px[0] = (color[0] + (((i32::from(src_px[0]) - color[0]) * kh) >> 7))
+                            .clamp(0, 255) as u8;
+                        dst_px[1] = (color[1] + (((i32::from(src_px[1]) - color[1]) * kh) >> 7))
+                            .clamp(0, 255) as u8;
+                        dst_px[2] = (color[2] + (((i32::from(src_px[2]) - color[2]) * kh) >> 7))
+                            .clamp(0, 255) as u8;
+                        dst_px[3] = src_px[3];
+                    }
+                }
+            } else {
+                for (col, (dst_px, src_px)) in d_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(s_row.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    *dst_px = *src_px;
+                    let x = x_start + col;
+                    let mask_value = mask_img
+                        .rgba
+                        .get((y * mw + x) * 4)
+                        .copied();
+                    filter_pixel(dst_px, mode, color_packed, p, shift, mask_value);
+                }
+            }
+        }
+        return;
+    }
+
+    match mode {
+        0 | 1 | 3 => {
+            let luts: [[u8; 256]; 3] = std::array::from_fn(|c| {
+                std::array::from_fn(|v| {
+                    let old = v as i32;
+                    let value = match mode {
+                        0 => (old * (256 - p) + color[c] * p) >> 8,
+                        1 => {
+                            if color == [0, 0, 0] {
+                                old - ((255 * p) >> 8)
+                            } else {
+                                old + ((color[c] * p) >> 8)
+                            }
+                        }
+                        3 => old + ((((old ^ color[c]) - old) * (p >> 1)) >> 7),
+                        _ => old,
+                    };
+                    value.clamp(0, 255) as u8
+                })
+            });
+            for y in y_start..y_end {
+                let fy = (item_y + y as i64) as usize;
+                let s_off = fy * frame_stride + src_x0_bytes;
+                let d_off = y * img_stride + dst_x0_bytes;
+                let s_row = &frame.rgba[s_off..s_off + row_bytes];
+                let d_row = &mut image.rgba[d_off..d_off + row_bytes];
+                for (dst_px, src_px) in d_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(s_row.as_chunks::<4>().0)
+                {
+                    dst_px[0] = luts[0][usize::from(src_px[0])];
+                    dst_px[1] = luts[1][usize::from(src_px[1])];
+                    dst_px[2] = luts[2][usize::from(src_px[2])];
+                    dst_px[3] = src_px[3];
+                }
+            }
+        }
+        2 => {
+            let p_half = p >> 1;
+            let (c0, c1, c2) = (color[0], color[1], color[2]);
+            for y in y_start..y_end {
+                let fy = (item_y + y as i64) as usize;
+                let s_off = fy * frame_stride + src_x0_bytes;
+                let d_off = y * img_stride + dst_x0_bytes;
+                let s_row = &frame.rgba[s_off..s_off + row_bytes];
+                let d_row = &mut image.rgba[d_off..d_off + row_bytes];
+                for (dst_px, src_px) in d_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(s_row.as_chunks::<4>().0)
+                {
+                    let r = i32::from(src_px[0]);
+                    let g = i32::from(src_px[1]);
+                    let b = i32::from(src_px[2]);
+                    let luma = 77 * r + 150 * g + 29 * b;
+                    dst_px[0] = (r + ((((luma * c0 >> 16) - r) * p_half) >> 7)).clamp(0, 255) as u8;
+                    dst_px[1] = (g + ((((luma * c1 >> 16) - g) * p_half) >> 7)).clamp(0, 255) as u8;
+                    dst_px[2] = (b + ((((luma * c2 >> 16) - b) * p_half) >> 7)).clamp(0, 255) as u8;
+                    dst_px[3] = src_px[3];
+                }
+            }
+        }
+        _ => {
+            for y in y_start..y_end {
+                let fy = (item_y + y as i64) as usize;
+                let s_off = fy * frame_stride + src_x0_bytes;
+                let d_off = y * img_stride + dst_x0_bytes;
+                image.rgba[d_off..d_off + row_bytes]
+                    .copy_from_slice(&frame.rgba[s_off..s_off + row_bytes]);
+            }
+        }
     }
 }
 /// Scalar equivalents of 4116F0/4118E0/411A00/4111E0/410D80/411B50.

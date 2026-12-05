@@ -59,11 +59,12 @@ impl ResourceManager {
                 .any(|entry| normalize_resource_name(&entry.name) == "ipl._bp")
         };
         if preferred.is_none()
-            && self
-                .inner
-                .archive_by_name
-                .get("system.arc")
-                .is_some_and(|&index| has_bootstrap(index))
+            && (self.find_in_archive("system.arc", "ipl._bp").is_some()
+                || self
+                    .inner
+                    .archive_by_name
+                    .get("system.arc")
+                    .is_some_and(|indices| indices.iter().copied().any(has_bootstrap)))
         {
             return Ok(Self {
                 inner: self.inner.clone(),
@@ -74,13 +75,15 @@ impl ResourceManager {
             .inner
             .archive_by_name
             .iter()
-            .filter_map(|(name, &index)| {
-                let (family, tag, language) = tagged(name)?;
-                (family == "system.arc" && has_bootstrap(index)).then_some((
-                    language,
-                    tag.to_owned(),
-                    index,
-                ))
+            .flat_map(|(name, indices)| {
+                indices.iter().copied().filter_map(move |index| {
+                    let (family, tag, language) = tagged(name)?;
+                    (family == "system.arc" && has_bootstrap(index)).then_some((
+                        language,
+                        tag.to_owned(),
+                        index,
+                    ))
+                })
             })
             .collect::<Vec<_>>();
         candidates.sort_by_key(|(language, tag, index)| {
@@ -104,23 +107,37 @@ impl ResourceManager {
             }));
         };
         let mut families: HashMap<String, Vec<(String, usize)>> = HashMap::new();
-        for (name, &index) in &self.inner.archive_by_name {
+        for (name, indices) in &self.inner.archive_by_name {
             if let Some((family, member_tag, member_language)) = tagged(name)
                 && member_language == *language
             {
-                families
-                    .entry(family)
-                    .or_default()
-                    .push((member_tag.to_owned(), index));
+                for &index in indices {
+                    families
+                        .entry(family.clone())
+                        .or_default()
+                        .push((member_tag.to_owned(), index));
+                }
             }
         }
         let mut aliases = HashMap::new();
         for (family, mut members) in families {
             members
                 .sort_by_key(|(member_tag, index)| (member_tag != tag, member_tag.clone(), *index));
-            let mut indices = vec![members[0].1];
-            if let Some(&base) = self.inner.archive_by_name.get(&family) {
-                indices.push(base);
+            let mut indices = Vec::new();
+            if let Some(base_indices) = self.inner.archive_by_name.get(&family) {
+                for &idx in base_indices {
+                    if idx < self.inner.overlay_archive_count {
+                        indices.push(idx);
+                    }
+                }
+            }
+            indices.push(members[0].1);
+            if let Some(base_indices) = self.inner.archive_by_name.get(&family) {
+                for &idx in base_indices {
+                    if idx >= self.inner.overlay_archive_count {
+                        indices.push(idx);
+                    }
+                }
             }
             aliases.insert(family, indices);
         }
@@ -132,28 +149,32 @@ impl ResourceManager {
             .enumerate()
             .map(|(index, archive)| {
                 let name = archive_name_key(&archive.path.to_string_lossy());
-                let enabled = match tagged(&name) {
-                    Some((family, _, _)) => aliases
-                        .get(&family)
-                        .is_some_and(|indices| indices[0] == index),
-                    None => true,
+                let enabled = if index < self.inner.overlay_archive_count {
+                    true
+                } else {
+                    match tagged(&name) {
+                        Some((family, _, _)) => aliases
+                            .get(&family)
+                            .is_some_and(|indices| indices.contains(&index)),
+                        None => true,
+                    }
                 };
                 vec![enabled; archive.entries.len()]
             })
             .collect::<Vec<_>>();
         for indices in aliases.values() {
-            if let [local, base] = indices.as_slice() {
-                let translated = self.inner.set.archives[*local]
+            let mut seen = std::collections::HashSet::new();
+            for &idx in indices {
+                for (entry, enabled) in self.inner.set.archives[idx]
                     .entries
                     .iter()
-                    .map(|entry| normalize_resource_name(&entry.name))
-                    .collect::<std::collections::HashSet<_>>();
-                for (entry, enabled) in self.inner.set.archives[*base]
-                    .entries
-                    .iter()
-                    .zip(&mut visible[*base])
+                    .zip(&mut visible[idx])
                 {
-                    if translated.contains(&normalize_resource_name(&entry.name)) {
+                    if !*enabled {
+                        continue;
+                    }
+                    let key = normalize_resource_name(&entry.name);
+                    if !seen.insert(key) {
                         *enabled = false;
                     }
                 }
@@ -162,7 +183,11 @@ impl ResourceManager {
         let mut order = (0..self.inner.set.archives.len()).collect::<Vec<_>>();
         order.sort_by_key(|&index| {
             let name = archive_name_key(&self.inner.set.archives[index].path.to_string_lossy());
-            (tagged(&name).is_none(), index)
+            (
+                index >= self.inner.overlay_archive_count,
+                tagged(&name).is_none(),
+                index,
+            )
         });
         let mut rank = vec![0; order.len()];
         for (position, index) in order.into_iter().enumerate() {
@@ -186,7 +211,7 @@ impl ResourceManager {
     pub(super) fn in_archive_family<T>(
         &self,
         name: &str,
-        mut find: impl FnMut(usize) -> Option<T>,
+        find: impl FnMut(usize) -> Option<T>,
     ) -> Option<T> {
         let key = archive_name_key(name);
         if let Some(view) = &self.view
@@ -197,7 +222,7 @@ impl ResourceManager {
         self.inner
             .archive_by_name
             .get(&key)
-            .and_then(|&index| find(index))
+            .and_then(|indices| indices.iter().copied().find_map(find))
     }
 
     pub(super) fn entry_visible(&self, archive: usize, entry: usize) -> bool {

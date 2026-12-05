@@ -64,6 +64,8 @@ pub(crate) struct FilePolicy {
     resource_dir: std::sync::Arc<std::fs::File>,
     #[cfg(fd_policy)]
     user_dir: std::sync::Arc<std::fs::File>,
+    #[cfg(fd_policy)]
+    overlay_roots: Vec<String>,
     #[cfg(hosted_files)]
     hosted: std::sync::Arc<hosted::HostedRoots>,
 }
@@ -102,6 +104,64 @@ fn relative(name: &str) -> Option<PathBuf> {
     Some(path.to_owned())
 }
 
+/// Returns `true` when `path` resides under Retrom's reserved top-level
+/// `.retrom/` metadata and patch directory, which must be invisible to base
+/// resource discovery unless explicitly mounted as an active overlay root.
+pub(crate) fn is_runtime_metadata_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let first = normalized
+        .split('/')
+        .find(|part| !part.is_empty() && *part != ".");
+    first.is_some_and(|part| part.eq_ignore_ascii_case(".retrom"))
+}
+
+/// Validates and normalizes caller-supplied overlay root prefixes (safe POSIX
+/// relative paths without leading/trailing slashes or traversal).
+pub(crate) fn normalize_overlay_roots(roots: &[String]) -> io::Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(roots.len());
+    for raw in roots {
+        let trimmed = raw.trim().replace('\\', "/");
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.ends_with('/')
+            || trimmed.contains('\0')
+            || trimmed.contains(':')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid overlay root path",
+            ));
+        }
+        let mut parts = Vec::new();
+        for part in trimmed.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid overlay root component",
+                ));
+            }
+            if part.to_ascii_lowercase().starts_with(".ethornell-") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "reserved overlay root component",
+                ));
+            }
+            parts.push(part);
+        }
+        let joined = parts.join("/");
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&joined))
+        {
+            normalized.push(joined);
+        }
+    }
+    Ok(normalized)
+}
+
+mod ephemeral_scratch;
+#[cfg(hosted_files)]
+pub(crate) use ephemeral_scratch::EphemeralScratchTracker;
 mod user_alias;
 pub(crate) use user_alias::user_data_alias;
 
@@ -207,11 +267,8 @@ fn walk_directory(
     }
     names.sort_by_key(|n| n.to_bytes().to_ascii_lowercase());
     for name in names {
-        if name
-            .to_bytes()
-            .to_ascii_lowercase()
-            .starts_with(b".ethornell-")
-        {
+        let lower = name.to_bytes().to_ascii_lowercase();
+        if lower.starts_with(b".ethornell-") || (depth == 0 && lower == b".retrom") {
             continue;
         }
         let fd = unsafe {
@@ -365,13 +422,21 @@ impl FilePolicy {
         if normalized.starts_with("bgi-user/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        self.open_relative(
-            &self.resource_dir,
-            normalized
-                .strip_prefix("bgi-resource/")
-                .unwrap_or(&normalized),
-            false,
-        )
+        let rel = normalized
+            .strip_prefix("bgi-resource/")
+            .unwrap_or(&normalized);
+        if is_runtime_metadata_path(rel) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        for overlay in &self.overlay_roots {
+            let candidate = format!("{overlay}/{rel}");
+            match self.open_relative(&self.resource_dir, &candidate, false) {
+                Ok(file) => return Ok(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.open_relative(&self.resource_dir, rel, false)
     }
     /// A resource-root file of at most `limit` bytes.
     pub fn read_resource(&self, name: &str, limit: u64) -> io::Result<Vec<u8>> {
@@ -476,7 +541,90 @@ impl FilePolicy {
         }
 
         use std::io::{Read, Seek, SeekFrom};
-        let mut files = Vec::new();
+        #[derive(Debug)]
+        struct UnixOverlayLooseSource {
+            dir: std::sync::Arc<std::fs::File>,
+            policy: FilePolicy,
+        }
+        impl ethornell_archive::OverlayLooseSource for UnixOverlayLooseSource {
+            fn open(
+                &self,
+                source_key: &str,
+            ) -> io::Result<Box<dyn ethornell_archive::ArchiveSource>> {
+                let file = self.policy.open_relative(&self.dir, source_key, false)?;
+                Ok(Box::new(file))
+            }
+        }
+
+        let mut overlays = Vec::with_capacity(self.overlay_roots.len());
+        let mut total_archives = 0usize;
+        for overlay in &self.overlay_roots {
+            let overlay_dir = match self.open_relative(&self.resource_dir, overlay, true) {
+                Ok(dir) => std::sync::Arc::new(dir),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let mut layer_archives: Vec<(PathBuf, Box<dyn ethornell_archive::ArchiveSource>)> =
+                Vec::new();
+            let mut loose_files = Vec::new();
+            let overlay_root_path = self.resource.join(overlay);
+            walk_directory(
+                &overlay_dir,
+                Path::new(""),
+                1,
+                &mut 0,
+                true,
+                &mut |rel, file| {
+                    let meta = file.metadata()?;
+                    if !meta.is_file() {
+                        return Ok(());
+                    }
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if rel_str.to_ascii_lowercase().ends_with(".arc") {
+                        let mut cloned = file.try_clone()?;
+                        let mut header = [0u8; 12];
+                        let read = cloned.read(&mut header)?;
+                        if ethornell_archive::detect_archive_format_from_bytes(&header[..read])
+                            != ethornell_archive::ArchiveFormat::Unknown
+                        {
+                            if total_archives + layer_archives.len() >= 512 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "archive descriptor budget exceeded",
+                                ));
+                            }
+                            cloned.seek(SeekFrom::Start(0))?;
+                            layer_archives.push((overlay_root_path.join(rel), Box::new(cloned)));
+                            return Ok(());
+                        }
+                    }
+                    loose_files.push(ethornell_archive::OverlayLooseFile {
+                        relative_path: rel_str.clone(),
+                        source_key: rel_str,
+                        byte_len: meta.len(),
+                    });
+                    Ok(())
+                },
+            )?;
+            layer_archives.sort_by(|a, b| a.0.cmp(&b.0));
+            loose_files.sort_by(|a, b| {
+                a.relative_path
+                    .to_ascii_lowercase()
+                    .cmp(&b.relative_path.to_ascii_lowercase())
+            });
+            total_archives += layer_archives.len();
+            overlays.push(ethornell_archive::OverlayLayerInput {
+                root_path: overlay_root_path,
+                loose_files,
+                loose_source: std::sync::Arc::new(UnixOverlayLooseSource {
+                    dir: overlay_dir,
+                    policy: self.clone(),
+                }),
+                archives: layer_archives,
+            });
+        }
+
+        let mut base_files: Vec<(PathBuf, Box<dyn ethornell_archive::ArchiveSource>)> = Vec::new();
         walk_directory(
             &self.resource_dir,
             Path::new(""),
@@ -495,25 +643,34 @@ impl FilePolicy {
                 {
                     return Ok(());
                 }
-                if files.len() >= 512 {
+                if total_archives + base_files.len() >= 512 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "archive descriptor budget exceeded",
                     ));
                 }
                 file.seek(SeekFrom::Start(0))?;
-                files.push((self.resource.join(rel), file));
+                base_files.push((self.resource.join(rel), Box::new(file)));
                 Ok(())
             },
         )?;
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_files_with_limits(
+        base_files.sort_by(|a, b| a.0.cmp(&b.0));
+        ethornell_archive::ResourceManager::from_authorized_sources_with_overlays(
             self.resource.clone(),
-            files,
+            overlays,
+            base_files,
             ethornell_archive::ResourceBudget::android(),
         )
     }
     pub fn new(resource: &Path, user: &Path) -> io::Result<Self> {
+        Self::new_with_overlays(resource, user, &[])
+    }
+    pub fn new_with_overlays(
+        resource: &Path,
+        user: &Path,
+        overlay_roots: &[String],
+    ) -> io::Result<Self> {
+        let overlay_roots = normalize_overlay_roots(overlay_roots)?;
         #[cfg(any(feature = "nfs", feature = "smb"))]
         if resource.to_string_lossy().contains("://") {
             let network =
@@ -613,6 +770,7 @@ impl FilePolicy {
             user,
             resource_dir: std::sync::Arc::new(resource_dir),
             user_dir: std::sync::Arc::new(user_dir),
+            overlay_roots,
         })
     }
     /// ResourceManager caches archive descriptors. Reject links before opening
@@ -647,33 +805,67 @@ impl FilePolicy {
         }
 
         let normalized = name.replace('\\', "/");
-        let (root, name, explicit) = if let Some(name) = normalized.strip_prefix("bgi-user/") {
-            (&self.user_dir, name, true)
-        } else if let Some(name) = normalized.strip_prefix("bgi-resource/") {
-            (&self.resource_dir, name, true)
-        } else {
-            (&self.user_dir, normalized.as_str(), false)
-        };
-        for directory in [false, true] {
-            if let Ok(file) = self.open_relative(root, name, directory) {
-                return file.metadata().ok().map(PolicyMetadata::from);
-            }
-        }
-        if !explicit
-            && self
-                .open_relative(root, name, true)
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
+        if let Some(name) = normalized.strip_prefix("bgi-user/") {
             for directory in [false, true] {
-                if let Ok(file) = self.open_relative(&self.resource_dir, name, directory) {
+                if let Ok(file) = self.open_relative(&self.user_dir, name, directory) {
                     return file.metadata().ok().map(PolicyMetadata::from);
                 }
             }
+            return None;
+        }
+        let lookup_resource = |rel: &str| -> Option<PolicyMetadata> {
+            if is_runtime_metadata_path(rel) {
+                return None;
+            }
+            for overlay in &self.overlay_roots {
+                let candidate = format!("{overlay}/{rel}");
+                for directory in [false, true] {
+                    if let Ok(file) = self.open_relative(&self.resource_dir, &candidate, directory) {
+                        return file.metadata().ok().map(PolicyMetadata::from);
+                    }
+                }
+            }
+            for directory in [false, true] {
+                if let Ok(file) = self.open_relative(&self.resource_dir, rel, directory) {
+                    return file.metadata().ok().map(PolicyMetadata::from);
+                }
+            }
+            None
+        };
+        if let Some(name) = normalized.strip_prefix("bgi-resource/") {
+            return lookup_resource(name);
+        }
+        for directory in [false, true] {
+            if let Ok(file) = self.open_relative(&self.user_dir, &normalized, directory) {
+                return file.metadata().ok().map(PolicyMetadata::from);
+            }
+        }
+        if self
+            .open_relative(&self.user_dir, &normalized, true)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return lookup_resource(&normalized);
         }
         None
     }
+    pub(crate) fn resolve_user_alias(&self, name: &str) -> String {
+        let aliased = user_data_alias(name);
+        if let Some(rest) = aliased.strip_prefix("bgi-resource/") {
+            let first = rest.split('/').next().unwrap_or("");
+            if !first.is_empty()
+                && first != "."
+                && first != ".."
+                && !first.starts_with('.')
+                && self.metadata(&format!("bgi-resource/{first}")).is_none()
+                && self.open_relative(&self.user_dir, first, true).is_ok()
+            {
+                return format!("bgi-user/{rest}");
+            }
+        }
+        aliased
+    }
     pub fn user_metadata(&self, name: &str) -> Option<PolicyMetadata> {
-        self.metadata(&user_data_alias(name))
+        self.metadata(&self.resolve_user_alias(name))
     }
     pub fn enumerate_user(
         &self,
@@ -682,7 +874,12 @@ impl FilePolicy {
         max_count: usize,
         directories: bool,
     ) -> io::Result<Vec<String>> {
-        self.enumerate(&user_data_alias(pattern), recursive, max_count, directories)
+        self.enumerate(
+            &self.resolve_user_alias(pattern),
+            recursive,
+            max_count,
+            directories,
+        )
     }
     pub fn read_loose(&self, name: &str) -> io::Result<Vec<u8>> {
         #[cfg(any(feature = "nfs", feature = "smb"))]
@@ -748,10 +945,14 @@ impl FilePolicy {
             }
         }
         let normalized = pattern.replace('\\', "/");
-        let (base, name) = if let Some(name) = normalized.strip_prefix("bgi-resource/") {
-            (&self.resource_dir, name)
+        let (is_resource, base, name) = if let Some(name) = normalized.strip_prefix("bgi-resource/") {
+            if is_runtime_metadata_path(name) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            (true, &self.resource_dir, name)
         } else {
             (
+                false,
                 &self.user_dir,
                 normalized.strip_prefix("bgi-user/").unwrap_or(&normalized),
             )
@@ -761,11 +962,16 @@ impl FilePolicy {
         let parent = path.parent().unwrap_or(Path::new(""));
         let wildcard = path.file_name().and_then(|p| p.to_str()).unwrap_or("*");
         let root = self.open_relative(base, &parent.to_string_lossy(), true)?;
+        let initial_depth = if is_resource {
+            usize::from(!parent.as_os_str().is_empty())
+        } else {
+            1
+        };
         let mut output = Vec::new();
         walk_directory(
             &root,
             Path::new(""),
-            0,
+            initial_depth,
             &mut 0,
             recursive,
             &mut |name, file| {
@@ -798,7 +1004,7 @@ impl FilePolicy {
                 unix::ffi::OsStrExt,
             },
         };
-        let normalized = user_data_alias(name);
+        let normalized = self.resolve_user_alias(name);
         if normalized.starts_with("bgi-resource/") {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -843,7 +1049,23 @@ impl FilePolicy {
     }
     pub fn create_directory(&self, name: &str) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        let (dir, name) = self.parent(name, false)?;
+        let resolved = self.resolve_user_alias(name);
+        let target = if let Some(rest) = resolved.strip_prefix("bgi-resource/") {
+            let trimmed = rest.trim_end_matches('/');
+            if !trimmed.is_empty()
+                && !trimmed.contains('/')
+                && !trimmed.starts_with('.')
+                && relative(trimmed).is_some()
+                && self.metadata(&format!("bgi-resource/{trimmed}")).is_none()
+            {
+                format!("bgi-user/{trimmed}")
+            } else {
+                resolved
+            }
+        } else {
+            resolved
+        };
+        let (dir, name) = self.parent(&target, false)?;
         if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -851,7 +1073,7 @@ impl FilePolicy {
     }
     pub fn probe_writable(&self, name: &str) -> io::Result<()> {
         use std::os::fd::{AsRawFd, FromRawFd};
-        let normalized = user_data_alias(name);
+        let normalized = self.resolve_user_alias(name);
         if name.replace('\\', "/").starts_with("bgi-resource/")
             && normalized.starts_with("bgi-user/")
         {
@@ -1024,6 +1246,9 @@ impl FilePolicy {
     pub fn new(_: &Path, _: &Path) -> io::Result<Self> {
         Self::unavailable()
     }
+    pub fn new_with_overlays(_: &Path, _: &Path, _: &[String]) -> io::Result<Self> {
+        Self::unavailable()
+    }
     pub fn lock_writer(&self) -> io::Result<WriterLock> {
         Self::unavailable()
     }
@@ -1041,6 +1266,9 @@ impl FilePolicy {
     }
     pub fn metadata(&self, _: &str) -> Option<PolicyMetadata> {
         None
+    }
+    pub(crate) fn resolve_user_alias(&self, name: &str) -> String {
+        user_data_alias(name)
     }
     pub fn user_metadata(&self, _: &str) -> Option<PolicyMetadata> {
         None

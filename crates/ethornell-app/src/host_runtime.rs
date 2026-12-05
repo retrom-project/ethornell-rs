@@ -19,7 +19,7 @@ fn admit_step(last_tick: &mut Option<u64>, remainder: &mut u64, now: u64) -> Res
         *last_tick = Some(now);
         return Err(EthornellError::Other("non-monotonic host clock".into()));
     }
-    if now - last < 16_000_000 {
+    if now - last < 15_000_000 {
         return Ok(None);
     }
     *last_tick = Some(now);
@@ -92,8 +92,14 @@ pub struct HostConfig {
     /// Font file bytes, for hosts without font files (the web); takes
     /// precedence over `font_path`.
     pub font_data: Option<Vec<u8>>,
+    /// Optional patch/overlay font bytes rendered primary with `font_data`
+    /// retained as per-glyph fallback.
+    pub overlay_font_data: Option<Vec<u8>>,
+    /// Ordered relative overlay root prefixes (earlier entry = highest priority).
+    pub overlay_roots: Vec<String>,
     pub font_face_index: u32,
     pub gbk: bool,
+    pub text_encoding: Option<crate::TextEncoding>,
     pub backend: u32,
     pub strict: bool,
     pub trace: bool,
@@ -202,6 +208,7 @@ pub struct HostRuntime {
     textures: BTreeMap<String, CachedGraphTexture>,
     presenter: frame_presenter::GpuPresenter,
     font: FontArc,
+    fallback_font: Option<FontArc>,
     audio: Option<AudioSystem>,
     backend: u32,
     input_queue: VecDeque<RuntimeInputEvent>,
@@ -221,7 +228,11 @@ impl HostRuntime {
         if config.backend > 2 {
             return Err(EthornellError::Other("invalid GPU backend".into()));
         }
-        let policy = file_policy::FilePolicy::new(&config.resource_root, &config.user_root)?;
+        let policy = file_policy::FilePolicy::new_with_overlays(
+            &config.resource_root,
+            &config.user_root,
+            &config.overlay_roots,
+        )?;
         Self::create_with_policy(config, policy)
     }
     /// Existing network capability; saves and locking stay on the local host.
@@ -241,7 +252,7 @@ impl HostRuntime {
         policy.validate_resource_tree().map_err(|e| {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
         })?;
-        let font = match (config.font_data, config.font_path.as_deref()) {
+        let base_font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
                 ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?
             }
@@ -263,10 +274,25 @@ impl HostRuntime {
                 }
             }
         };
+        let (font, fallback_font) = match config.overlay_font_data {
+            Some(bytes) => match ethornell_render::FontProvider::load_bytes(bytes, 0) {
+                Ok(overlay_font) => (overlay_font, Some(base_font)),
+                Err(error) => {
+                    tracing::warn!(%error, "invalid overlay font; falling back to default font");
+                    (base_font, None)
+                }
+            },
+            None => (base_font, None),
+        };
         let manager = policy.open_manager()?.for_native_bootstrap(None)?;
+        let encoding = match config.text_encoding {
+            Some(selected) => selected.resolve(&manager),
+            None if config.gbk => encoding_rs::GBK,
+            None => encoding_rs::SHIFT_JIS,
+        };
         let bytes = manager.read_decoded_from_archive("system.arc", "ipl._bp")?;
         let mut runtime = file_policy::scope(&policy, || {
-            snapshot::with_font(&font, || {
+            snapshot::with_fonts(&font, fallback_font.as_ref(), || {
                 let runtime = RuntimeEngine::new_explicit(
                     "system.arc:ipl._bp",
                     &bytes,
@@ -274,22 +300,22 @@ impl HostRuntime {
                     policy.resource.clone(),
                     false,
                     config.strict,
-                    if config.gbk {
-                        encoding_rs::GBK
-                    } else {
-                        encoding_rs::SHIFT_JIS
-                    },
+                    encoding,
                 )?;
                 if let Some(error) = snapshot::take_raster_error() {
                     return Err(EthornellError::Other(error));
                 }
                 if snapshot::take_missing_glyphs() {
-                    return Err(EthornellError::Other("font lacks bootstrap glyphs".into()));
+                    tracing::warn!("font lacks one or more bootstrap glyphs; continuing with fallback rendering");
                 }
                 Ok(runtime)
             })
         })?;
         runtime.use_host_clock();
+        // Hosted web/mobile canvases resize dynamically to any BGI display mode
+        // and scale into the host viewport, so expose at least a 1080p virtual
+        // desktop to Sys81:0E before scripts pick their startup resolution.
+        runtime.api.desktop_display_size = (1920, 1080);
         runtime.api.host.enabled = true;
         runtime.api.host.input_trace = config.trace;
         runtime.api.native_dialog_presentation = false;
@@ -326,6 +352,7 @@ impl HostRuntime {
             textures: BTreeMap::new(),
             presenter: frame_presenter::GpuPresenter::default(),
             font,
+            fallback_font,
             audio,
             backend: config.backend,
             input_queue: VecDeque::new(),
@@ -343,8 +370,9 @@ impl HostRuntime {
     pub fn scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let policy = self.policy.clone();
         let font = self.font.clone();
+        let fallback_font = self.fallback_font.clone();
         file_policy::scope(&policy, || {
-            snapshot::with_font(&font, || {
+            snapshot::with_fonts(&font, fallback_font.as_ref(), || {
                 let _glyphs = self.runtime.api.glyph_images.enter_session();
                 f(self)
             })
@@ -456,8 +484,16 @@ impl HostRuntime {
             renderer.try_resize(w, h)?;
             self.runtime.api.window_surface_width = w.min(i32::MAX as u32) as i32;
             self.runtime.api.window_surface_height = h.min(i32::MAX as u32) as i32;
+            self.runtime.api.desktop_display_size = (
+                self.runtime.api.desktop_display_size.0.max(w),
+                self.runtime.api.desktop_display_size.1.max(h),
+            );
         }
         Ok(())
+    }
+    /// Number of admitted engine frames stepped so far.
+    pub fn engine_frames(&self) -> u64 {
+        self.engine_frames
     }
     /// Native game dimensions, independent of the host viewport.
     pub fn screen_dimensions(&self) -> (u32, u32) {
@@ -519,6 +555,10 @@ impl HostRuntime {
     pub fn font(&self) -> FontArc {
         self.font.clone()
     }
+    /// Optional bundled CJK fallback font when an overlay font is primary.
+    pub fn fallback_font(&self) -> Option<FontArc> {
+        self.fallback_font.clone()
+    }
     #[cfg(any(
         target_os = "android",
         target_os = "ios",
@@ -540,6 +580,10 @@ impl HostRuntime {
         );
         self.runtime.api.window_surface_width = w.min(i32::MAX as u32) as i32;
         self.runtime.api.window_surface_height = h.min(i32::MAX as u32) as i32;
+        self.runtime.api.desktop_display_size = (
+            self.runtime.api.desktop_display_size.0.max(w),
+            self.runtime.api.desktop_display_size.1.max(h),
+        );
         let should_suspend =
             self.paused != 0 || !self.runtime.api.host.pending.is_empty() || self.closed;
         let audio = self.audio.as_mut();
@@ -783,13 +827,16 @@ impl HostRuntime {
             .vm
             .check_resource_budget(self.vm_budget)
             .map_err(|e| EthornellError::Other(e.to_string()))?;
+        if std::mem::take(&mut self.runtime.api.bootstrap_restarted) {
+            self.textures.clear();
+            self.presenter = frame_presenter::GpuPresenter::default();
+            self.input_queue.clear();
+        }
         if let Some(error) = snapshot::take_raster_error() {
             return Err(EthornellError::Other(error));
         }
         if snapshot::take_missing_glyphs() {
-            return Err(EthornellError::Other(
-                "font lacks required CPU bitmap/text glyphs".into(),
-            ));
+            tracing::warn!("font lacks one or more CPU bitmap/text glyphs; continuing with fallback rendering");
         }
         if let Some(message) = self.runtime.api.host.fatal.take() {
             return Err(EthornellError::Other(message));
@@ -822,6 +869,9 @@ impl HostRuntime {
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
+        if self.runtime.api.load_pacing_yielded {
+            return self.sync_audio();
+        }
         renderer.check_gpu()?;
         renderer.set_virtual_size(
             self.runtime.api.screen_width.max(1) as f32,
@@ -836,7 +886,9 @@ impl HostRuntime {
             renderer.submit(&commands);
         }
         self.runtime.api.performance_profile.end(changed);
-        renderer.render()?;
+        if renderer.is_dirty() {
+            renderer.render()?;
+        }
         self.runtime.api.presentation_state =
             self.runtime
                 .api
@@ -989,6 +1041,7 @@ impl RuntimeEngine {
             4096,
         );
         vm.set_native_abi_profile(profile.abi);
+        vm.set_native_abi_extensions(profile.abi_extensions);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
         vm.set_unicode_glyph_bridge(profile.unicode_glyph_bridge);
         vm.set_graph_text_encoding(encoding);
@@ -1188,8 +1241,11 @@ mod tests {
                 user_root: user.clone(),
                 font_path: None,
                 font_data: None,
+                overlay_font_data: None,
+                overlay_roots: Vec::new(),
                 font_face_index: 0,
                 gbk: false,
+                text_encoding: None,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1288,8 +1344,11 @@ mod tests {
                 user_root: user.clone(),
                 font_path: None,
                 font_data: None,
+                overlay_font_data: None,
+                overlay_roots: Vec::new(),
                 font_face_index: 0,
                 gbk: true,
+                text_encoding: None,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1402,6 +1461,33 @@ mod tests {
             admit_step(&mut last_tick, &mut carry, 56_000_000).unwrap(),
             Some(16)
         );
+    }
+
+    #[test]
+    fn admit_step_tolerates_60hz_timer_jitter_without_halving_fps() {
+        let mut last_tick = None;
+        let mut carry = 0;
+        assert_eq!(admit_step(&mut last_tick, &mut carry, 0).unwrap(), None);
+        // Alternating 15.4 ms and 17.9 ms browser timer ticks average 60 Hz.
+        let mut now = 0u64;
+        let mut passes = 0u64;
+        for step in 0..60 {
+            now += if step % 2 == 0 { 15_400_000 } else { 17_933_333 };
+            if admit_step(&mut last_tick, &mut carry, now).unwrap().is_some() {
+                passes += 1;
+            }
+        }
+        assert_eq!(passes, 60);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hosted_runtime_exposes_hd_virtual_desktop_to_sys81_0e() {
+        let (root, mut host) = minimal_host("virtual-desktop");
+        let (w, h) = ethornell_vm::SysApi::desktop_display_size(&mut host.runtime.api);
+        assert!(w >= 1920 && h >= 1080, "expected >= 1920x1080, got {w}x{h}");
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
     }
     #[test]
     fn native_host_routing_is_group_specific_and_nonhost_queries_fall_through() {
@@ -1527,10 +1613,13 @@ mod tests {
         let runtime = HostRuntime::create(HostConfig {
             resource_root: resource,
             user_root: user,
-            font_path: None,
+            font_path: std::env::var_os("ETHORNELL_FONT").map(PathBuf::from),
             font_data: None,
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
             font_face_index: 0,
             gbk: true,
+            text_encoding: None,
             backend: 0,
             strict: false,
             trace: false,
@@ -1539,6 +1628,56 @@ mod tests {
         .unwrap();
         (root, runtime)
     }
+    #[test]
+    #[cfg(unix)]
+    fn hosted_sys80_e1_self_restart_reboots_in_process_and_rejects_external_programs() {
+        let (root, mut host) = minimal_host("self-restart");
+        std::fs::write(root.join("resource/amairo.exe"), b"MZ").unwrap();
+        // External program remains denied.
+        let external = HostRequest::Native {
+            opcode: ethornell_vm::NativeOpcode { group: 0x80, id: 0xE1 },
+            args: vec![
+                Value::Str("".into()),
+                Value::Str("cmd.exe /c echo hi".into()),
+                Value::Int(0),
+            ],
+        };
+        assert!(host.scope(|h| h.runtime.api.begin_host_request(&external)).is_err());
+        host.runtime.api.host.fatal = None;
+
+        // Game's own executable passes begin_host_request and translates schedule_restart
+        // into an in-process bootstrap restart preserving host policies.
+        let self_cmd = "amairo.exe \"Do not use mutex.\" \"\"";
+        let allowed = HostRequest::Native {
+            opcode: ethornell_vm::NativeOpcode { group: 0x80, id: 0xE1 },
+            args: vec![
+                Value::Str("".into()),
+                Value::Str(self_cmd.into()),
+                Value::Int(0),
+            ],
+        };
+        assert_eq!(
+            host.scope(|h| h.runtime.api.begin_host_request(&allowed)).unwrap(),
+            None
+        );
+        host.scope(|h| {
+            ethornell_vm::SysApi::schedule_restart(
+                &mut h.runtime.api,
+                "bgi-resource",
+                "bgi-resource\\amairo.exe \"bgi-resource\" \"Do not use mutex.\"",
+                None,
+            );
+            assert!(h.runtime.api.host.fatal.is_none());
+            let restarted = h.runtime.take_restart().expect("in-process self-restart");
+            assert!(restarted.api.host.enabled);
+            assert!(restarted.api.bootstrap_restarted);
+            assert_eq!(restarted.api.desktop_display_size, (1920, 1080));
+            assert_eq!(restarted.vm.graph_text_encoding(), encoding_rs::GBK);
+        });
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     #[cfg(unix)]
     fn bootstrap_restart_preserves_session_text_encoding() {
@@ -1646,5 +1785,204 @@ mod tests {
         assert_eq!(api.queued_system_events.pop_front(), Some([2, 0, 0]));
         api.native_system.native_close_mode = 1;
         assert!(api.handle_host_window_close("android-test"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn graph90_c0_header_only_allocates_zeroed_cbg_bitmap_with_embedded_point() {
+        let (root, mut host) = minimal_host("c0-header-only");
+        // Write a synthetic BURIKO ARC20 archive containing a 48-byte CBG v1 header
+        // with NO compressed body bytes; Graph90:C0 must allocate the zeroed bitmap
+        // directly from the header prefix without decoding image data.
+        let mut cbg_hdr = vec![0u8; 0x30];
+        cbg_hdr[..15].copy_from_slice(b"CompressedBG___");
+        cbg_hdr[0x10..0x12].copy_from_slice(&32u16.to_le_bytes()); // width = 32
+        cbg_hdr[0x12..0x14].copy_from_slice(&16u16.to_le_bytes()); // height = 16
+        cbg_hdr[0x14..0x18].copy_from_slice(&32u32.to_le_bytes()); // bpp = 32 (format 2)
+        cbg_hdr[0x18..0x1A].copy_from_slice(&0u16.to_le_bytes());  // image_subtype = 0
+        cbg_hdr[0x1A..0x1C].copy_from_slice(&1u16.to_le_bytes());  // embedded_point_flag = 1
+        cbg_hdr[0x1C..0x1E].copy_from_slice(&12u16.to_le_bytes());
+        cbg_hdr[0x1E..0x20].copy_from_slice(&24u16.to_le_bytes());
+        cbg_hdr[0x2E..0x30].copy_from_slice(&1u16.to_le_bytes()); // version = 1
+
+        let mut arc = b"BURIKO ARC20".to_vec();
+        arc.extend_from_slice(&1u32.to_le_bytes());
+        let mut name = [0u8; 0x60];
+        name[..7].copy_from_slice(b"bg_stub");
+        arc.extend_from_slice(&name);
+        arc.extend_from_slice(&0u32.to_le_bytes());
+        arc.extend_from_slice(&(cbg_hdr.len() as u32).to_le_bytes());
+        arc.extend_from_slice(&[0; 24]);
+        arc.extend_from_slice(&cbg_hdr);
+        std::fs::write(root.join("resource/data02000.arc"), arc).unwrap();
+
+        // Reload resource manager to pick up data02000.arc.
+        let manager = ethornell_archive::ResourceManager::open_game(root.join("resource")).unwrap();
+        host.runtime.api.manager = manager;
+
+        let stack = vec![
+            Value::Int(7),
+            Value::Str("data02000.arc".into()),
+            Value::Str("bg_stub".into()),
+        ];
+        let mut frame = ethornell_vm::NativeCallFrame::new(
+            ethornell_vm::NativeOpcode { group: 0x90, id: 0xC0 },
+            stack,
+        );
+        let result = ethornell_vm::GraphApi::call_graph(&mut host.runtime.api, &mut frame);
+        assert!(result.is_ok(), "Graph90:C0 failed: {result:?}");
+        assert_eq!(host.runtime.api.bitmap_dimensions.get(&7), Some(&(32, 16)));
+        assert_eq!(host.runtime.api.bitmap_formats.get(&7), Some(&2));
+        assert_eq!(host.runtime.api.bitmap_auxiliary_pairs.get(&7), Some(&[12, 24]));
+        let img = host.runtime.api.graph_images.get("runtime:bitmap:7").unwrap();
+        assert_eq!((img.width, img.height), (32, 16));
+        assert!(img.rgba.iter().all(|&b| b == 0));
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn overlay_roots_hide_metadata_detect_gbk_and_redirect_custom_user_save_dir() {
+        fn make_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PackFile    ");
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            let mut offset = 0u32;
+            for (name, data) in entries {
+                let mut raw = [0u8; 16];
+                raw[..name.len()].copy_from_slice(name.as_bytes());
+                out.extend_from_slice(&raw);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&[0u8; 8]);
+                offset += data.len() as u32;
+            }
+            for (_, data) in entries {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+
+        fn make_bcs(text: &str, encoding: &'static encoding_rs::Encoding) -> Vec<u8> {
+            let encoded = encoding.encode(text).0.into_owned();
+            let mut out = b"BurikoCompiledScriptVer1.00\0".to_vec();
+            out.extend_from_slice(&12u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for word in [3u32, 16, 0x140, 0x1b] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            out.extend_from_slice(&encoded);
+            out.push(0);
+            out
+        }
+
+        static N: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-host-overlay-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let resource = root.join("resource");
+        let user_orig = root.join("user-orig");
+        let user_chs = root.join("user-chs");
+        std::fs::create_dir_all(resource.join(".retrom/patches/chs")).unwrap();
+        std::fs::create_dir_all(resource.join(".retrom/launches")).unwrap();
+        std::fs::create_dir_all(&user_orig).unwrap();
+        std::fs::create_dir_all(&user_chs).unwrap();
+
+        let jp_script = make_bcs(
+            &"日本語のシナリオテキストです。おはよう世界。".repeat(8),
+            encoding_rs::SHIFT_JIS,
+        );
+        let gbk_script = make_bcs(
+            &"终有一日愿遂彼空的简体中文剧情对话测试文本，绿野与大家的故事。".repeat(8),
+            encoding_rs::GBK,
+        );
+        std::fs::write(resource.join("system.arc"), make_pack(&[("ipl._bp", &[0x17])])).unwrap();
+        std::fs::write(resource.join("data010.arc"), make_pack(&[("scene01", &jp_script)])).unwrap();
+        std::fs::write(resource.join("sysprg.arc"), make_pack(&[("scrmsg._bp", b"base")])).unwrap();
+        std::fs::write(
+            resource.join(".retrom/patches/chs/data010.arc"),
+            make_pack(&[("scene01", &gbk_script)]),
+        )
+        .unwrap();
+        std::fs::write(
+            resource.join(".retrom/patches/chs/sysprg.arc"),
+            make_pack(&[("scrmsg._bp", b"arc-ovl")]),
+        )
+        .unwrap();
+        std::fs::write(
+            resource.join(".retrom/patches/chs/scrmsg._bp"),
+            b"loose-ovl",
+        )
+        .unwrap();
+        std::fs::write(
+            resource.join(".retrom/launches/chs.json"),
+            br#"{"kind":"BGI_RESOURCE_PATCH","version":1}"#,
+        )
+        .unwrap();
+
+        // 1. Original launch: hides .retrom/, detects Shift-JIS.
+        let orig = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: user_orig,
+            font_path: std::env::var_os("ETHORNELL_FONT").map(PathBuf::from),
+            font_data: None,
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::Auto),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(orig.runtime.vm.graph_text_encoding(), encoding_rs::SHIFT_JIS);
+        assert!(orig.policy.metadata("bgi-resource/.retrom/patches/chs/scrmsg._bp").is_none());
+        assert!(orig.policy.metadata("bgi-resource/.retrom/launches/chs.json").is_none());
+        assert!(orig.policy.enumerate("bgi-resource/.retrom/*", true, 0, false).is_err());
+        let listed = orig.policy.enumerate("bgi-resource/*", false, 0, true).unwrap();
+        assert!(!listed.iter().any(|name| name.eq_ignore_ascii_case(".retrom")));
+        let base_scrmsg = orig.runtime.api.manager.find_in_archive("sysprg.arc", "scrmsg._bp").unwrap();
+        assert_eq!(orig.runtime.api.manager.read_by_entry_decoded(&base_scrmsg).unwrap(), b"base");
+        drop(orig);
+
+        // 2. Patched launch: auto-detects GBK, loose file shadows overlay .arc, custom save dir aliases into bgi-user/.
+        let chs = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: user_chs.clone(),
+            font_path: std::env::var_os("ETHORNELL_FONT").map(PathBuf::from),
+            font_data: None,
+            overlay_font_data: None,
+            overlay_roots: vec![".retrom/patches/chs".into()],
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::Auto),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(chs.runtime.vm.graph_text_encoding(), encoding_rs::GBK);
+        let ovl_scrmsg = chs.runtime.api.manager.find_in_archive("sysprg.arc", "scrmsg._bp").unwrap();
+        assert_eq!(chs.runtime.api.manager.read_by_entry_decoded(&ovl_scrmsg).unwrap(), b"loose-ovl");
+
+        // Custom save dir (e.g. Data_CHS) created via create_directory redirects into bgi-user/, never bgi-resource/.
+        assert!(chs.policy.atomic_write("bgi-resource/UncreatedDir/slot", b"no").is_err());
+        chs.policy.create_directory("bgi-resource\\Data_CHS").unwrap();
+        assert!(!resource.join("Data_CHS").exists());
+        assert!(chs.policy.user_metadata("bgi-resource\\Data_CHS").unwrap().is_dir());
+        chs.policy.atomic_write("bgi-resource\\Data_CHS\\BGI0000.cad", b"save-ok").unwrap();
+        assert_eq!(chs.policy.read_user("bgi-resource\\data_chs\\BGI0000.cad").unwrap(), b"save-ok");
+        assert_eq!(std::fs::read(user_chs.join("Data_CHS/BGI0000.cad")).unwrap(), b"save-ok");
+
+        drop(chs);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

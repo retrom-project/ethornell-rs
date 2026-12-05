@@ -77,6 +77,21 @@ pub(crate) fn select(manager: &ResourceManager, label: Option<&str>) -> &'static
     let mut probes = 0;
     let mut read_bytes = 0;
     let mut candidates = manager.list();
+    let scenario_entry_names: BTreeSet<String> = candidates
+        .iter()
+        .filter(|entry| {
+            let archive = entry
+                .archive_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            archive.starts_with("data01")
+                || archive.contains("script")
+                || archive.contains("scenario")
+        })
+        .map(|entry| entry.entry_name.to_ascii_lowercase())
+        .collect();
     // Scenario archives normally use data01xxx.arc. Other archive names are
     // supported, but images and sound must not consume the probe budget first.
     candidates.retain(|entry| {
@@ -87,22 +102,47 @@ pub(crate) fn select(manager: &ResourceManager, label: Option<&str>) -> &'static
             .unwrap_or_default()
             .to_string_lossy();
         !name.ends_with("._bp")
+            && !name.ends_with(".gdb")
+            && !name.ends_with(".hvl")
+            && !name.ends_with(".ogg")
+            && !name.ends_with(".wav")
+            && !name.ends_with(".mp3")
+            && !name.ends_with(".mpg")
+            && !name.ends_with(".mpeg")
+            && !name.ends_with(".wmv")
+            && !name.ends_with(".png")
+            && !name.ends_with(".jpg")
+            && !name.ends_with(".bmp")
+            && !name.ends_with(".ttf")
+            && !name.ends_with(".otf")
+            && !name.ends_with(".dll")
+            && !name.ends_with(".exe")
             && !archive.eq_ignore_ascii_case("sysgrp.arc")
             && !archive.eq_ignore_ascii_case("sysprg.arc")
             && !archive.eq_ignore_ascii_case("system.arc")
             && entry.packed_size <= MAX_RESOURCE_BYTES
     });
     candidates.sort_by_cached_key(|entry| {
+        let is_overlay = manager.is_overlay_entry(entry);
         let archive = entry
             .archive_path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
+        let entry_lower = entry.entry_name.to_ascii_lowercase();
         let scenario = archive.starts_with("data01")
             || archive.contains("script")
-            || archive.contains("scenario");
-        (!scenario, archive, entry.entry_name.to_ascii_lowercase())
+            || archive.contains("scenario")
+            || (is_overlay
+                && manager.is_loose_overlay_entry(entry)
+                && scenario_entry_names.contains(&entry_lower));
+        (
+            !is_overlay,
+            !scenario,
+            archive,
+            entry_lower,
+        )
     });
     for entry in candidates {
         if probes >= MAX_PROBES || sample.len() >= MAX_SAMPLE_BYTES {

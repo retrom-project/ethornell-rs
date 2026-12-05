@@ -119,7 +119,7 @@ pub const DEFAULT_COOPERATIVE_WATCHDOG_STEPS: usize = TARGET_COOPERATIVE_QUANTUM
 static NEXT_VM_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub type VmResult<T> = std::result::Result<T, VmError>;
-pub use ethornell_script::native_abi::NativeAbiProfile;
+pub use ethornell_script::native_abi::{NativeAbiExtensions, NativeAbiProfile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmError {
@@ -423,11 +423,17 @@ pub trait SysApi {
 
     /// Load a maintained portable extension, not the game's executable DLL.
     /// Native failure statuses are 1 (not found) and 2 (missing entry point).
-    /// An existing library without a portable implementation fails visibly.
+    /// Windows-native companion DLLs (such as OnlineStorageManager.dll) cannot
+    /// be loaded in the portable runtime, so report native status 1 and let
+    /// scripts fall back gracefully to local operation.
     fn load_native_extension(&mut self,path:&str) -> VmResult<Result<Box<dyn NativeExtension>,i32>> {
         if self.path_exists(path) || self.path_exists(&format!("{path}.dll")) {
-            Err(VmError::Runtime(format!("native extension {path:?} has no portable host implementation")))
-        } else {Ok(Err(1))}
+            tracing::warn!(
+                path,
+                "native extension DLL has no portable host implementation; reporting unavailable"
+            );
+        }
+        Ok(Err(1))
     }
 
     /// Legacy desktop System81 helpers may use std::fs as a fallback. Sandboxed
@@ -547,6 +553,25 @@ pub trait SysApi {
 
     fn load_file_bytes(&mut self, _archive: &str, _file: &str) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Reads up to `length` decoded bytes starting at `offset`, returning
+    /// `(bytes, total_decoded_len)`. Implementations may serve partial reads
+    /// of uncompressed archive entries without loading the whole entry.
+    fn load_file_bytes_range(
+        &mut self,
+        archive: &str,
+        file: &str,
+        offset: usize,
+        length: usize,
+    ) -> Option<(Vec<u8>, usize)> {
+        let bytes = self.load_file_bytes(archive, file)?;
+        let total = bytes.len();
+        if offset >= total || length == 0 {
+            return Some((Vec::new(), total));
+        }
+        let end = offset.saturating_add(length).min(total);
+        Some((bytes[offset..end].to_vec(), total))
     }
 
     /// Bytes of a file on disk only, no archive fallback; `path` is a
@@ -675,6 +700,13 @@ pub trait SysApi {
     /// methods require equivalent policy checks; this hook alone is no sandbox.
     fn write_file_bytes(&mut self, _path: &str, _bytes: &[u8]) -> bool {
         false
+    }
+
+    /// Best-effort diagnostic log write (`BGIError.txt`) after a VM runtime
+    /// error. Hosts with a read-only resource root must not let a denied log
+    /// write mask the original VM error.
+    fn write_error_log(&mut self, path: &str, bytes: &[u8]) {
+        let _ = self.write_file_bytes(path, bytes);
     }
 
     fn read_user_file_bytes(&mut self, _path: &str) -> Option<Vec<u8>> {
@@ -1198,6 +1230,13 @@ pub trait SysApi {
     }
 
     fn take_frame_yield(&mut self) -> bool {
+        false
+    }
+
+    /// True once a heavy asset decode has cooperatively paused the current
+    /// scheduler pass so the host presenter can yield a frame without running
+    /// unrelated threads against mid-transition state.
+    fn should_pause_for_load_pacing(&self) -> bool {
         false
     }
 }
@@ -2498,6 +2537,7 @@ fn placeholder_loaded_program(
 pub struct Vm {
     parallel_worker_index:Option<i32>,
     native_abi_profile: NativeAbiProfile,
+    native_abi_extensions: NativeAbiExtensions,
     modern_pointer_tags: bool,
     unicode_glyph_bridge: bool,
     trace_id: u64,
@@ -2519,6 +2559,8 @@ pub struct Vm {
     /// the BP file header before appending code to CThread+0x2C, while the
     /// parser retains file offsets; this table bridges those two address spaces.
     program_code_bases: Vec<u32>,
+    /// Dense offset->pc lookup tables mirroring `programs` for O(1) branch dispatch.
+    program_label_tables: Vec<(u32, Arc<Vec<u32>>)>,
     /// Whether a program still occupies the target thread's append-only code
     /// region. Freed modules remain in `programs` only for stable Rust indices.
     program_active: Vec<bool>,
@@ -2565,6 +2607,8 @@ pub struct Vm {
     system80_shared: Arc<Mutex<system80_state::System80SharedState>>,
     /// Process-global state owned by the target System81 extended dispatcher.
     system81_shared: Arc<Mutex<system81_state::System81SharedState>>,
+    /// Lock-free mirror of `system81_shared.memory_guard.enabled` for VM writes.
+    memory_guard_enabled: Arc<std::sync::atomic::AtomicBool>,
     script_records: BTreeMap<u32, String>,
     /// Target System80:0x84/0x85 resource-name namespace.
     ///
@@ -2717,13 +2761,17 @@ impl ReadFlagBits {
     }
 }
 
-/// Split Shift-JIS bytes into target characters (`sub_495990`: a lead byte
-/// consumes the following byte too).
-fn sjis_units(bytes: &[u8]) -> Vec<&[u8]> {
+/// Split Shift-JIS or GBK bytes into target characters (`sub_495990`: a lead
+/// byte consumes the following byte too).
+fn mbcs_units(bytes: &[u8], gbk: bool) -> Vec<&[u8]> {
     let mut units = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        let lead = matches!(bytes[i], 0x81..=0x9f | 0xe0..=0xfc);
+        let lead = if gbk {
+            matches!(bytes[i], 0x81..=0xfe)
+        } else {
+            matches!(bytes[i], 0x81..=0x9f | 0xe0..=0xfc)
+        };
         let width = if lead { 2 } else { 1 }.min(bytes.len() - i);
         units.push(&bytes[i..i + width]);
         i += width;
@@ -2735,14 +2783,18 @@ fn sjis_units(bytes: &[u8]) -> Vec<&[u8]> {
 /// mismatch the current character is not retried as a match start, so e.g.
 /// `aab` is not found in `aaab`. Returns the byte offset of the match.
 fn target_find_mbs(needle: &[u8], haystack: &[u8]) -> Option<usize> {
-    let needle = sjis_units(needle);
+    target_find_mbs_for_encoding(needle, haystack, false)
+}
+
+fn target_find_mbs_for_encoding(needle: &[u8], haystack: &[u8], gbk: bool) -> Option<usize> {
+    let needle = mbcs_units(needle, gbk);
     if needle.is_empty() {
         return None;
     }
     let mut matched = 0usize;
     let mut start = 0usize;
     let mut position = 0usize;
-    for unit in sjis_units(haystack) {
+    for unit in mbcs_units(haystack, gbk) {
         if unit == needle[matched] {
             if matched == 0 {
                 start = position;
@@ -2762,10 +2814,19 @@ fn target_find_mbs(needle: &[u8], haystack: &[u8]) -> Option<usize> {
 /// `sub_495A80` as used by BP opcode 0x67: returns the rewritten bytes and
 /// the replacement count.
 fn target_strreplace(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> (Vec<u8>, i32) {
+    target_strreplace_for_encoding(haystack, needle, replacement, false)
+}
+
+fn target_strreplace_for_encoding(
+    haystack: &[u8],
+    needle: &[u8],
+    replacement: &[u8],
+    gbk: bool,
+) -> (Vec<u8>, i32) {
     let mut out = Vec::with_capacity(haystack.len());
     let mut rest = haystack;
     let mut count = 0i32;
-    while let Some(at) = target_find_mbs(needle, rest) {
+    while let Some(at) = target_find_mbs_for_encoding(needle, rest, gbk) {
         out.extend_from_slice(&rest[..at]);
         out.extend_from_slice(replacement);
         rest = &rest[at + needle.len()..];
@@ -2888,6 +2949,8 @@ impl Vm {
         self.operand_slots_synced_len = 0;
         self.programs.clear();
         self.programs.push(program.clone());
+        self.program_label_tables.clear();
+        self.program_label_tables.push(build_label_table(program));
         self.program_code_bases.clear();
         self.program_code_bases.push(0);
         if install_code {
@@ -2983,7 +3046,9 @@ impl Vm {
         // 48D860 skips every non-owner before polling its CProcedure or
         // executing BP instructions. Child pumping above still reaches the
         // owner when the root itself is excluded.
-        let procedure_wait = if self
+        let procedure_wait = if api.should_pause_for_load_pacing() {
+            Some(VmStopReason::Yielded)
+        } else if self
             .exclusive_thread_id
             .is_some_and(|owner| owner != self.thread.thread_id())
         {
@@ -3141,7 +3206,7 @@ impl Vm {
                         stop_reason = signal.stop_reason();
                         break;
                     }
-                    if api.take_frame_yield() {
+                    if inst.opcode.code() >= 0x80 && api.take_frame_yield() {
                         stop_reason = VmStopReason::Yielded;
                         break;
                     }
@@ -3360,10 +3425,12 @@ impl Vm {
             module_size: 0,
             code: std::sync::Arc::new(Vec::new()),
         });
+        self.program_label_tables.push((0, Arc::new(Vec::new())));
         self.current_program = self.programs.len() - 1;
         self.pc = 0;
         let result = self.dispatch_program(self.current_program, instruction, api, false, false);
         self.programs.pop();
+        self.program_label_tables.pop();
         self.current_program = old_program;
         self.pc = old_pc;
         result
@@ -3576,7 +3643,7 @@ impl Vm {
                     value = %value_summary(&value),
                     "VM move_arg"
                 );
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f4
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -3702,7 +3769,7 @@ impl Vm {
                 } else {
                     self.pop_value()?
                 };
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f0
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -4111,7 +4178,14 @@ impl Vm {
                 let dst = self.pop_ptr()?;
                 let (replaced, count) = if let Some(limit) = self.native_string_probe_limit() {
                     version_system::replace_native_string(&haystack, &needle, &replacement, limit, self.native_utf8_enabled())?
-                } else { target_strreplace(&haystack, &needle, &replacement) };
+                } else {
+                    target_strreplace_for_encoding(
+                        &haystack,
+                        &needle,
+                        &replacement,
+                        self.is_gbk_text_encoding(),
+                    )
+                };
                 self.write_c_string_native_bytes(dst, &replaced)?;
                 self.push_value(Value::Int(count));
             }
@@ -4128,7 +4202,10 @@ impl Vm {
                 // Modern uses the same conversion (Lovepical 4D1ED0 ->
                 // 4F5C50), while legacy 4745A0/ESchoolLife 47F1F0 compare
                 // bytes. Only the fused handler explicitly guards NULL.
-                let wide = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+                let wide = matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+                ) || self.native_abi_extensions.bp69_wide_compare;
                 let null_operand = self.native_abi_profile == NativeAbiProfile::ModernFused && (0..2).any(|from_top| {
                     self.operand_from_top(from_top).is_some_and(|operand| {
                         matches!(self.operand_value(operand), Value::None | Value::Int(0) | Value::Ptr(0))
@@ -4165,15 +4242,27 @@ impl Vm {
             }
             BpOpcode::Known { code: 0x6c, .. } => {
                 let bytes = self.pop_native_string_bytes()?;
-                let modern = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+                let pushes_width = matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+                ) || self.native_abi_extensions.bp6c_pushes_width;
                 let kind = self.native_string_probe_limit().map_or(0, |limit| version_system::encoding_kind(&bytes, limit));
-                let (width, value, double) = version_system::character_info(&bytes, kind)?;
-                // Modern 1400CAA10 pushes consumed bytes BEFORE the three
-                // legacy outputs. Missing that fourth result corrupts BP's
-                // operand ring even though all dispatch slots are present.
-                if modern { self.push_value(Value::Int(width as i32)); }
-                let delimiter = if kind == 0 { is_sjis_delimiter(value as u16) }
-                    else { version_system::unicode_delimiter(value) };
+                let is_gbk = self.is_gbk_text_encoding();
+                let (width, value, double) =
+                    version_system::character_info_for_encoding(&bytes, kind, is_gbk)?;
+                // Modern 1400CAA10 and BGI 1.656+ push consumed bytes BEFORE
+                // the three legacy outputs. Missing that fourth result corrupts
+                // BP's operand ring even though all dispatch slots are present.
+                if pushes_width { self.push_value(Value::Int(width as i32)); }
+                let delimiter = if kind == 0 {
+                    if is_gbk {
+                        version_system::is_gbk_delimiter(value as u16)
+                    } else {
+                        is_sjis_delimiter(value as u16)
+                    }
+                } else {
+                    version_system::unicode_delimiter(value)
+                };
                 self.push_value(Value::Int(value as i32));
                 self.push_value(Value::Int(i32::from(double)));
                 self.push_value(Value::Int(i32::from(delimiter)));
@@ -4186,7 +4275,7 @@ impl Vm {
                 let cp932 = self.native_string_probe_limit().is_none_or(|limit| version_system::encoding_kind(&bytes, limit) == 0);
                 let mut index = 0;
                 while index < bytes.len() {
-                    if cp932 && is_sjis_lead_byte(bytes[index]) && index + 1 < bytes.len() {
+                    if cp932 && self.is_mbcs_lead_byte(bytes[index]) && index + 1 < bytes.len() {
                         index += 2;
                     } else {
                         bytes[index].make_ascii_lowercase();
@@ -4699,12 +4788,12 @@ impl Vm {
                 let result = if let Some(result) = direct_version_result {
                     result
                 } else if (code, id) == (0x92, 0x0e)
-                    && matches!(
+                    && (matches!(
                         self.native_abi_profile,
                         NativeAbiProfile::HoukagoFd
                             | NativeAbiProfile::Modern
                             | NativeAbiProfile::ModernFused
-                    )
+                    ) || self.native_abi_extensions.graph92_0e)
                 {
                     let pointer = self.pop_ptr()?;
                     let count = self.pop_int()?;
@@ -4732,12 +4821,12 @@ impl Vm {
                     api.set_named_font_tracking(&name, tracking)?;
                     Value::None
                 } else if (code, id) == (0x92, 0x95)
-                    && matches!(
+                    && (matches!(
                         self.native_abi_profile,
                         NativeAbiProfile::HoukagoFd
                             | NativeAbiProfile::Modern
                             | NativeAbiProfile::ModernFused
-                    )
+                    ) || self.native_abi_extensions.graph92_95)
                 {
                     let window = self.pop_int()?;
                     let value = api.window_last_text_extent(window).ok_or_else(|| {
@@ -5769,7 +5858,7 @@ impl Vm {
                         self.memory[range.clone()].fill(0);
                         for (index, record) in records.into_iter().take(count).enumerate() {
                             let base = range.start + index * 128;
-                            let (encoded, _, _) = encoding_rs::SHIFT_JIS.encode(&record.text);
+                            let encoded = self.encode_display_string(&record.text);
                             let text_len = encoded.len().min(95);
                             self.memory[base..base + text_len]
                                 .copy_from_slice(&encoded[..text_len]);
@@ -6244,7 +6333,8 @@ impl Vm {
                 } else if (code, id) == (0xb0, 0x27) {
                     let destination = self.pop_ptr()?;
                     let text = api.current_user_text();
-                    let bytes_written = self.write_c_string_bounded(destination, &text, 255)?;
+                    let bytes_written =
+                        self.write_c_string_display_bounded(destination, &text, 255)?;
                     Some(Value::Int(bytes_written as i32))
                 } else if user_dialog::is_user_dialog(code, id) {
                     let (request, sink) =
@@ -7379,22 +7469,61 @@ impl Vm {
     pub fn native_abi_profile(&self) -> NativeAbiProfile {
         self.native_abi_profile
     }
+    pub fn set_native_abi_extensions(&mut self, extensions: NativeAbiExtensions) {
+        self.native_abi_extensions = extensions;
+        for task in &mut self.async_tasks {
+            task.vm.set_native_abi_extensions(extensions);
+        }
+    }
+    pub fn native_abi_extensions(&self) -> NativeAbiExtensions {
+        self.native_abi_extensions
+    }
     fn effective_arg_count(&self, group: u8, id: u16) -> Option<usize> {
-        native_abi::lookup_profile(self.native_abi_profile, group, id)
-            .map(|a| a.argc)
-            .or_else(|| known_call_arg_count(group, id))
+        native_abi::lookup_profile_with_extensions(
+            self.native_abi_profile,
+            self.native_abi_extensions,
+            group,
+            id,
+        )
+        .map(|a| a.argc)
+        .or_else(|| known_call_arg_count(group, id))
     }
     fn effective_output_count(&self, group: u8, id: u16) -> usize {
-        native_abi::lookup_profile(self.native_abi_profile, group, id)
-            .map(|a| a.stack_outputs)
-            .unwrap_or_else(|| known_call_stack_output_count(group, id))
+        native_abi::lookup_profile_with_extensions(
+            self.native_abi_profile,
+            self.native_abi_extensions,
+            group,
+            id,
+        )
+        .map(|a| a.stack_outputs)
+        .unwrap_or_else(|| known_call_stack_output_count(group, id))
     }
     fn effective_procedure(&self, group: u8, id: u16) -> bool {
-        native_abi::lookup_profile(self.native_abi_profile, group, id)
-            .map(|a| a.installs_procedure)
-            .unwrap_or_else(|| native_abi::installs_procedure(group, id))
+        native_abi::lookup_profile_with_extensions(
+            self.native_abi_profile,
+            self.native_abi_extensions,
+            group,
+            id,
+        )
+        .map(|a| a.installs_procedure)
+        .unwrap_or_else(|| native_abi::installs_procedure(group, id))
     }
     fn effective_strict_support(&self, opcode: NativeOpcode) -> bool {
+        if match (opcode.group, opcode.id) {
+            (0x80, 0xec..=0xee) => self.native_abi_extensions.sys80_ec,
+            (0x81, 0x01) => self.native_abi_extensions.sys81_01,
+            (0x81, 0x02) => self.native_abi_extensions.sys81_02,
+            (0x81, 0x03) => self.native_abi_extensions.sys81_03,
+            (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x91, 0x04) => self.native_abi_extensions.graph91_04,
+            (0x92, 0x0e) => self.native_abi_extensions.graph92_0e,
+            (0x92, 0x94) => self.native_abi_extensions.graph92_94,
+            (0x92, 0x95) => self.native_abi_extensions.graph92_95,
+            (0xb0, 0xc8) => self.native_abi_extensions.user_b0_c8,
+            _ => false,
+        } {
+            return true;
+        }
         if matches!(
             self.native_abi_profile,
             NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
@@ -7709,7 +7838,8 @@ impl Vm {
     /// Programs started by other means (for example `0xFF script_load`) do not
     /// occupy the thread's code region.
     pub(crate) fn module_chain_code_used(&self) -> u32 {
-        let initial = if self.target_loaded_programs.contains(&0) {
+        let initial = if self.child_thread_tag.is_some() || self.target_loaded_programs.contains(&0)
+        {
             0
         } else {
             self.programs
@@ -7832,6 +7962,7 @@ impl Vm {
         if let Some(name) = program.script_name.clone() {
             self.program_cache.insert(name, index);
         }
+        self.program_label_tables.push(build_label_table(&program));
         self.programs.push(program);
         self.program_code_bases.push(code_base);
         self.program_active.push(true);
@@ -7894,6 +8025,7 @@ impl Vm {
             self.program_cache.insert(name, index);
         }
         self.install_module_code(code_base, &program.code);
+        self.program_label_tables.push(build_label_table(&program));
         self.programs.push(program);
         self.program_code_bases.push(code_base);
         self.program_active.push(true);
@@ -8002,6 +8134,7 @@ impl Vm {
             .find_map(|(index, loaded)| (loaded == program).then_some(index))
     }
 
+    #[inline(always)]
     fn push_value(&mut self, value: Value) {
         if self.operand_slots.len() != OPERAND_STACK_CAPACITY {
             self.operand_slots = vec![Value::Int(0); OPERAND_STACK_CAPACITY];
@@ -8019,6 +8152,7 @@ impl Vm {
         self.thread.sync_operand_index(self.stack.len());
     }
 
+    #[inline(always)]
     fn pop_value(&mut self) -> VmResult<Value> {
         if let Some(value) = self.stack.pop() {
             self.operand_slots_synced_len = self.operand_slots_synced_len.min(self.stack.len());
@@ -8220,6 +8354,7 @@ impl Vm {
         Ok(start..end)
     }
 
+    #[inline(always)]
     fn read_int(&self, ptr: u32, width: u8) -> VmResult<u32> {
         if let Some(value) = self.scenario_guarded_read_int(ptr, width) {
             let size = 1usize << width.min(2);
@@ -8243,6 +8378,7 @@ impl Vm {
         Ok(value)
     }
 
+    #[inline(always)]
     fn write_int(&mut self, ptr: u32, width: u8, value: u32) -> VmResult<()> {
         let size = 1usize << width.min(2);
         let range = self.resolve_write_range(ptr, size)?;
@@ -8306,7 +8442,7 @@ impl Vm {
             .clone()
             .unwrap_or_else(|| self.resource_primary_root(api));
         let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(&message);
-        api.write_file_bytes(&format!("{root}BGIError.txt"), &bytes);
+        api.write_error_log(&format!("{root}BGIError.txt"), &bytes);
         let mut shared = self
             .system81_shared
             .lock()
@@ -8346,9 +8482,10 @@ impl Vm {
         self.read_int(FRAME_SEGMENT | self.mem_ptr, 2)
     }
 
+    #[inline(always)]
     fn read_value(&self, ptr: u32, width: u8) -> VmResult<Value> {
-        let addr = self.value_key(ptr);
-        if width >= 2 {
+        if width >= 2 && !self.mem_values.is_empty() {
+            let addr = self.value_key(ptr);
             if let Some(value) = self.mem_values.get(&addr) {
                 let size = 1usize << width.min(2);
                 self.trace_watch_read(ptr, size, value, "read_value_tagged");
@@ -8770,7 +8907,7 @@ impl Vm {
         let mut index = 0;
         while index < text.len() {
             let double =
-                is_sjis_lead_byte(text[index]) && text.get(index + 1).is_some_and(|&b| b != 0);
+                self.is_mbcs_lead_byte(text[index]) && text.get(index + 1).is_some_and(|&b| b != 0);
             width = width
                 .wrapping_add(if double { cell } else { cell / 2 })
                 .wrapping_add(spacing);
@@ -8847,8 +8984,8 @@ impl Vm {
             .unwrap_or(self.native_abi_profile == NativeAbiProfile::Amachoco)
     }
 
+    #[inline(always)]
     fn write_value(&mut self, ptr: u32, width: u8, value: &Value) -> VmResult<()> {
-        let addr = self.value_key(ptr);
         // A native string value is still a non-NULL char pointer when its
         // DWORD is read by native code, exported in a structure, or copied
         // without typed shadows. Keep those bytes consistent with load2.
@@ -8857,25 +8994,20 @@ impl Vm {
         } else {
             value.as_i32() as u32
         };
+        // write_int clears any pre-existing shadow value covering [ptr, ptr+size).
         self.write_int(ptr, width, raw)?;
-        if width >= 2 {
-            match value {
-                // Pointers and code offsets are raw cells like the target's;
-                // strings retain a decoded shadow over their guest pointer.
-                Value::Int(_) | Value::None | Value::Ptr(_) | Value::Func { .. } => {
-                    self.mem_values.remove(&addr);
-                }
-                Value::Str(_) | Value::Program(_) => {
-                    self.mem_values.insert(addr, value.clone());
-                }
-            }
-        } else {
-            self.mem_values.remove(&addr);
+        if width >= 2 && matches!(value, Value::Str(_) | Value::Program(_)) {
+            let addr = self.value_key(ptr);
+            self.mem_values.insert(addr, value.clone());
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn trace_watch_write(&self, ptr: u32, size: usize, value: u32, source: &'static str) {
+        if trace_watch_addresses().is_empty() {
+            return;
+        }
         self.trace_watch_access(
             ptr,
             size,
@@ -8886,7 +9018,11 @@ impl Vm {
         );
     }
 
+    #[inline(always)]
     fn trace_watch_read(&self, ptr: u32, size: usize, value: &Value, source: &'static str) {
+        if trace_watch_addresses().is_empty() {
+            return;
+        }
         self.trace_watch_access(
             ptr,
             size,
@@ -9256,6 +9392,52 @@ impl Vm {
         self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
         Ok(())
     }
+    fn is_gbk_text_encoding(&self) -> bool {
+        self.graph_text_encoding == Some(encoding_rs::GBK)
+    }
+
+    fn is_mbcs_lead_byte(&self, byte: u8) -> bool {
+        if self.is_gbk_text_encoding() {
+            matches!(byte, 0x81..=0xFE)
+        } else {
+            is_sjis_lead_byte(byte)
+        }
+    }
+
+    pub(crate) fn active_display_encoding(&self) -> &'static encoding_rs::Encoding {
+        if self.native_utf8_enabled() {
+            encoding_rs::UTF_8
+        } else {
+            self.graph_text_encoding.unwrap_or(encoding_rs::SHIFT_JIS)
+        }
+    }
+
+    pub(crate) fn encode_display_string<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, [u8]> {
+        let encoding = self.active_display_encoding();
+        if encoding == encoding_rs::UTF_8 {
+            Cow::Borrowed(text.as_bytes())
+        } else {
+            let (encoded, _, unmappable) = encoding.encode(text);
+            if unmappable {
+                Cow::Owned(version_system::encode_with_fallback(encoding, text))
+            } else {
+                encoded
+            }
+        }
+    }
+
+    fn write_c_string_display(&mut self, ptr: u32, text: &str) -> VmResult<()> {
+        let encoded = self.encode_display_string(text);
+        let bytes = encoded.as_ref();
+        let range = self.resolve_write_range(ptr, bytes.len().saturating_add(1))?;
+        let start = range.start;
+        self.memory[start..start + bytes.len()].copy_from_slice(bytes);
+        self.memory[start + bytes.len()] = 0;
+        self.clear_shadow_values(ptr, bytes.len().saturating_add(1));
+        self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
+        Ok(())
+    }
+
     fn encode_native_string<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, [u8]> {
         if self.native_utf8_enabled() {
             Cow::Borrowed(text.as_bytes())
@@ -9313,6 +9495,38 @@ impl Vm {
             bytes.extend_from_slice(&encoded);
         }
         bytes
+    }
+
+    /// Write a display-encoded C string (GBK / Shift-JIS / UTF-8) bounded to
+    /// `max_bytes` without splitting a multibyte character. Used by edit
+    /// control getters (`UserB0:27`) so GBK save comments round-trip intact.
+    fn write_c_string_display_bounded(
+        &mut self,
+        ptr: u32,
+        text: &str,
+        max_bytes: usize,
+    ) -> VmResult<usize> {
+        if ptr == 0 {
+            return Err(VmError::Runtime(
+                "null writable display string pointer".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        for ch in text.chars().take_while(|&ch| ch != '\0') {
+            let mut character = [0; 4];
+            let encoded = self.encode_display_string(ch.encode_utf8(&mut character));
+            if encoded.len() > max_bytes.saturating_sub(bytes.len()) {
+                break;
+            }
+            bytes.extend_from_slice(&encoded);
+        }
+        let byte_len = bytes.len();
+        let range = self.resolve_write_range(ptr, byte_len + 1)?;
+        let start = range.start;
+        self.memory[start..start + byte_len].copy_from_slice(&bytes);
+        self.memory[start + byte_len] = 0;
+        self.clear_shadow_values(ptr, byte_len.saturating_add(1));
+        Ok(byte_len)
     }
 
     fn copy_buffer(&mut self, dst: u32, src: u32, size: usize) -> VmResult<()> {
@@ -9428,6 +9642,69 @@ impl Vm {
         None
     }
 
+    fn load_resource_range_with_search<A>(
+        &mut self,
+        api: &mut A,
+        archive: &str,
+        file: &str,
+        offset: usize,
+        length: usize,
+    ) -> Option<(Vec<u8>, usize, ResourceLoadOrigin)>
+    where
+        A: SysApi,
+    {
+        let mut archives = vec![archive.to_string()];
+        if let Some(components) = self.composite_archives.get(archive) {
+            archives.extend(components.iter().cloned());
+        }
+        for candidate_archive in &archives {
+            if let Some((bytes, total)) =
+                api.load_file_bytes_range(candidate_archive, file, offset, length)
+            {
+                let origin = if is_named_archive_argument(candidate_archive) {
+                    ResourceLoadOrigin::NamedArchive
+                } else {
+                    ResourceLoadOrigin::LooseFile
+                };
+                return Some((bytes, total, origin));
+            }
+        }
+
+        for root in [
+            self.primary_resource_root.clone(),
+            self.secondary_resource_root.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let candidate = join_native_path(&root, file);
+            if let Some((bytes, total)) = api.load_file_bytes_range("", &candidate, offset, length)
+            {
+                return Some((bytes, total, ResourceLoadOrigin::LooseFile));
+            }
+        }
+
+        if self.additional_resource_search_enabled {
+            let paths = self.additional_resource_paths.clone();
+            for path in paths {
+                let candidate = join_native_path(&path, file);
+                for candidate_archive in &archives {
+                    if let Some((bytes, total)) =
+                        api.load_file_bytes_range(candidate_archive, &candidate, offset, length)
+                    {
+                        let origin = if is_named_archive_argument(candidate_archive) {
+                            ResourceLoadOrigin::NamedArchive
+                        } else {
+                            ResourceLoadOrigin::LooseFile
+                        };
+                        return Some((bytes, total, origin));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Sys80:25 (sub_488F90 -> sub_467110): pop max count, recursive flag,
     /// pattern, buffer size and destination.
     fn sys80_25_enumerate_files<A>(&mut self, api: &mut A) -> VmResult<Value>
@@ -9529,42 +9806,69 @@ impl Vm {
             );
             return Ok((0, 3));
         }
-        let Some((bytes, origin)) = self.load_resource_bytes_with_search(api, archive, file) else {
-            tracing::debug!(
-                archive,
-                file,
-                offset,
-                length,
-                written = 0,
-                available = 0,
-                status = 1,
-                "VM ReadResourceToBuffer missing"
-            );
-            return Ok((0, 1));
+        let (slice, total_len, origin) = if let Some(req_len) = length {
+            let Some((slice, total_len, origin)) =
+                self.load_resource_range_with_search(api, archive, file, offset, req_len)
+            else {
+                tracing::debug!(
+                    archive,
+                    file,
+                    offset,
+                    length,
+                    written = 0,
+                    available = 0,
+                    status = 1,
+                    "VM ReadResourceToBuffer missing"
+                );
+                return Ok((0, 1));
+            };
+            (slice, total_len, origin)
+        } else {
+            let Some((bytes, origin)) = self.load_resource_bytes_with_search(api, archive, file)
+            else {
+                tracing::debug!(
+                    archive,
+                    file,
+                    offset,
+                    length,
+                    written = 0,
+                    available = 0,
+                    status = 1,
+                    "VM ReadResourceToBuffer missing"
+                );
+                return Ok((0, 1));
+            };
+            let total_len = bytes.len();
+            let slice = if offset < total_len {
+                bytes[offset..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (slice, total_len, origin)
         };
-        if offset >= bytes.len() && requested != 0 {
+        if offset >= total_len && requested != 0 {
             tracing::debug!(
                 archive,
                 file,
                 offset,
                 length,
                 written = 0,
-                available = bytes.len(),
+                available = total_len,
                 status = 2,
                 "VM ReadResourceToBuffer out of range"
             );
             return Ok((0, 2));
         }
-        let available = bytes.len().saturating_sub(offset);
+        let available = total_len.saturating_sub(offset);
         let requested = length.unwrap_or(available);
-        let count = requested.min(available);
+        let count = requested.min(available).min(slice.len());
 
         if buffer != 0 && count != 0 {
             let range = self.resolve_write_range(buffer, count)?;
-            self.memory[range].copy_from_slice(&bytes[offset..offset + count]);
+            self.memory[range].copy_from_slice(&slice[..count]);
             self.clear_shadow_values(buffer, count);
             if offset == 0 {
-                self.scenario_loaded_file_preprocess(file, buffer, &bytes[..count])?;
+                self.scenario_loaded_file_preprocess(file, buffer, &slice[..count])?;
             }
         }
 
@@ -9587,7 +9891,7 @@ impl Vm {
             offset,
             length,
             written = count,
-            available = bytes.len(),
+            available = total_len,
             status,
             ?origin,
             "VM ReadResourceToBuffer"
@@ -9735,6 +10039,7 @@ impl Vm {
     /// sub_46C310's length checks (31, 31, 31, 255, 511 bytes) with the
     /// caller's fatal texts: Sys80:94 (sub_48A730) or Sys80:96 (sub_48A960).
     fn validate_structured_history_record(
+        &self,
         record: &system80_state::StructuredHistoryRecord,
         from_buffer: bool,
     ) -> VmResult<()> {
@@ -9756,14 +10061,19 @@ impl Vm {
             ]
         };
         let fields = [
-            (&record.short_text[0], 32),
-            (&record.short_text[1], 32),
-            (&record.short_text[2], 32),
-            (&record.text, 256),
-            (&record.extended_text, 512),
+            (&record.short_text[0], 32, false),
+            (&record.short_text[1], 32, false),
+            (&record.short_text[2], 32, true),
+            (&record.text, 256, true),
+            (&record.extended_text, 512, true),
         ];
-        for ((text, limit), message) in fields.into_iter().zip(messages) {
-            if encoding_rs::SHIFT_JIS.encode(text).0.len() >= limit {
+        for ((text, limit, display), message) in fields.into_iter().zip(messages) {
+            let len = if display {
+                self.encode_display_string(text).len()
+            } else {
+                self.encode_native_string(text).len()
+            };
+            if len >= limit {
                 return Err(VmError::Runtime(
                     message.replace("{}", &(limit - 1).to_string()),
                 ));
@@ -9781,17 +10091,18 @@ impl Vm {
         for index in 1..9 {
             values[index] = self.read_int(ptr + 64 + (index as u32 - 1) * 4, 2)? as i32;
         }
+        let display_enc = self.active_display_encoding();
         let record = system80_state::StructuredHistoryRecord {
             values,
             short_text: [
                 self.read_c_string(ptr + 160)?,
                 self.read_c_string(ptr + 192)?,
-                self.read_c_string(ptr + 224)?,
+                self.read_c_string_with_encoding(ptr + 224, display_enc)?,
             ],
-            text: self.read_c_string(ptr + 256)?,
-            extended_text: self.read_c_string(ptr + 512)?,
+            text: self.read_c_string_with_encoding(ptr + 256, display_enc)?,
+            extended_text: self.read_c_string_with_encoding(ptr + 512, display_enc)?,
         };
-        Self::validate_structured_history_record(&record, true)?;
+        self.validate_structured_history_record(&record, true)?;
         Ok(record)
     }
 
@@ -9814,10 +10125,10 @@ impl Vm {
         }
         self.write_c_string(ptr + 160, &record.short_text[0])?;
         self.write_c_string(ptr + 192, &record.short_text[1])?;
-        self.write_c_string(ptr + 224, &record.short_text[2])?;
-        self.write_c_string(ptr + 256, &record.text)?;
+        self.write_c_string_display(ptr + 224, &record.short_text[2])?;
+        self.write_c_string_display(ptr + 256, &record.text)?;
         if include_extended && !record.extended_text.is_empty() {
-            self.write_c_string(ptr + 512, &record.extended_text)?;
+            self.write_c_string_display(ptr + 512, &record.extended_text)?;
         }
         Ok(())
     }
@@ -9844,8 +10155,11 @@ impl Vm {
     }
 
     fn sys80_94_append_structured_history_fields(&mut self) -> VmResult<Value> {
-        let text = self.pop_string_lossy()?;
-        let short3 = self.pop_string_lossy()?;
+        let display_enc = self.active_display_encoding();
+        let text_val = self.pop_value()?;
+        let text = self.value_as_string_with_encoding(text_val, display_enc)?;
+        let short3_val = self.pop_value()?;
+        let short3 = self.value_as_string_with_encoding(short3_val, display_enc)?;
         let short2 = self.pop_string_lossy()?;
         let short1 = self.pop_string_lossy()?;
         let mut popped = [0i32; 9];
@@ -9859,7 +10173,7 @@ impl Vm {
             text,
             extended_text: String::new(),
         };
-        Self::validate_structured_history_record(&record, false)?;
+        self.validate_structured_history_record(&record, false)?;
         self.system80_shared
             .lock()
             .map_err(|_| VmError::Runtime("system80 shared state poisoned".into()))?
@@ -10154,7 +10468,12 @@ impl Vm {
                     NativeAbiProfile::HoukagoFd
                         | NativeAbiProfile::Modern
                         | NativeAbiProfile::ModernFused
-                ) =>
+                ) || match id {
+                    0x01 => self.native_abi_extensions.sys81_01,
+                    0x02 => self.native_abi_extensions.sys81_02,
+                    0x03 => self.native_abi_extensions.sys81_03,
+                    _ => false,
+                } =>
             {
                 let requested = if id == 0x02 {
                     Some(self.pop_int()?)
@@ -10883,8 +11202,7 @@ impl Vm {
                         if lead == 0 {
                             break;
                         }
-                        let unit = if (0x81..=0x9f).contains(&lead) || lead >= 0xe0 && lead <= 0xfc
-                        {
+                        let unit = if self.is_mbcs_lead_byte(lead) {
                             let trail = self.read_int(at.wrapping_add(1), 0)?;
                             at = at.wrapping_add(2);
                             u32::from(lead) << 8 | trail
@@ -12113,9 +12431,39 @@ impl Vm {
             (0x80, 0x78) => {
                 // sub_489650 pops the label pointer first and the slot second.
                 // sub_48A140 ignores whether sub_4664F0 wrote the file.
-                let label = self.pop_string_lossy()?;
+                // Preserve raw guest C-string bytes verbatim so GBK/CP932/UTF-8
+                // save-slot labels round-trip cleanly through BGI%.4d.cad.
+                let label_value = self.pop_value()?;
                 let slot = self.pop_int()?;
-                self.save_config_slot(api, slot, &label)?;
+                let raw_label = match label_value {
+                    Value::Str(text) => self.encode_display_string(&text).into_owned(),
+                    Value::Ptr(ptr) if ptr != 0 => {
+                        if let Some(shadow) = self.shadow_string_at(ptr) {
+                            let bytes = self.read_c_string_bytes(ptr)?;
+                            if bytes.is_empty() {
+                                self.encode_display_string(&shadow).into_owned()
+                            } else {
+                                bytes
+                            }
+                        } else {
+                            self.read_c_string_bytes(ptr)?
+                        }
+                    }
+                    Value::Int(ptr) if ptr != 0 => {
+                        if let Some(shadow) = self.shadow_string_at(ptr as u32) {
+                            let bytes = self.read_c_string_bytes(ptr as u32)?;
+                            if bytes.is_empty() {
+                                self.encode_display_string(&shadow).into_owned()
+                            } else {
+                                bytes
+                            }
+                        } else {
+                            self.read_c_string_bytes(ptr as u32)?
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                self.save_config_slot_raw_label(api, slot, &raw_label)?;
                 Value::None
             }
             (0x80, 0x79) => {
@@ -12592,16 +12940,61 @@ impl Vm {
             (0x80, 0x2f) => &[0, 1],
             (0x80, 0x44) => &[3, 4],
             (0x80, 0xdc) => &[0],
+            (0x80, 0xe1) => {
+                // Sys80:E1 (RestartWithCommand) takes [dir, command_line, error_message].
+                // Scripts like title._bp commonly build `command_line` in a local buffer via
+                // sprintf and pass a VM address rather than a string literal; decode it so
+                // hosted begin_host_request can inspect the command while leaving a NULL
+                // pointer (0) intact for the VM's null-pointer contract check.
+                if let Some(operand) = self.operand_from_top(1)
+                    && !matches!(self.operand_value(operand), Value::Int(0))
+                {
+                    let text = self.value_as_string_lossy(self.operand_value(operand))?;
+                    self.replace_operand(operand, Value::Str(text));
+                }
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         for &from_top in positions_from_top {
             let Some(operand) = self.operand_from_top(from_top) else {
                 continue;
             };
-            let text = self.value_as_string_lossy(self.operand_value(operand))?;
+            let text = if (group, id) == (0x80, 0x66) && self.is_gbk_text_encoding() {
+                match self.operand_value(operand) {
+                    Value::Ptr(ptr) if ptr != 0 => self.decode_window_title_bytes(ptr)?,
+                    Value::Int(ptr) if ptr != 0 => self.decode_window_title_bytes(ptr as u32)?,
+                    other => self.value_as_string_lossy(other)?,
+                }
+            } else {
+                self.value_as_string_lossy(self.operand_value(operand))?
+            };
             self.replace_operand(operand, Value::Str(text));
         }
         Ok(())
+    }
+
+    /// Decode `Sys80:66` (`SetWindowTitle`) under GBK sessions: Chinese patches
+    /// often rewrite the window title to GBK while leaving other games' Japanese
+    /// Shift-JIS titles intact. Prefer GBK when Shift-JIS decoding yields errors
+    /// or halfwidth-katakana mojibake that decodes cleanly as GBK.
+    fn decode_window_title_bytes(&self, ptr: u32) -> VmResult<String> {
+        let raw = self.read_c_string_bytes(ptr)?;
+        if !raw.is_ascii()
+            && let Ok(utf8) = std::str::from_utf8(&raw)
+        {
+            return Ok(utf8.to_owned());
+        }
+        let (sjis, _, sjis_err) = encoding_rs::SHIFT_JIS.decode(&raw);
+        let (gbk, _, gbk_err) = encoding_rs::GBK.decode(&raw);
+        let has_halfwidth_kana = sjis
+            .chars()
+            .any(|ch| ('\u{FF61}'..='\u{FF9F}').contains(&ch));
+        if !gbk_err && (sjis_err || has_halfwidth_kana) {
+            Ok(gbk.into_owned())
+        } else {
+            Ok(sjis.into_owned())
+        }
     }
 
     fn normalize_sound_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
@@ -12682,16 +13075,29 @@ impl Vm {
             (0xb0, 0xC3) | (0xb0, 0xC6) | (0xb0, 0xC7) => &[0, 1],
             // 1.687 1400D4560 converts both alias and face through the
             // guest char-pointer resolver, just like the legacy C7 slot.
-            (0xb0, 0xC8) if self.native_abi_profile == NativeAbiProfile::ModernFused => &[0, 1],
+            (0xb0, 0xC8)
+                if self.native_abi_profile == NativeAbiProfile::ModernFused
+                    || self.native_abi_extensions.user_b0_c8 =>
+            {
+                &[0, 1]
+            }
             (0xb0, 0xF0) => &[2],
             (0xc0, 0xF0) => &[1, 4],
             _ => return Ok(()),
         };
+        let display_slot = (group, id) == (0xb0, 0x26);
         for &from_top in positions_from_top {
             let Some(operand) = self.operand_from_top(from_top) else {
                 continue;
             };
-            let text = self.value_as_string_lossy(self.operand_value(operand))?;
+            let text = if display_slot {
+                self.value_as_string_with_encoding(
+                    self.operand_value(operand),
+                    self.active_display_encoding(),
+                )?
+            } else {
+                self.value_as_string_lossy(self.operand_value(operand))?
+            };
             self.replace_operand(operand, Value::Str(text));
         }
         Ok(())
@@ -13221,6 +13627,9 @@ impl Vm {
             if self
                 .read_c_string(ptr)
                 .is_ok_and(|decoded| decoded == *text)
+                || self
+                    .read_c_string_with_encoding(ptr, self.active_display_encoding())
+                    .is_ok_and(|decoded| decoded == *text)
             {
                 return Ok(raw);
             }
@@ -13381,7 +13790,14 @@ impl Vm {
         })
     }
 
+    #[inline(always)]
     fn jump_target_index(&self, program_index: usize, target: u32) -> VmResult<usize> {
+        if let Some((base, table)) = self.program_label_tables.get(program_index)
+            && let Some(&pc) = target.checked_sub(*base).and_then(|idx| table.get(idx as usize))
+            && pc != u32::MAX
+        {
+            return Ok(pc as usize);
+        }
         let program = self
             .programs
             .get(program_index)
@@ -13621,6 +14037,33 @@ fn trace_call_frames_enabled(trace_id: u64) -> bool {
 fn trace_vm_branches_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("TRACE_VM_BRANCHES").is_some())
+}
+
+fn trace_scrmain_dispatch_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some())
+}
+
+fn build_label_table(program: &BpProgram) -> (u32, Arc<Vec<u32>>) {
+    const MAX_DENSE_TABLE_SPAN: usize = 256 * 1024;
+    if program.labels.is_empty() {
+        return (0, Arc::new(Vec::new()));
+    }
+    let mut min_off = u32::MAX;
+    let mut max_off = 0u32;
+    for &off in program.labels.keys() {
+        min_off = min_off.min(off);
+        max_off = max_off.max(off);
+    }
+    let span = (max_off - min_off) as usize + 1;
+    if span > MAX_DENSE_TABLE_SPAN {
+        return (0, Arc::new(Vec::new()));
+    }
+    let mut table = vec![u32::MAX; span];
+    for (&off, &pc) in program.labels.iter() {
+        table[(off - min_off) as usize] = pc as u32;
+    }
+    (min_off, Arc::new(table))
 }
 
 fn trace_watch_addresses() -> &'static [u32] {
@@ -21813,6 +22256,205 @@ mod tests {
                 .message_auxiliary_input_mask,
             0x4000
         );
+    }
+
+    #[test]
+    fn write_loaded_file_uses_range_read_without_full_load() {
+        struct RangeOnlyApi {
+            payload: Vec<u8>,
+            full_loads: usize,
+            range_loads: usize,
+        }
+        impl SysApi for RangeOnlyApi {
+            fn call_sys(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn load_file_bytes(&mut self, _archive: &str, _file: &str) -> Option<Vec<u8>> {
+                self.full_loads += 1;
+                Some(self.payload.clone())
+            }
+            fn load_file_bytes_range(
+                &mut self,
+                _archive: &str,
+                _file: &str,
+                offset: usize,
+                length: usize,
+            ) -> Option<(Vec<u8>, usize)> {
+                self.range_loads += 1;
+                let total = self.payload.len();
+                let start = offset.min(total);
+                let end = start.saturating_add(length).min(total);
+                Some((self.payload[start..end].to_vec(), total))
+            }
+        }
+        let mut api = RangeOnlyApi {
+            payload: (0..256).map(|i| i as u8).collect(),
+            full_loads: 0,
+            range_loads: 0,
+        };
+        let mut vm = Vm::new();
+        let (written, status) = vm
+            .write_loaded_file(&mut api, 0x2000, "data01000.arc", "bgm001", 16, Some(32))
+            .unwrap();
+        assert_eq!((written, status), (32, 0));
+        assert_eq!(api.range_loads, 1);
+        assert_eq!(api.full_loads, 0);
+        let copied: Vec<u8> = (0..32)
+            .map(|i| vm.read_int(0x2000 + i, 0).unwrap() as u8)
+            .collect();
+        assert_eq!(copied, (16..48).map(|i| i as u8).collect::<Vec<u8>>());
+
+        // Unbounded load (length = None) still reads the full entry.
+        let (written_all, status_all) = vm
+            .write_loaded_file(&mut api, 0x3000, "data01000.arc", "bgm001", 0, None)
+            .unwrap();
+        assert_eq!((written_all, status_all), (256, 0));
+        assert_eq!(api.full_loads, 1);
+    }
+
+    #[test]
+    fn native_memory_guard_atomic_toggle_enforces_watched_writes() {
+        struct WarningCapture(Vec<String>);
+        impl SysApi for WarningCapture {
+            fn call_sys(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn message_box(&mut self, _title: &str, text: &str) {
+                self.0.push(text.to_string());
+            }
+        }
+        let mut vm = Vm::new();
+        let mut api = WarningCapture(Vec::new());
+        assert!(!vm.memory_guard_enabled.load(std::sync::atomic::Ordering::Relaxed));
+        vm.stack.extend([
+            Value::Int(0x1000),
+            Value::Int(16),
+            Value::Str("guard".into()),
+        ]);
+        assert_eq!(vm.register_native_memory_guard().unwrap(), 1);
+        // Disabled: fast atomic bypass emits no warning.
+        vm.check_native_guarded_write(&mut api, 0x1004, 4);
+        assert!(api.0.is_empty());
+
+        // Enabled via execute_set_memory_mode: flips shared atomic flag and triggers warning.
+        vm.stack.push(Value::Int(1));
+        vm.execute_set_memory_mode().unwrap();
+        assert!(vm.memory_guard_enabled.load(std::sync::atomic::Ordering::Relaxed));
+        vm.check_native_guarded_write(&mut api, 0x1004, 4);
+        assert_eq!(api.0.len(), 1);
+        assert!(api.0[0].contains("guard"));
+    }
+
+    #[test]
+    fn gbk_string_opcodes_save_labels_and_history_preserve_gb2312_bytes() {
+        #[derive(Default)]
+        struct MemFileApi {
+            files: std::collections::BTreeMap<String, Vec<u8>>,
+        }
+        impl SysApi for MemFileApi {
+            fn call_sys(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn write_file_bytes(&mut self, path: &str, bytes: &[u8]) -> bool {
+                self.files.insert(path.to_owned(), bytes.to_vec());
+                true
+            }
+            fn read_user_file_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
+                self.files.get(path).cloned()
+            }
+        }
+        impl GraphApi for MemFileApi {
+            fn call_graph(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+        impl SoundApi for MemFileApi {
+            fn call_sound(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+
+        let mut vm = Vm::new();
+        vm.set_graph_text_encoding(encoding_rs::GBK);
+
+        // 1. GBK lead/trail boundary: 0x81 0x41 ("丂") has ASCII 'A' as trail byte.
+        //    Lowercasing (opcode 0x6d) must keep 0x81 0x41 untouched while lowercasing 'A'/'Z'.
+        let mixed = [0x81u8, 0x41, b'A', b'Z', 0xC4, 0xE3, 0];
+        vm.memory[0x1000..0x1000 + mixed.len()].copy_from_slice(&mixed);
+        let tolower = test_instruction(0, 0x6d, "tolower", vec![0x6d], Vec::new());
+        vm.stack = vec![Value::Ptr(0x1000)];
+        let mut api = MemFileApi::default();
+        vm.dispatch(&tolower, &mut api).unwrap();
+        assert_eq!(&vm.memory[0x1000..0x1006], &[0x81, 0x41, b'a', b'z', 0xC4, 0xE3]);
+
+        // 2. 0x6c character info recognizes GBK 2-byte characters & GBK punctuation (0xA1A3 = "。").
+        assert_eq!(
+            crate::version_system::character_info_for_encoding(&[0xC4, 0xE3], 0, true).unwrap(),
+            (2, 0xC4E3, true)
+        );
+        assert!(crate::version_system::is_gbk_delimiter(0xA1A3));
+
+        // 3. GBK text replace avoids false matches across double-byte boundaries.
+        let src_gbk = encoding_rs::GBK.encode("你好世界你好").0.into_owned();
+        let needle_gbk = encoding_rs::GBK.encode("你好").0.into_owned();
+        let repl_gbk = encoding_rs::GBK.encode("早安").0.into_owned();
+        let (replaced, count) =
+            super::target_strreplace_for_encoding(&src_gbk, &needle_gbk, &repl_gbk, true);
+        assert_eq!(count, 2);
+        assert_eq!(replaced, encoding_rs::GBK.encode("早安世界早安").0.as_ref());
+
+        // 4. Save slot (0x80, 0x78) preserves 18-char GBK label without HTML-entity overflow.
+        assert!(vm.allocate_global_config(0));
+        let label = "终有一日愿遂彼空的存档测试标题文字";
+        let gbk_label = encoding_rs::GBK.encode(label).0.into_owned();
+        assert!(gbk_label.len() <= 39);
+        assert!(vm.save_config_slot(&mut api, 3, label).unwrap());
+        let header = vm.read_config_slot_header(&mut api, 3).unwrap();
+        assert_eq!(&header[16..16 + gbk_label.len()], gbk_label.as_slice());
+        assert_eq!(header[16 + gbk_label.len()], 0);
+
+        // 5. Structured history round-trips GBK speaker + dialogue without Shift-JIS corruption.
+        let buf = 0x4000u32;
+        vm.write_structured_history_record(
+            buf,
+            &system80_state::StructuredHistoryRecord {
+                values: [1, 2, 3, 4, 0, 0, 0, 0, 0],
+                short_text: ["bg01".into(), "vo01".into(), "绿野".into()],
+                text: "终有一日愿遂彼空".into(),
+                extended_text: String::new(),
+            },
+            true,
+        )
+        .unwrap();
+        let decoded = vm.read_structured_history_record(buf).unwrap();
+        assert_eq!(decoded.short_text[2], "绿野");
+        assert_eq!(decoded.text, "终有一日愿遂彼空");
+
+        // 6. Sys80:66 window title decoding under GBK decodes GBK Chinese titles
+        //    cleanly while preserving untouched Japanese Shift-JIS titles.
+        let gbk_title = encoding_rs::GBK.encode("大图书馆的牧羊人").0.into_owned();
+        vm.memory[0x5000..0x5000 + gbk_title.len()].copy_from_slice(&gbk_title);
+        vm.memory[0x5000 + gbk_title.len()] = 0;
+        assert_eq!(vm.decode_window_title_bytes(0x5000).unwrap(), "大图书馆的牧羊人");
+        let sjis_title = encoding_rs::SHIFT_JIS.encode("いつか、届く、あの空に。").0.into_owned();
+        vm.memory[0x5100..0x5100 + sjis_title.len()].copy_from_slice(&sjis_title);
+        vm.memory[0x5100 + sjis_title.len()] = 0;
+        assert_eq!(vm.decode_window_title_bytes(0x5100).unwrap(), "いつか、届く、あの空に。");
+
+        // 7. UserB0:26 (SetEditText) & UserB0:27 (GetEditText) preserve GBK save comments
+        //    including bytes >= 0xEF41 (e.g. "忘记" 0xCDFC 0xBCC7) and 0xEC/0xBF ("天空").
+        let comment = "\u{3000}但是，我本来并不应该忘记这片天空。";
+        let comment_gbk = encoding_rs::GBK.encode(comment).0.into_owned();
+        vm.memory[0x5200..0x5200 + comment_gbk.len()].copy_from_slice(&comment_gbk);
+        vm.memory[0x5200 + comment_gbk.len()] = 0;
+        vm.stack = vec![Value::Ptr(0x5200)];
+        vm.normalize_user_string_args(0xb0, 0x26).unwrap();
+        assert_eq!(vm.stack, vec![Value::Str(comment.to_owned())]);
+        let written = vm
+            .write_c_string_display_bounded(0x5300, comment, 255)
+            .unwrap();
+        assert_eq!(written, comment_gbk.len());
+        assert_eq!(vm.read_c_string_bytes(0x5300).unwrap(), comment_gbk);
     }
 }
 

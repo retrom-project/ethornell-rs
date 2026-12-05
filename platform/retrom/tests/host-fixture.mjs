@@ -44,22 +44,33 @@ export class Script {
   }
 }
 
-export async function execute(page, inputs, script, resources = [], colors = []) {
-  return page.evaluate(async ({source, wasm, font, archive, resources, colors}) => {
+export async function execute(page, inputs, script, resources = [], colors = [], extraSteps = 0, options = {}) {
+  return page.evaluate(async ({source, wasm, font, archive, resources, colors, extraSteps, options}) => {
     const bytes = value => Uint8Array.from(atob(value), char => char.charCodeAt(0));
     const files = [["system.arc", bytes(archive)], ...resources.map(([path, data]) => [path, bytes(data)])];
     const writes = [];
+    const removals = [];
     globalThis.ethornellReadAt = (id, offset, out) => {
       const data = files[id][1].subarray(offset, offset + out.length);
       out.set(data); return data.length;
     };
     globalThis.ethornellSaveUserFile = (path, data) => {
-      writes.push({path, length: data.length, bytes: data.length <= 16 ? [...data] : null});
+      writes.push({path, length: data.length, bytes: data.length <= 64 ? [...data] : null, prefix: [...data.subarray(0, 64)]});
     };
-    globalThis.ethornellRemoveUserFile = () => {};
+    globalThis.ethornellRemoveUserFile = path => {
+      removals.push(path);
+    };
     const {default: init, WebEngine, createRenderer} = await import("data:text/javascript;base64," + btoa(source));
     await init({module_or_path: bytes(wasm)});
-    const engine = new WebEngine(files.map(([path, data]) => [path, data.length]), [], bytes(font), false, true);
+    const engine = new WebEngine(
+      files.map(([path, data]) => [path, data.length]),
+      [],
+      bytes(font),
+      options.textEncoding ?? false,
+      true,
+      options.overlayRoots ?? [],
+      options.overlayFont ? bytes(options.overlayFont) : null,
+    );
     try {
       const initialSize = [engine.width(), engine.height()];
       const visible = document.createElement("canvas");
@@ -69,7 +80,10 @@ export async function execute(page, inputs, script, resources = [], colors = [])
       canvas.getContext("webgl2", {preserveDrawingBuffer: true, alpha: false, antialias: false});
       engine.attach(await createRenderer(canvas, canvas.width, canvas.height, engine.font()));
       let error = null;
-      try {engine.step(0); engine.step(16); engine.step(32);} catch (value) {error = String(value);}
+      try {
+        engine.step(0); engine.step(16); engine.step(32);
+        for (let i = 0; i < extraSteps; i++) engine.step(48 + i * 16);
+      } catch (value) {error = String(value);}
       const colorCounts = colors.map(() => 0);
       let pixelSummary = [];
       if (colors.length) {
@@ -87,7 +101,7 @@ export async function execute(page, inputs, script, resources = [], colors = [])
         }
         pixelSummary = [...histogram].sort((a, b) => b[1] - a[1]).slice(0, 8);
       }
-      return {error, diagnostics: engine.diagnostics(), initialSize, size: [engine.width(), engine.height()], writes, colorCounts, pixelSummary};
+      return {error, diagnostics: engine.diagnostics(), initialSize, size: [engine.width(), engine.height()], writes, removals, colorCounts, pixelSummary};
     } finally {engine.free();}
-  }, {...inputs, archive: script.archive(), resources, colors});
+  }, {...inputs, archive: script.archive(), resources, colors, extraSteps, options});
 }

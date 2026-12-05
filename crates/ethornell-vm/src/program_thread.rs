@@ -45,13 +45,17 @@ impl Vm {
             }
             opcodes::SYS_FREE_LAST_PROGRAM_MODULE => {
                 // sub_488CD0 pops nothing. sub_444D80 returns the module count
-                // left (0x80000001 without any record); a count of 0 is a
-                // fatal error after the record is gone.
+                // left (0x80000001 without any record); a count of 0 is fatal
+                // only on a non-child thread (this == this->vtable[6](),
+                // i.e. the thread owns a root main program). A DCTChildThread
+                // runs out of its ancestor's code region and has no root entry
+                // of its own, so freeing all of its dynamically loaded modules
+                // legitimately leaves remaining == 0.
                 let (remaining, freed) = self.free_last_target_program(trace_events);
                 if let Some(program) = freed {
                     api.free_program(Value::Program(Arc::new(program)));
                 }
-                if remaining == 0 {
+                if remaining == 0 && self.child_thread_tag.is_none() {
                     return Err(VmError::Runtime("メインプログラムが削除されてしまいました".into()));
                 }
                 Value::Int(remaining)

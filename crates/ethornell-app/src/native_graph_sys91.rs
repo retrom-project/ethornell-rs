@@ -372,12 +372,12 @@ impl RuntimeTraceApi {
                         // 482450 clears the existing bitmap before traversal;
                         // a displayed reference to that same resource must not
                         // feed its old pixels back into the capture.
-                        if let Some(mut pixels) = self.graph_bitmap_image(bitmap) {
-                            for pixel in pixels.rgba.as_chunks_mut::<4>().0 {
-                                *pixel = [0, 0, 0, 255];
-                            }
-                            self.replace_graph_bitmap_pixels(bitmap, pixels);
-                        }
+                        let cleared = DecodedImage {
+                            width: info.width,
+                            height: info.height,
+                            rgba: [0, 0, 0, 255].repeat(info.width as usize * info.height as usize),
+                        };
+                        self.replace_graph_bitmap_pixels(bitmap, cleared);
                         self.clear_bitmap_text(bitmap);
                         self.refresh_linked_sprite_masks();
                         self.refresh_native_sprite_filters();
@@ -389,6 +389,9 @@ impl RuntimeTraceApi {
                             [x, y],
                             (info.width, info.height),
                         );
+                        self.frame_pixel_work = self
+                            .frame_pixel_work
+                            .saturating_add(u64::from(info.width) * u64::from(info.height));
                         if !self.replace_graph_bitmap_pixels(bitmap, capture) {
                             return Some(Err(ethornell_vm::VmError::Runtime(
                                 "native scene capture destination disappeared".into(),
@@ -671,7 +674,7 @@ impl RuntimeTraceApi {
                 if let [destination, source] = args.as_slice() {
                     // sub_4823D0 -> sub_403450: a missing source (2), a
                     // destination that cannot be created (1) are fatal.
-                    if self.graph_bitmap_image(*source).is_none() {
+                    if !self.has_graph_bitmap_image(*source) {
                         return Some(Err(ethornell_vm::VmError::Runtime(format!(
                             "指定された複写元ビットマップ [ {source} ] は無効です"
                         ))));
@@ -1356,7 +1359,7 @@ impl RuntimeTraceApi {
                 let count = if id == 0x9c { 14 } else { 15 };
                 let args = pop_args(stack, count);
                 match self.graph91_draw_text(&args, usize::from(id == 0x9d)) {
-                    Ok(end_x) => ethornell_vm::Value::Int(end_x),
+                    Ok(lines) => ethornell_vm::Value::Int(lines),
                     Err(error) => return Some(Err(error)),
                 }
             }

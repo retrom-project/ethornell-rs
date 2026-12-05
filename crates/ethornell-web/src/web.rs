@@ -126,9 +126,12 @@ fn install_panic_hook() {
     });
 }
 
-/// The game text font, handed to `createRenderer`.
+/// The game text font (plus optional bundled CJK fallback), handed to `createRenderer`.
 #[wasm_bindgen]
-pub struct WebFont(ab_glyph::FontArc);
+pub struct WebFont {
+    primary: ab_glyph::FontArc,
+    fallback: Option<ab_glyph::FontArc>,
+}
 
 /// A renderer on the page's canvas, ready for `WebEngine::attach`.
 #[wasm_bindgen]
@@ -146,9 +149,12 @@ pub async fn create_renderer(
     height: u32,
     font: WebFont,
 ) -> Result<WebRenderer, JsValue> {
-    let renderer = ethornell_render::Renderer::new_web(canvas, width, height, font.0)
+    let mut renderer = ethornell_render::Renderer::new_web(canvas, width, height, font.primary)
         .await
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    if let Some(fallback) = font.fallback {
+        renderer.set_fallback_font(Some(fallback));
+    }
     Ok(WebRenderer {
         renderer,
         width,
@@ -200,11 +206,46 @@ impl WebEngine {
         files: js_sys::Array,
         user_files: js_sys::Array,
         font: Vec<u8>,
-        gbk: bool,
+        text_encoding: JsValue,
         silent: bool,
+        overlay_roots: JsValue,
+        overlay_font: JsValue,
     ) -> Result<WebEngine, JsValue> {
         install_panic_hook();
         clock::install(browser_clock);
+        let parsed_encoding = if let Some(label) = text_encoding.as_string() {
+            label
+                .parse::<ethornell_app::TextEncoding>()
+                .unwrap_or(ethornell_app::TextEncoding::Auto)
+        } else if let Some(gbk) = text_encoding.as_bool() {
+            if gbk {
+                ethornell_app::TextEncoding::Gbk
+            } else {
+                ethornell_app::TextEncoding::Auto
+            }
+        } else {
+            ethornell_app::TextEncoding::Auto
+        };
+        let parsed_overlay_roots: Vec<String> = if overlay_roots.is_undefined() || overlay_roots.is_null() {
+            Vec::new()
+        } else if js_sys::Array::is_array(&overlay_roots) {
+            js_sys::Array::from(&overlay_roots)
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_string()
+                        .ok_or_else(|| JsValue::from_str("overlayRoots entries must be strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            return Err(JsValue::from_str("overlayRoots must be an array of strings"));
+        };
+        let parsed_overlay_font: Option<Vec<u8>> = if overlay_font.is_undefined() || overlay_font.is_null() {
+            None
+        } else {
+            let bytes = js_sys::Uint8Array::new(&overlay_font).to_vec();
+            (!bytes.is_empty()).then_some(bytes)
+        };
         let files = files
             .iter()
             .enumerate()
@@ -235,8 +276,11 @@ impl WebEngine {
             user_root: "/user".into(),
             font_path: None,
             font_data: Some(font),
+            overlay_font_data: parsed_overlay_font,
+            overlay_roots: parsed_overlay_roots,
             font_face_index: 0,
-            gbk,
+            gbk: parsed_encoding == ethornell_app::TextEncoding::Gbk,
+            text_encoding: Some(parsed_encoding),
             backend: 0,
             strict: false,
             trace: false,
@@ -257,8 +301,15 @@ impl WebEngine {
         self.host.screen_dimensions().1
     }
 
+    pub fn frames(&self) -> f64 {
+        self.host.engine_frames() as f64
+    }
+
     pub fn font(&self) -> WebFont {
-        WebFont(self.host.font())
+        WebFont {
+            primary: self.host.font(),
+            fallback: self.host.fallback_font(),
+        }
     }
 
     /// Draws on `renderer` from now on (replacing any previous canvas).

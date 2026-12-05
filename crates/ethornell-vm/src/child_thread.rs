@@ -259,4 +259,71 @@ mod tests {
         assert_eq!(regions.reserve(10, 0x1000, 0x800), Ok((0x7F000, 0x3F800)));
         assert!(!regions.release(7));
     }
+
+    #[test]
+    fn child_thread_can_free_all_dynamically_loaded_modules_to_zero() {
+        use crate::{NativeCallFrame, NativeOpcode, SysApi, Value, VmResult, native_call::opcodes};
+        struct DummySys;
+        impl SysApi for DummySys {
+            fn call_sys(&mut self, _call: &mut NativeCallFrame) -> VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn load_program(
+                &mut self,
+                _archive: &str,
+                file: &str,
+            ) -> Option<ethornell_script::BpProgram> {
+                Some(crate::empty_loaded_program(file.to_string()))
+            }
+        }
+        let mut parent = Vm::new();
+        parent.start(&crate::empty_loaded_program("root._bp".into()));
+        let child_id = parent
+            .start_child_thread(256, 0x10000, 0x10000, 0, false)
+            .expect("child thread created");
+        assert!(child_id > 0);
+        let mut sys = DummySys;
+        {
+            let child = &mut parent.async_tasks.last_mut().unwrap().vm;
+            assert!(child.child_thread_tag.is_some());
+            assert_eq!(child.module_chain_code_used(), 0);
+            for module in ["iconmngrfnc._bp", "iconmngrexecutecommand._bp"] {
+                child.push_value(Value::Str("sysprg.arc".into()));
+                child.push_value(Value::Str(module.into()));
+                let loaded = child
+                    .dispatch_program_thread_opcode(
+                        &mut sys,
+                        NativeOpcode { group: 0x80, id: 0x40 },
+                        false,
+                    )
+                    .expect("load module");
+                assert!(loaded.is_some());
+            }
+            let first = child
+                .dispatch_program_thread_opcode(
+                    &mut sys,
+                    opcodes::SYS_FREE_LAST_PROGRAM_MODULE,
+                    false,
+                )
+                .expect("first free leaves 1");
+            assert_eq!(first, Some(Value::Int(1)));
+            let second = child
+                .dispatch_program_thread_opcode(
+                    &mut sys,
+                    opcodes::SYS_FREE_LAST_PROGRAM_MODULE,
+                    false,
+                )
+                .expect("child thread freeing its last dynamic module to 0 must succeed");
+            assert_eq!(second, Some(Value::Int(0)));
+        }
+        // A non-child root thread freeing its own root program must still fail.
+        let err = parent
+            .dispatch_program_thread_opcode(
+                &mut sys,
+                opcodes::SYS_FREE_LAST_PROGRAM_MODULE,
+                false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("メインプログラムが削除されてしまいました"));
+    }
 }

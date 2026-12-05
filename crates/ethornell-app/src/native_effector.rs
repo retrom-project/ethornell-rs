@@ -4,9 +4,9 @@ use super::*;
 use ethornell_vm::GraphApi;
 #[derive(Debug, Clone)]
 pub(crate) struct EffectorRaster {
-    bindings: Vec<(i32, u64)>,
-    transform: [i32; 5],
-    waves: Vec<i16>,
+    pub(super) bindings: Vec<(i32, u64)>,
+    pub(super) transform: [i32; 5],
+    pub(super) waves: Vec<i16>,
     feedback: DecodedImage,
 }
 impl RuntimeTraceApi {
@@ -262,21 +262,54 @@ impl RuntimeTraceApi {
             )?,
             3 => effector_affine(source, raster.transform, filter.unwrap_or(p[5]) != 0),
             4 => {
-                let mut image = source.clone();
                 let df = self
                     .bitmap_formats
                     .get(&NATIVE_SCREEN_BITMAP)
                     .copied()
                     .unwrap_or(1);
+                let param = 256 - alpha;
+                if df == 1 {
+                    let fb = &mut self.native_effector_rasters.get_mut(&object)?.feedback;
+                    if fb.width == source.width && fb.height == source.height {
+                        if (1..=255).contains(&param) {
+                            let weight = param >> 1;
+                            for (fpx, spx) in fb
+                                .rgba
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(source.rgba.as_chunks::<4>().0)
+                            {
+                                for lane in 0..3 {
+                                    let delta = (i32::from(spx[lane]) - i32::from(fpx[lane])) * weight;
+                                    let delta = i32::from(delta as i16) >> 7;
+                                    fpx[lane] = (i32::from(fpx[lane]) + delta).clamp(0, 255) as u8;
+                                }
+                                fpx[3] = 255;
+                            }
+                        } else if param != 0 {
+                            fb.rgba.copy_from_slice(&source.rgba);
+                            for fpx in fb.rgba.as_chunks_mut::<4>().0 {
+                                fpx[3] = 255;
+                            }
+                        } else {
+                            for fpx in fb.rgba.as_chunks_mut::<4>().0 {
+                                fpx[3] = 255;
+                            }
+                        }
+                        return Some(fb.clone());
+                    }
+                }
+                let mut image = source.clone();
                 crate::bitmap_blend::blit_mode(
                     &mut image,
                     df,
-                    &raster.feedback,
+                    &self.native_effector_rasters.get(&object)?.feedback,
                     df,
                     0,
                     0,
                     1,
-                    256 - alpha,
+                    param,
                 );
                 self.native_effector_rasters.get_mut(&object)?.feedback = image.clone();
                 image
@@ -316,22 +349,129 @@ fn modern_blur_pass(source: &DecodedImage, alpha: i32, vertical: bool, clamp: bo
     let radius = (alpha as u32).min(255) as i32;
     let count = 2 * radius + 1;
     let reciprocal = ((0x20000 + 2 * count) / count) as u32;
-    let (length, lines) = if vertical { (source.height, source.width) } else { (source.width, source.height) };
-    let mut output = source.clone();
-    for line in 0..lines as usize {
-        let index = |position: usize| if vertical { (position * source.width as usize + line) * 4 } else { (line * source.width as usize + position) * 4 };
-        let sample = |position: i32, channel: usize| -> u32 {
-            let position = if clamp { position.clamp(0, length as i32 - 1) }
-                else if position < 0 || position >= length as i32 { return 0; }
-                else { position };
-            u32::from(source.rgba[index(position as usize) + channel] >> 1)
+    let w = source.width as usize;
+    let h = source.height as usize;
+    let mut output = DecodedImage {
+        width: source.width,
+        height: source.height,
+        rgba: vec![0; source.rgba.len()],
+    };
+    if w == 0 || h == 0 {
+        return output;
+    }
+    if !vertical {
+        let width_i = source.width as i32;
+        let row_bytes = w * 4;
+        let mid_start = radius.min(width_i);
+        let mid_end = (width_i - radius - 1).max(mid_start);
+        let r_u = radius as usize;
+        for y in 0..h {
+            let src_row = &source.rgba[y * row_bytes..(y + 1) * row_bytes];
+            let dst_row = &mut output.rgba[y * row_bytes..(y + 1) * row_bytes];
+            let sample_px = |x: i32| -> [u32; 4] {
+                let x = if clamp {
+                    x.clamp(0, width_i - 1)
+                } else if x < 0 || x >= width_i {
+                    return [0; 4];
+                } else {
+                    x
+                };
+                let b = x as usize * 4;
+                [
+                    u32::from(src_row[b] >> 1),
+                    u32::from(src_row[b + 1] >> 1),
+                    u32::from(src_row[b + 2] >> 1),
+                    u32::from(src_row[b + 3] >> 1),
+                ]
+            };
+            let mut sums = [0u32; 4];
+            for dx in -radius..=radius {
+                let p = sample_px(dx);
+                sums[0] += p[0];
+                sums[1] += p[1];
+                sums[2] += p[2];
+                sums[3] += p[3];
+            }
+            for x in 0..mid_start {
+                let d = x as usize * 4;
+                let rem = sample_px(x - radius);
+                let add = sample_px(x + radius + 1);
+                for c in 0..4 {
+                    dst_row[d + c] = ((sums[c] * reciprocal) >> 16).min(255) as u8;
+                    sums[c] = sums[c] - rem[c] + add[c];
+                }
+            }
+            for x in mid_start as usize..mid_end as usize {
+                let d = x * 4;
+                let rem_b = (x - r_u) * 4;
+                let add_b = (x + r_u + 1) * 4;
+                for c in 0..4 {
+                    dst_row[d + c] = ((sums[c] * reciprocal) >> 16).min(255) as u8;
+                    sums[c] = sums[c] - u32::from(src_row[rem_b + c] >> 1)
+                        + u32::from(src_row[add_b + c] >> 1);
+                }
+            }
+            for x in mid_end..width_i {
+                let d = x as usize * 4;
+                let rem = sample_px(x - radius);
+                let add = sample_px(x + radius + 1);
+                for c in 0..4 {
+                    dst_row[d + c] = ((sums[c] * reciprocal) >> 16).min(255) as u8;
+                    sums[c] = sums[c] - rem[c] + add[c];
+                }
+            }
+        }
+        return output;
+    }
+
+    // Row-major vertical sliding window for sequential cache-friendly reads/writes.
+    let height_i = source.height as i32;
+    let row_bytes = w * 4;
+    let mut sums = vec![0u32; row_bytes];
+    let row_slice = |y: i32| -> Option<&[u8]> {
+        let y = if clamp {
+            y.clamp(0, height_i - 1)
+        } else if y < 0 || y >= height_i {
+            return None;
+        } else {
+            y
         };
-        let mut sums = [0u32; 4];
-        for position in -radius..=radius { for c in 0..4 { sums[c] += sample(position, c); } }
-        for position in 0..length as i32 {
-            for c in 0..4 {
-                output.rgba[index(position as usize) + c] = ((sums[c] * reciprocal) >> 16).min(255) as u8;
-                sums[c] = sums[c] - sample(position - radius, c) + sample(position + radius + 1, c);
+        let off = y as usize * row_bytes;
+        Some(&source.rgba[off..off + row_bytes])
+    };
+    for dy in -radius..=radius {
+        if let Some(row) = row_slice(dy) {
+            for (sum, &byte) in sums.iter_mut().zip(row.iter()) {
+                *sum += u32::from(byte >> 1);
+            }
+        }
+    }
+    for y in 0..height_i {
+        let dst_off = y as usize * row_bytes;
+        let dst_row = &mut output.rgba[dst_off..dst_off + row_bytes];
+        for (dst, &sum) in dst_row.iter_mut().zip(sums.iter()) {
+            *dst = ((sum * reciprocal) >> 16).min(255) as u8;
+        }
+        if y + 1 < height_i {
+            let rem = row_slice(y - radius);
+            let add = row_slice(y + radius + 1);
+            match (rem, add) {
+                (Some(r), Some(a)) => {
+                    for ((sum, &rb), &ab) in sums.iter_mut().zip(r.iter()).zip(a.iter()) {
+                        *sum = *sum - u32::from(rb >> 1) + u32::from(ab >> 1);
+                    }
+                }
+                (Some(r), None) => {
+                    for (sum, &rb) in sums.iter_mut().zip(r.iter()) {
+                        *sum -= u32::from(rb >> 1);
+                    }
+                }
+                (None, Some(a)) => {
+                    for (sum, &ab) in sums.iter_mut().zip(a.iter()) {
+                        *sum += u32::from(ab >> 1);
+                    }
+                }
+                (None, None) => {}
             }
         }
     }
@@ -385,36 +525,205 @@ pub(super) fn native_inverse_affine(
         (-reverse.cos() * sx * 65536.) as i64 as i32,
         (reverse.sin() * sy * 65536.) as i64 as i32,
     ];
-    for y in 0..out.height {
-        for x in 0..out.width {
-            let fx = start[0]
-                .wrapping_add(dx[0].wrapping_mul(x as i32))
-                .wrapping_add(dy[0].wrapping_mul(y as i32));
-            let fy = start[1]
-                .wrapping_add(dx[1].wrapping_mul(x as i32))
-                .wrapping_add(dy[1].wrapping_mul(y as i32));
-            let (px, py) = (
-                (fx >> 16).clamp(-32768, 32767),
-                (fy >> 16).clamp(-32768, 32767),
-            );
-            let color = crate::native_background_effect::sample_background_pixel(
-                source,
-                px,
-                py,
-                if bilinear {
-                    (fx as u32 >> 12 & 15) as i32
+    let sw = source.width as i32;
+    let sh = source.height as i32;
+    let ow = out.width as usize;
+    let oh = out.height as usize;
+    let sw_u = source.width as usize;
+
+    // Fast path for pure 2D translation (pan/scroll without rotation or zoom).
+    if dx == [65536, 0] && dy == [0, 65536] {
+        let base_px = start[0] >> 16;
+        let base_py = start[1] >> 16;
+        let fx_frac = if bilinear { (start[0] as u32 >> 12 & 15) as i32 } else { 0 };
+        let fy_frac = if bilinear { (start[1] as u32 >> 12 & 15) as i32 } else { 0 };
+        let in_clamp_range = base_px >= -32768
+            && i64::from(base_px) + ow as i64 <= 32767
+            && base_py >= -32768
+            && i64::from(base_py) + oh as i64 <= 32767;
+        if in_clamp_range && fx_frac == 0 && fy_frac == 0 {
+            let x_start = (-base_px).clamp(0, out.width as i32) as usize;
+            let x_end = (sw - base_px).clamp(0, out.width as i32) as usize;
+            let y_start = (-base_py).clamp(0, out.height as i32) as usize;
+            let y_end = (sh - base_py).clamp(0, out.height as i32) as usize;
+            if x_start < x_end && y_start < y_end {
+                let copy_bytes = (x_end - x_start) * 4;
+                let src_x0 = (base_px + x_start as i32) as usize;
+                for y in y_start..y_end {
+                    let sy_idx = (base_py + y as i32) as usize;
+                    let src_off = (sy_idx * sw_u + src_x0) * 4;
+                    let dst_off = (y * ow + x_start) * 4;
+                    out.rgba[dst_off..dst_off + copy_bytes]
+                        .copy_from_slice(&source.rgba[src_off..src_off + copy_bytes]);
+                }
+            }
+            return out;
+        }
+        if in_clamp_range && bilinear {
+            let wx = 16 - fx_frac;
+            let wy = 16 - fy_frac;
+            let interior_x0 = (-base_px).clamp(0, out.width as i32) as usize;
+            let interior_x1 = (sw - 1 - base_px).clamp(0, out.width as i32) as usize;
+            let active_x0 = (-1 - base_px).clamp(0, out.width as i32) as usize;
+            let active_x1 = (sw - base_px).clamp(0, out.width as i32) as usize;
+            for y in 0..oh {
+                let py = base_py + y as i32;
+                if py < -1 || py >= sh {
+                    continue;
+                }
+                let dst_row = &mut out.rgba[y * ow * 4..(y + 1) * ow * 4];
+                if fy_frac == 0 && py >= 0 && py < sh && interior_x0 < interior_x1 {
+                    for x in active_x0..interior_x0 {
+                        let c = crate::native_background_effect::sample_background_pixel(
+                            source,
+                            base_px + x as i32,
+                            py,
+                            fx_frac,
+                            0,
+                            16,
+                        );
+                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
+                    }
+                    let row0 = &source.rgba[py as usize * sw_u * 4..(py as usize + 1) * sw_u * 4];
+                    let mut sx_idx = (base_px + interior_x0 as i32) as usize;
+                    for x in interior_x0..interior_x1 {
+                        let s0 = sx_idx * 4;
+                        let s1 = s0 + 4;
+                        let d = x * 4;
+                        for c in 0..4 {
+                            let a = i32::from(row0[s0 + c]);
+                            let b = i32::from(row0[s1 + c]);
+                            dst_row[d + c] = (b + (((a - b) * wx) >> 4)).clamp(0, 255) as u8;
+                        }
+                        sx_idx += 1;
+                    }
+                    for x in interior_x1..active_x1 {
+                        let c = crate::native_background_effect::sample_background_pixel(
+                            source,
+                            base_px + x as i32,
+                            py,
+                            fx_frac,
+                            0,
+                            16,
+                        );
+                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
+                    }
+                } else if py >= 0 && py + 1 < sh && interior_x0 < interior_x1 {
+                    for x in active_x0..interior_x0 {
+                        let c = crate::native_background_effect::sample_background_pixel(
+                            source,
+                            base_px + x as i32,
+                            py,
+                            fx_frac,
+                            fy_frac,
+                            16,
+                        );
+                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
+                    }
+                    let row0 = &source.rgba[py as usize * sw_u * 4..(py as usize + 1) * sw_u * 4];
+                    let row1 =
+                        &source.rgba[(py as usize + 1) * sw_u * 4..(py as usize + 2) * sw_u * 4];
+                    let mut sx_idx = (base_px + interior_x0 as i32) as usize;
+                    for x in interior_x0..interior_x1 {
+                        let s0 = sx_idx * 4;
+                        let s1 = s0 + 4;
+                        let d = x * 4;
+                        for c in 0..4 {
+                            let a = i32::from(row0[s0 + c]);
+                            let b = i32::from(row0[s1 + c]);
+                            let cc = i32::from(row1[s0 + c]);
+                            let dd = i32::from(row1[s1 + c]);
+                            let top = b + (((a - b) * wx) >> 4);
+                            let bottom = dd + (((cc - dd) * wx) >> 4);
+                            dst_row[d + c] =
+                                (bottom + (((top - bottom) * wy) >> 4)).clamp(0, 255) as u8;
+                        }
+                        sx_idx += 1;
+                    }
+                    for x in interior_x1..active_x1 {
+                        let c = crate::native_background_effect::sample_background_pixel(
+                            source,
+                            base_px + x as i32,
+                            py,
+                            fx_frac,
+                            fy_frac,
+                            16,
+                        );
+                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
+                    }
                 } else {
-                    0
-                },
-                if bilinear {
-                    (fy as u32 >> 12 & 15) as i32
-                } else {
-                    0
-                },
-                16,
-            );
-            let index = ((y * out.width + x) * 4) as usize;
-            out.rgba[index..index + 4].copy_from_slice(&color);
+                    for x in active_x0..active_x1 {
+                        let c = crate::native_background_effect::sample_background_pixel(
+                            source,
+                            base_px + x as i32,
+                            py,
+                            fx_frac,
+                            fy_frac,
+                            16,
+                        );
+                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    if !bilinear {
+        for y in 0..oh {
+            let mut fx = start[0].wrapping_add(dy[0].wrapping_mul(y as i32));
+            let mut fy = start[1].wrapping_add(dy[1].wrapping_mul(y as i32));
+            let dst_row = &mut out.rgba[y * ow * 4..(y + 1) * ow * 4];
+            for x in 0..ow {
+                let px = (fx >> 16).clamp(-32768, 32767);
+                let py = (fy >> 16).clamp(-32768, 32767);
+                if px >= 0 && py >= 0 && px < sw && py < sh {
+                    let s = (py as usize * sw_u + px as usize) * 4;
+                    let d = x * 4;
+                    dst_row[d..d + 4].copy_from_slice(&source.rgba[s..s + 4]);
+                }
+                fx = fx.wrapping_add(dx[0]);
+                fy = fy.wrapping_add(dx[1]);
+            }
+        }
+        return out;
+    }
+
+    for y in 0..oh {
+        let mut fx = start[0].wrapping_add(dy[0].wrapping_mul(y as i32));
+        let mut fy = start[1].wrapping_add(dy[1].wrapping_mul(y as i32));
+        let dst_row = &mut out.rgba[y * ow * 4..(y + 1) * ow * 4];
+        for x in 0..ow {
+            let px = (fx >> 16).clamp(-32768, 32767);
+            let py = (fy >> 16).clamp(-32768, 32767);
+            let fx_frac = (fx as u32 >> 12 & 15) as i32;
+            let fy_frac = (fy as u32 >> 12 & 15) as i32;
+            let d = x * 4;
+            if px >= 0 && py >= 0 && px + 1 < sw && py + 1 < sh {
+                let wx = 16 - fx_frac;
+                let wy = 16 - fy_frac;
+                let s00 = (py as usize * sw_u + px as usize) * 4;
+                let s01 = s00 + 4;
+                let s10 = s00 + sw_u * 4;
+                let s11 = s10 + 4;
+                for c in 0..4 {
+                    let a = i32::from(source.rgba[s00 + c]);
+                    let b = i32::from(source.rgba[s01 + c]);
+                    let cc = i32::from(source.rgba[s10 + c]);
+                    let dd = i32::from(source.rgba[s11 + c]);
+                    let top = b + (((a - b) * wx) >> 4);
+                    let bottom = dd + (((cc - dd) * wx) >> 4);
+                    dst_row[d + c] =
+                        (bottom + (((top - bottom) * wy) >> 4)).clamp(0, 255) as u8;
+                }
+            } else {
+                let color = crate::native_background_effect::sample_background_pixel(
+                    source, px, py, fx_frac, fy_frac, 16,
+                );
+                dst_row[d..d + 4].copy_from_slice(&color);
+            }
+            fx = fx.wrapping_add(dx[0]);
+            fy = fy.wrapping_add(dx[1]);
         }
     }
     out

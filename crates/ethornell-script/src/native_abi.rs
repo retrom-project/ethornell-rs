@@ -33,7 +33,67 @@ pub enum NativeAbiProfile {
     ModernFused,
 }
 
+/// Per-executable ABI extensions observed directly in the PE dispatch tables
+/// of BGI 1.656–1.667 builds that retain the legacy 32-bit pointer tag layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeAbiExtensions {
+    /// BP 0x6C pushes consumed byte width before (code, double, delimiter).
+    pub bp6c_pushes_width: bool,
+    /// BP 0x69 compares strings after auto-decoding CP932/UTF-8 to Unicode.
+    pub bp69_wide_compare: bool,
+    /// Group 80:EC..EE native extension loader/dispatch registered in the executable.
+    pub sys80_ec: bool,
+    /// Group 81 UI language query/setter slots registered in the executable.
+    pub sys81_01: bool,
+    pub sys81_02: bool,
+    pub sys81_03: bool,
+    /// Group 81:34 ExamineHealthOfFile registered in the executable.
+    pub sys81_34: bool,
+    /// Group 91:04 DCProcRegisterBmp registered in the executable.
+    pub graph91_04: bool,
+    /// Group 92:0E register_named_font_transform registered in the executable.
+    pub graph92_0e: bool,
+    /// Group 92:94 text_line_height_record registered in the executable.
+    pub graph92_94: bool,
+    /// Group 92:95 window_last_text_extent registered in the executable.
+    pub graph92_95: bool,
+    /// Group B0:C8 font alias update registered in the executable.
+    pub user_b0_c8: bool,
+}
+
 pub fn lookup_profile(profile: NativeAbiProfile, group: u8, id: u16) -> Option<NativeCallAbi> {
+    lookup_profile_with_extensions(profile, NativeAbiExtensions::default(), group, id)
+}
+
+pub fn lookup_profile_with_extensions(
+    profile: NativeAbiProfile,
+    ext: NativeAbiExtensions,
+    group: u8,
+    id: u16,
+) -> Option<NativeCallAbi> {
+    let extra = match (group, id) {
+        (0x80, 0xec) if ext.sys80_ec => Some((2, 1, false)),
+        (0x80, 0xed) if ext.sys80_ec => Some((1, 1, false)),
+        (0x80, 0xee) if ext.sys80_ec => Some((6, 1, false)),
+        (0x81, 0x01) if ext.sys81_01 => Some((0, 1, false)),
+        (0x81, 0x02) if ext.sys81_02 => Some((1, 1, false)),
+        (0x81, 0x03) if ext.sys81_03 => Some((0, 1, false)),
+        (0x81, 0x34) if ext.sys81_34 => Some((2, 1, true)),
+        (0x91, 0x04) if ext.graph91_04 => Some((6, 0, true)),
+        (0x92, 0x0e) if ext.graph92_0e => Some((3, 0, false)),
+        (0x92, 0x94) if ext.graph92_94 => Some((2, 1, false)),
+        (0x92, 0x95) if ext.graph92_95 => Some((1, 1, false)),
+        (0xb0, 0xc8) if ext.user_b0_c8 => Some((2, 0, false)),
+        _ => None,
+    };
+    if let Some((argc, stack_outputs, installs_procedure)) = extra {
+        return Some(NativeCallAbi {
+            argc,
+            stack_outputs,
+            installs_procedure,
+            raw_descriptor_bit8: stack_outputs != 0 || installs_procedure,
+        });
+    }
     if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
         let extension = match (group, id) {
             (0x80, 0x03 | 0x9f | 0xec) | (0x81, 0xd8) => Some((2, 1)),

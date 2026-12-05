@@ -3,12 +3,111 @@ import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
 import {showDialog} from "./dialogs.mjs";
 export const abi = "ethornell-host-v1";
+const SYNC_GROUP_MAX_FILES = 128;
+const SYNC_MAX_GROUPS = 4;
+const FONT_CHUNK_BYTES = 1024 * 1024;
+function normalizeSafeRelativePath(value, code) {
+  if (typeof value !== "string") throw new Error(code);
+  const normalized = value.trim().replaceAll("\\", "/");
+  if (!normalized || normalized.startsWith("/") || normalized.endsWith("/") || normalized.includes("\0") || normalized.includes(":")) {
+    throw new Error(code);
+  }
+  for (const part of normalized.split("/")) {
+    if (!part || part === "." || part === "..") throw new Error(code);
+  }
+  return normalized;
+}
+function normalizeOverlayRoots(raw) {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) throw new Error("BGI_OVERLAY_ROOTS_INVALID");
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    const normalized = normalizeSafeRelativePath(entry, "BGI_OVERLAY_ROOTS_INVALID");
+    const lower = normalized.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+function isRuntimeMetadataPath(path) {
+  const lower = path.replaceAll("\\", "/").toLowerCase();
+  const first = lower.split("/").find(part => part && part !== ".");
+  return first === ".retrom";
+}
+function activeOverlayTier(path, overlayPrefixes) {
+  const lower = path.replaceAll("\\", "/").toLowerCase();
+  for (let i = 0; i < overlayPrefixes.length; i++) {
+    if (lower.startsWith(overlayPrefixes[i])) return i;
+  }
+  return -1;
+}
+function syncPriority(path, overlayPrefixes) {
+  const lower = path.toLowerCase();
+  const tier = activeOverlayTier(path, overlayPrefixes);
+  if (tier >= 0) {
+    if (lower.endsWith(".arc")) return 0;
+    return 2;
+  }
+  if (lower.endsWith(".arc")) return 1;
+  if (lower.endsWith(".exe") || lower.endsWith("bgi.gdb") || lower.endsWith(".hvl")) return 3;
+  return 4;
+}
+async function openDirectSyncGroups(options, files, overlayRoots) {
+  if (!options.syncClientURL || typeof options.openSyncGroup !== "function" || !Array.isArray(files) || !files.length) {
+    return {syncClientURL: undefined, syncGroups: []};
+  }
+  const overlayPrefixes = overlayRoots.map(root => `${root.toLowerCase()}/`);
+  const seen = new Set();
+  const candidates = files
+    .filter(file => {
+      if (!file || !(file.sizeBytes > 0) || seen.has(file.path)) return false;
+      if (isRuntimeMetadataPath(file.path) && activeOverlayTier(file.path, overlayPrefixes) < 0) return false;
+      seen.add(file.path);
+      return true;
+    })
+    .sort((a, b) => {
+      const pa = syncPriority(a.path, overlayPrefixes);
+      const pb = syncPriority(b.path, overlayPrefixes);
+      if (pa !== pb) return pa - pb;
+      return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+    });
+  const syncGroups = [];
+  let syncClientURL = options.syncClientURL;
+  for (let offset = 0; offset < candidates.length && syncGroups.length < SYNC_MAX_GROUPS; offset += SYNC_GROUP_MAX_FILES) {
+    const chunk = candidates.slice(offset, offset + SYNC_GROUP_MAX_FILES).map(file => file.path);
+    const group = await options.openSyncGroup(chunk);
+    if (group?.syncClientURL) syncClientURL = group.syncClientURL;
+    syncGroups.push(group);
+  }
+  return {syncClientURL, syncGroups};
+}
+async function readOverlayFont(files, readFile, overlayFontPath) {
+  if (overlayFontPath == null || overlayFontPath === "") return null;
+  const normalized = normalizeSafeRelativePath(overlayFontPath, "BGI_OVERLAY_FONT_INVALID");
+  const lower = normalized.toLowerCase();
+  const file = files.find(entry => entry && entry.path.replaceAll("\\", "/").toLowerCase() === lower);
+  if (!file || !(file.sizeBytes > 0)) throw new Error("BGI_OVERLAY_FONT_NOT_FOUND");
+  const out = new Uint8Array(file.sizeBytes);
+  for (let offset = 0; offset < file.sizeBytes;) {
+    const length = Math.min(FONT_CHUNK_BYTES, file.sizeBytes - offset);
+    const chunk = await readFile(file.path, offset, length);
+    if (!chunk || chunk.length !== length) throw new Error("BGI_OVERLAY_FONT_READ_FAILED");
+    out.set(chunk, offset);
+    offset += length;
+  }
+  return out.buffer;
+}
 export async function create(options) {
-  const {canvas, files, readFile, onFailure, onExit} = options;
+  const {canvas, files, readFile, onFailure, onExit, onSize} = options;
   if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== "function") throw new Error("BGI_ISOLATION_REQUIRED");
   const shared = new SharedArrayBuffer(16 + 1024 * 1024), state = new Int32Array(shared, 0, 4), data = new Uint8Array(shared, 16);
   let worker, audio, disposeInput, stopped = false, readyState = false, nextId = 0, frames = 0, closing;
   let status = {progress: false, revision: "0", changed: false};
+  let size = {width: canvas.width || 1280, height: canvas.height || 720};
+  let untransferredPorts = [];
   const pending = new Map();
   const command = (type, values = {}) => new Promise((resolve, reject) => {
     if (stopped) {reject(new Error("BGI_STOPPED")); return;}
@@ -17,6 +116,8 @@ export async function create(options) {
   const notify = (type, values = {}) => {if (!stopped && (type !== "input" || readyState)) worker.postMessage({type, ...values});};
   const close = () => closing ??= (async () => {
     stopped = true; disposeInput?.();
+    for (const port of untransferredPorts) {try {port.close();} catch {}}
+    untransferredPorts = [];
     Atomics.store(state, 0, -2); Atomics.notify(state, 0);
     worker?.terminate();
     for (const {reject} of pending.values()) reject(new Error("BGI_STOPPED"));
@@ -31,8 +132,11 @@ export async function create(options) {
       worker.onmessage = async event => {
         const message = event.data;
         if (stopped) return;
-        if (message.type === "size") {canvas.style.aspectRatio = `${message.width} / ${message.height}`;}
-        else if (message.type === "read") {
+        if (message.type === "size") {
+          size = {width: message.width, height: message.height};
+          canvas.style.aspectRatio = `${message.width} / ${message.height}`;
+          onSize?.(message.width, message.height);
+        } else if (message.type === "read") {
           try {
             const file = files[message.file];
             if (!file || !Number.isSafeInteger(message.offset) || message.offset < 0 ||
@@ -57,17 +161,31 @@ export async function create(options) {
       };
     });
     void ready.catch(() => {});
-    const font = await fetch(options.fontURL).then(response => {if (!response.ok) throw new Error("BGI_FONT_LOAD_FAILED"); return response.arrayBuffer();});
+    const overlayRoots = normalizeOverlayRoots(options.overlayRoots);
+    const [font, overlayFont, directSync] = await Promise.all([
+      fetch(options.fontURL).then(response => {if (!response.ok) throw new Error("BGI_FONT_LOAD_FAILED"); return response.arrayBuffer();}),
+      readOverlayFont(files, readFile, options.overlayFontPath),
+      openDirectSyncGroups(options, files, overlayRoots),
+    ]);
+    untransferredPorts = directSync.syncGroups.map(group => group.port).filter(Boolean);
     audio = await openAudio(options.audioWorkletURL);
-    disposeInput = attachInput(canvas, values => notify("input", {values}), () => audio.resume().catch(failure));
+    disposeInput = attachInput(canvas, values => notify("input", {values}), () => audio.resume().catch(failure), () => size);
     const offscreen = canvas.transferControlToOffscreen();
+    const transfer = [offscreen, font, ...(overlayFont ? [overlayFont] : []), audio.port, ...untransferredPorts];
+    untransferredPorts = [];
     worker.postMessage({type: "start", files, canvas: offscreen, shared, wasmURL: options.wasmURL,
       identity: options.identity, restore: options.restore, textEncoding: options.textEncoding,
-      font, sampleRate: audio.sampleRate, audioPort: audio.port}, [offscreen, font, audio.port]);
+      overlayRoots, overlayFont,
+      syncClientURL: directSync.syncClientURL, syncGroups: directSync.syncGroups,
+      font, sampleRate: audio.sampleRate, audioPort: audio.port}, transfer);
     await ready; readyState = true;
     return {
-      frames: () => frames, status: () => status,
-      export: () => command("export"), acknowledge: revision => notify("acknowledge", {revision}),
+      frames: () => frames, status: () => status, size: () => ({...size}),
+      export: () => command("export"),
+      acknowledge: revision => {
+        if (status.revision === revision) status = {...status, changed: false};
+        notify("acknowledge", {revision});
+      },
       screenshot: () => command("screenshot"),
       pause: async () => {disposeInput.release(); await command("pause"); await audio.pause();},
       resume: async () => {await command("resume"); await audio.resume();},
