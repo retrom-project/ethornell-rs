@@ -381,38 +381,190 @@ impl RuntimeEffects {
     pub(crate) fn warp_background_displacement(&self,source:&DecodedImage,first:i32,second:Option<i32>,alpha:i32,bilinear:bool)->Option<DecodedImage> {
         self.warp_displacement_into(source,[source.width,source.height],first,second,alpha,bilinear)
     }
-    pub(crate) fn warp_displacement_into(&self,source:&DecodedImage,size:[u32;2],first:i32,second:Option<i32>,alpha:i32,bilinear:bool)->Option<DecodedImage> {
-        if alpha as u32>256 {return None;}
-        let first=self.displacement_maps.get(&first)?;
-        let second=match second {Some(id)=>Some(self.displacement_maps.get(&id)?),None=>None};
-        let mut image=DecodedImage{width:size[0],height:size[1],rgba:vec![0;size[0] as usize*size[1] as usize*4]};
-        for y in 0..image.height {for x in 0..image.width {
-            let index=y as usize*first.width as usize+x as usize;
-            let a=*first.samples.get(index)?;
-            let b=second.and_then(|m|m.samples.get(y as usize*m.width as usize+x as usize)).copied();
-            let offset=std::array::from_fn::<_,2,_>(|c| {
-                let a=a[c];
-                if bilinear {
-                    if let Some(b)=b {
-                        if alpha==256 {return i32::from(b[c])>>1;}
-                        if alpha==0 {return i32::from(a)>>1;}
-                        let base=a & !1;
-                        ((i32::from(b[c].wrapping_sub(base)) * (alpha<<7))>>16)+(i32::from(base)>>1)
-                    } else if alpha==256 {i32::from(a)>>1}
-                    else {(i32::from(a)*(alpha<<7))>>16}
-                } else if let Some(b)=b {
-                    let base=a & !3;
-                    let delta=(i32::from(b[c].wrapping_sub(base))*(alpha<<6))>>16;
-                    ((delta+(i32::from(base)>>2)+2) as i16 as i32)>>2
-                } else {((((i32::from(a)*(alpha<<5))>>16)+1) as i16 as i32)>>1}
-            });
-            let pixel=if bilinear {
-                crate::native_background_effect::sample_background_pixel(source,x as i32+(offset[0]>>3),y as i32+(offset[1]>>3),offset[0]&7,offset[1]&7,8)
-            } else {
-                crate::native_background_effect::sample_background_pixel(source,x as i32+offset[0],y as i32+offset[1],0,0,8)
-            };
-            let target=(y as usize*image.width as usize+x as usize)*4;image.rgba[target..target+4].copy_from_slice(&pixel);
-        }}
+    pub(crate) fn warp_displacement_into(
+        &self,
+        source: &DecodedImage,
+        size: [u32; 2],
+        first: i32,
+        second: Option<i32>,
+        alpha: i32,
+        bilinear: bool,
+    ) -> Option<DecodedImage> {
+        if alpha as u32 > 256 {
+            return None;
+        }
+        let first = self.displacement_maps.get(&first)?;
+        let second = match second {
+            Some(id) => Some(self.displacement_maps.get(&id)?),
+            None => None,
+        };
+        let ow = size[0] as usize;
+        let oh = size[1] as usize;
+        let fw = first.width as usize;
+        if oh > 0 && ow > 0 {
+            let max_first = (oh - 1).checked_mul(fw)?.checked_add(ow - 1)?;
+            if max_first >= first.samples.len() {
+                return None;
+            }
+        }
+        let mut image = DecodedImage {
+            width: size[0],
+            height: size[1],
+            rgba: vec![0; ow * oh * 4],
+        };
+        let sw = source.width as i32;
+        let sh = source.height as i32;
+        let sw_u = source.width as usize;
+        if second.is_none() && alpha == 0 {
+            let copy_w = ow.min(sw_u);
+            let copy_h = oh.min(source.height as usize);
+            let copy_bytes = copy_w * 4;
+            if copy_bytes > 0 {
+                for y in 0..copy_h {
+                    let s_off = y * sw_u * 4;
+                    let d_off = y * ow * 4;
+                    image.rgba[d_off..d_off + copy_bytes]
+                        .copy_from_slice(&source.rgba[s_off..s_off + copy_bytes]);
+                }
+            }
+            return Some(image);
+        }
+        let src_rgba = &source.rgba;
+        if !bilinear {
+            match second {
+                Some(sec) => {
+                    let sec_w = sec.width as usize;
+                    let alpha_shift = alpha << 6;
+                    for y in 0..oh {
+                        let fy_row = y * fw;
+                        let sy_row = y * sec_w;
+                        let dst_row = &mut image.rgba[y * ow * 4..(y + 1) * ow * 4];
+                        let y_i32 = y as i32;
+                        for x in 0..ow {
+                            let a = first.samples[fy_row + x];
+                            let (ox, oy) = if let Some(&b) = sec.samples.get(sy_row + x) {
+                                let base0 = a[0] & !3;
+                                let delta0 = (i32::from(b[0].wrapping_sub(base0)) * alpha_shift) >> 16;
+                                let o0 = ((delta0 + (i32::from(base0) >> 2) + 2) as i16 as i32) >> 2;
+                                let base1 = a[1] & !3;
+                                let delta1 = (i32::from(b[1].wrapping_sub(base1)) * alpha_shift) >> 16;
+                                let o1 = ((delta1 + (i32::from(base1) >> 2) + 2) as i16 as i32) >> 2;
+                                (o0, o1)
+                            } else {
+                                let o0 = ((((i32::from(a[0]) * (alpha << 5)) >> 16) + 1) as i16 as i32) >> 1;
+                                let o1 = ((((i32::from(a[1]) * (alpha << 5)) >> 16) + 1) as i16 as i32) >> 1;
+                                (o0, o1)
+                            };
+                            let sx = x as i32 + ox;
+                            let sy = y_i32 + oy;
+                            if (sx as u32) < (sw as u32) && (sy as u32) < (sh as u32) {
+                                let si = (sy as usize * sw_u + sx as usize) * 4;
+                                let di = x * 4;
+                                dst_row[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let alpha_shift = alpha << 5;
+                    for y in 0..oh {
+                        let fy_row = y * fw;
+                        let dst_row = &mut image.rgba[y * ow * 4..(y + 1) * ow * 4];
+                        let y_i32 = y as i32;
+                        for x in 0..ow {
+                            let a = first.samples[fy_row + x];
+                            let ox = ((((i32::from(a[0]) * alpha_shift) >> 16) + 1) as i16 as i32) >> 1;
+                            let oy = ((((i32::from(a[1]) * alpha_shift) >> 16) + 1) as i16 as i32) >> 1;
+                            let sx = x as i32 + ox;
+                            let sy = y_i32 + oy;
+                            if (sx as u32) < (sw as u32) && (sy as u32) < (sh as u32) {
+                                let si = (sy as usize * sw_u + sx as usize) * 4;
+                                let di = x * 4;
+                                dst_row[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(image);
+        }
+
+        // Bilinear path with fast interior 4-tap sampling (denominator = 8, shift = 3).
+        let alpha_shift = alpha << 7;
+        let sw_m1 = (sw - 1).max(0) as u32;
+        let sh_m1 = (sh - 1).max(0) as u32;
+        let can_interior = sw > 1 && sh > 1;
+        for y in 0..oh {
+            let fy_row = y * fw;
+            let dst_row = &mut image.rgba[y * ow * 4..(y + 1) * ow * 4];
+            let y_i32 = y as i32;
+            for x in 0..ow {
+                let a = first.samples[fy_row + x];
+                let (ox, oy) = if let Some(sec) = second {
+                    if let Some(&b) = sec.samples.get(y * sec.width as usize + x) {
+                        if alpha == 256 {
+                            (i32::from(b[0]) >> 1, i32::from(b[1]) >> 1)
+                        } else if alpha == 0 {
+                            (i32::from(a[0]) >> 1, i32::from(a[1]) >> 1)
+                        } else {
+                            let base0 = a[0] & !1;
+                            let base1 = a[1] & !1;
+                            (
+                                ((i32::from(b[0].wrapping_sub(base0)) * alpha_shift) >> 16)
+                                    + (i32::from(base0) >> 1),
+                                ((i32::from(b[1].wrapping_sub(base1)) * alpha_shift) >> 16)
+                                    + (i32::from(base1) >> 1),
+                            )
+                        }
+                    } else if alpha == 256 {
+                        (i32::from(a[0]) >> 1, i32::from(a[1]) >> 1)
+                    } else {
+                        (
+                            (i32::from(a[0]) * alpha_shift) >> 16,
+                            (i32::from(a[1]) * alpha_shift) >> 16,
+                        )
+                    }
+                } else if alpha == 256 {
+                    (i32::from(a[0]) >> 1, i32::from(a[1]) >> 1)
+                } else {
+                    (
+                        (i32::from(a[0]) * alpha_shift) >> 16,
+                        (i32::from(a[1]) * alpha_shift) >> 16,
+                    )
+                };
+                let sx = x as i32 + (ox >> 3);
+                let sy = y_i32 + (oy >> 3);
+                let fx = ox & 7;
+                let fy = oy & 7;
+                let di = x * 4;
+                if fx == 0 && fy == 0 {
+                    if (sx as u32) < (sw as u32) && (sy as u32) < (sh as u32) {
+                        let si = (sy as usize * sw_u + sx as usize) * 4;
+                        dst_row[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+                    }
+                } else if can_interior && (sx as u32) < sw_m1 && (sy as u32) < sh_m1 {
+                    let s0 = (sy as usize * sw_u + sx as usize) * 4;
+                    let s1 = s0 + sw_u * 4;
+                    let wx = 8 - fx;
+                    let wy = 8 - fy;
+                    for c in 0..4 {
+                        let pa = i32::from(src_rgba[s0 + c]);
+                        let pb = i32::from(src_rgba[s0 + 4 + c]);
+                        let pc = i32::from(src_rgba[s1 + c]);
+                        let pd = i32::from(src_rgba[s1 + 4 + c]);
+                        let top = pb + (((pa - pb) * wx) >> 3);
+                        let bottom = pd + (((pc - pd) * wx) >> 3);
+                        dst_row[di + c] =
+                            (bottom + (((top - bottom) * wy) >> 3)).clamp(0, 255) as u8;
+                    }
+                } else {
+                    let pixel = crate::native_background_effect::sample_background_pixel(
+                        source, sx, sy, fx, fy, 8,
+                    );
+                    dst_row[di..di + 4].copy_from_slice(&pixel);
+                }
+            }
+        }
         Some(image)
     }
 
@@ -432,54 +584,131 @@ impl RuntimeEffects {
     /// Scalar equivalent of the vector-address arithmetic in 414300 and
     /// 414820/414930. Sprite mode 4 wraps the complete source allocation;
     /// BackRPL clips it and optionally interpolates in sixteenth pixels.
-    pub(crate) fn warp_vector_map(&self, bitmap: i32, source: &DecodedImage, waves: &[i16], origin: [i32;2], size: [u32;2], wrap: bool, bilinear: bool) -> Option<DecodedImage> {
+    pub(crate) fn warp_vector_map(
+        &self,
+        bitmap: i32,
+        source: &DecodedImage,
+        waves: &[i16],
+        origin: [i32; 2],
+        size: [u32; 2],
+        wrap: bool,
+        bilinear: bool,
+    ) -> Option<DecodedImage> {
         let map = self.vector_maps.get(&bitmap)?;
-        if source.width == 0 || source.height == 0 { return None; }
+        if source.width == 0 || source.height == 0 {
+            return None;
+        }
         let width = size[0].min(map.width);
         let height = size[1].min(map.height);
-        let mut output = DecodedImage { width, height, rgba: vec![0; width as usize * height as usize * 4] };
-        let count = i64::from(source.width) * i64::from(source.height);
-        let pixel = |index: i64| -> [u8;4] {
-            let index = if wrap { index.rem_euclid(count) } else if !(0..count).contains(&index) { return [0;4]; } else { index };
-            source.rgba[index as usize*4..index as usize*4+4].try_into().unwrap()
+        let ow = width as usize;
+        let oh = height as usize;
+        let mw = map.width as usize;
+        let sw = source.width as i32;
+        let sh = source.height as i32;
+        let sw_u = source.width as usize;
+        let sw_m1 = (sw - 1).max(0) as u32;
+        let sh_m1 = (sh - 1).max(0) as u32;
+        let can_interior = sw > 1 && sh > 1;
+        let src_rgba = &source.rgba;
+        let mut output = DecodedImage {
+            width,
+            height,
+            rgba: vec![0; ow * oh * 4],
         };
-        for y in 0..height {
-            for x in 0..width {
-                let vector = map.samples[y as usize * map.width as usize + x as usize];
+        let count = i64::from(source.width) * i64::from(source.height);
+        let clip_xy = self.clip_vectors_xy && !wrap;
+        let round_nearest = clip_xy && !bilinear;
+        let pixel = |index: i64| -> [u8; 4] {
+            let index = if wrap {
+                index.rem_euclid(count)
+            } else if !(0..count).contains(&index) {
+                return [0; 4];
+            } else {
+                index
+            };
+            let off = index as usize * 4;
+            [
+                src_rgba[off],
+                src_rgba[off + 1],
+                src_rgba[off + 2],
+                src_rgba[off + 3],
+            ]
+        };
+        for y in 0..oh {
+            let map_row = &map.samples[y * mw..y * mw + ow];
+            let dst_row = &mut output.rgba[y * ow * 4..(y + 1) * ow * 4];
+            let base_y = y as i32 + origin[1];
+            for x in 0..ow {
+                let vector = map_row[x];
                 let wave = i32::from(*waves.get(vector.phase as usize).unwrap_or(&0));
                 let px = i32::from(vector.x) * wave;
                 let py = i32::from(vector.y) * wave;
-                let component = |product: i32| -> i32 {
-                    if self.clip_vectors_xy && !wrap && !bilinear {
-                        // mulhi_epi16 + (mullo_epi16 >> 15), then 16-bit add.
-                        ((product >> 16) + ((product as u32 >> 15) & 1) as i32) as i16 as i32
-                    } else { product >> 16 }
+                let (cx, cy) = if round_nearest {
+                    (
+                        ((px >> 16) + ((px as u32 >> 15) & 1) as i32) as i16 as i32,
+                        ((py >> 16) + ((py as u32 >> 15) & 1) as i32) as i16 as i32,
+                    )
+                } else {
+                    (px >> 16, py >> 16)
                 };
-                let sx = if self.clip_vectors_xy && !wrap { (x as i32 + origin[0] + component(px)) as i16 as i32 }
-                         else { x as i32 + origin[0] + component(px) };
-                let sy = if self.clip_vectors_xy && !wrap { (y as i32 + origin[1] + component(py)) as i16 as i32 }
-                         else { y as i32 + origin[1] + component(py) };
-                let sample = |dx: i32, dy: i32| {
-                    let (sx,sy) = (sx+dx,sy+dy);
-                    if self.clip_vectors_xy && !wrap && (sx<0 || sy<0 || sx>=source.width as i32 || sy>=source.height as i32) { [0;4] }
-                    else { pixel(i64::from(sy)*i64::from(source.width)+i64::from(sx)) }
+                let sx = if clip_xy {
+                    (x as i32 + origin[0] + cx) as i16 as i32
+                } else {
+                    x as i32 + origin[0] + cx
                 };
-                let mut color = sample(0,0);
-                if bilinear {
-                    let fx = (px as u32 >> 12) & 15;
-                    let fy = (py as u32 >> 12) & 15;
-                    let right = sample(1,0);
-                    let below = sample(0,1);
-                    let diagonal = sample(1,1);
-                    for c in 0..4 {
-                        let mix = |a: u8,b: u8,t:u32| -> i32 { i32::from(b) + ((i32::from(a)-i32::from(b))*(16-t) as i32 >> 4) };
-                        let top = mix(color[c],right[c],fx);
-                        let bottom = mix(below[c],diagonal[c],fx);
-                        color[c] = (bottom + ((top-bottom)*(16-fy) as i32 >> 4)).clamp(0,255) as u8;
+                let sy = if clip_xy {
+                    (base_y + cy) as i16 as i32
+                } else {
+                    base_y + cy
+                };
+                let di = x * 4;
+                if !bilinear || (px & 0xf000 == 0 && py & 0xf000 == 0) {
+                    if (sx as u32) < (sw as u32) && (sy as u32) < (sh as u32) {
+                        let si = (sy as usize * sw_u + sx as usize) * 4;
+                        dst_row[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+                    } else if !clip_xy {
+                        let c = pixel(i64::from(sy) * i64::from(source.width) + i64::from(sx));
+                        dst_row[di..di + 4].copy_from_slice(&c);
                     }
+                } else if can_interior && (sx as u32) < sw_m1 && (sy as u32) < sh_m1 {
+                    let wx = 16 - ((px as u32 >> 12) & 15) as i32;
+                    let wy = 16 - ((py as u32 >> 12) & 15) as i32;
+                    let s0 = (sy as usize * sw_u + sx as usize) * 4;
+                    let s1 = s0 + sw_u * 4;
+                    for c in 0..4 {
+                        let pa = i32::from(src_rgba[s0 + c]);
+                        let pb = i32::from(src_rgba[s0 + 4 + c]);
+                        let pc = i32::from(src_rgba[s1 + c]);
+                        let pd = i32::from(src_rgba[s1 + 4 + c]);
+                        let top = pb + (((pa - pb) * wx) >> 4);
+                        let bottom = pd + (((pc - pd) * wx) >> 4);
+                        dst_row[di + c] =
+                            (bottom + (((top - bottom) * wy) >> 4)).clamp(0, 255) as u8;
+                    }
+                } else {
+                    let sample = |dx: i32, dy: i32| {
+                        let (sx, sy) = (sx + dx, sy + dy);
+                        if clip_xy && (sx < 0 || sy < 0 || sx >= sw || sy >= sh) {
+                            [0; 4]
+                        } else {
+                            pixel(i64::from(sy) * i64::from(source.width) + i64::from(sx))
+                        }
+                    };
+                    let mut color = sample(0, 0);
+                    let wx = 16 - ((px as u32 >> 12) & 15) as i32;
+                    let wy = 16 - ((py as u32 >> 12) & 15) as i32;
+                    let right = sample(1, 0);
+                    let below = sample(0, 1);
+                    let diagonal = sample(1, 1);
+                    for c in 0..4 {
+                        let top = i32::from(right[c])
+                            + (((i32::from(color[c]) - i32::from(right[c])) * wx) >> 4);
+                        let bottom = i32::from(diagonal[c])
+                            + (((i32::from(below[c]) - i32::from(diagonal[c])) * wx) >> 4);
+                        color[c] = (bottom + (((top - bottom) * wy) >> 4)).clamp(0, 255) as u8;
+                    }
+                    dst_row[di..di + 4].copy_from_slice(&color);
                 }
-                let dst = (y as usize * width as usize + x as usize)*4;
-                output.rgba[dst..dst+4].copy_from_slice(&color);
             }
         }
         Some(output)
@@ -651,19 +880,46 @@ impl DisplacementMap {
         if *wavelength == 0 {
             return;
         }
-        let mut scalar = vec![0_i64; (self.width as usize + 1) * (self.height as usize + 1)];
         let stride = self.width as usize + 1;
+        let rows = self.height as usize + 1;
+        let mut scalar = vec![0_i64; stride * rows];
+        let cx = f64::from(*center_x);
+        let cy = f64::from(*center_y);
+        let phase_f = f64::from(*phase);
+        let wl_f = f64::from(*wavelength);
+        let amp_f = f64::from(*amplitude);
+        let dx_sq: Vec<f64> = (0..=self.width)
+            .map(|x| {
+                let dx = cx - f64::from(x);
+                dx * dx
+            })
+            .collect();
+        let cx_i = *center_x;
+        let cy_i = *center_y;
+        let w_i = self.width as i32;
         for y in 0..=self.height {
+            let y_i = y as i32;
+            let mirror_y = 2 * cy_i - y_i;
+            if mirror_y >= 0 && mirror_y < y_i {
+                let src_start = mirror_y as usize * stride;
+                let dst_start = y as usize * stride;
+                scalar.copy_within(src_start..src_start + stride, dst_start);
+                continue;
+            }
+            let dy = cy - f64::from(y);
+            let dy2 = dy * dy;
+            let row = &mut scalar[y as usize * stride..(y as usize + 1) * stride];
             for x in 0..=self.width {
-                let dx = f64::from(*center_x) - f64::from(x);
-                let dy = f64::from(*center_y) - f64::from(y);
-                let distance = (dx * dx + dy * dy).sqrt();
-                scalar[y as usize * stride + x as usize] = ((1.0
-                    - ((distance - f64::from(*phase)) * std::f64::consts::TAU
-                        / f64::from(*wavelength))
-                    .cos())
-                    * f64::from(*amplitude))
-                    as i64;
+                let x_i = x as i32;
+                let mirror_x = 2 * cx_i - x_i;
+                if mirror_x >= 0 && mirror_x < x_i && mirror_x <= w_i {
+                    row[x as usize] = row[mirror_x as usize];
+                    continue;
+                }
+                let distance = (dx_sq[x as usize] + dy2).sqrt();
+                row[x as usize] = ((1.0
+                    - ((distance - phase_f) * std::f64::consts::TAU / wl_f).cos())
+                    * amp_f) as i64;
             }
         }
         self.gradient_from_scalar(&scalar, 65_536);
@@ -796,19 +1052,27 @@ impl DisplacementMap {
         } else {
             (*y_period, *y_amplitude)
         };
-        for y in 0..self.height {
-            let dx = ((f64::from(y as i32 + *x_phase) * std::f64::consts::TAU
-                / f64::from(x_period))
-            .sin()
-                * f64::from(x_amplitude)
-                * 16.0) as i64;
-            for x in 0..self.width {
+        let dy_row: Vec<i16> = (0..self.width)
+            .map(|x| {
                 let dy = ((f64::from(x as i32 + *y_phase) * std::f64::consts::TAU
                     / f64::from(y_period))
                 .sin()
                     * f64::from(y_amplitude)
                     * 16.0) as i64;
-                self.set(x, y, dx, dy);
+                dy.clamp(i16::MIN as i64, i16::MAX as i64) as i16
+            })
+            .collect();
+        let w = self.width as usize;
+        for y in 0..self.height {
+            let dx = (((f64::from(y as i32 + *x_phase) * std::f64::consts::TAU
+                / f64::from(x_period))
+            .sin()
+                * f64::from(x_amplitude)
+                * 16.0) as i64)
+                .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+            let row = &mut self.samples[y as usize * w..(y as usize + 1) * w];
+            for (slot, &dy) in row.iter_mut().zip(dy_row.iter()) {
+                *slot = [dx, dy];
             }
         }
     }

@@ -121,26 +121,38 @@ impl RuntimeTraceApi {
                     for part in spec.split('/') {
                         let name = part.split(',').next().unwrap_or_default().trim();
                         let hit = self.graph_dc_cache.as_mut().is_some_and(|cache| {
-                            cache.lookup(Some(&archive), Some(name), now).is_some()
+                            cache.touch(Some(&archive), Some(name), now).is_some()
                         });
                         if !hit
                             && let Some(entry) = find_runtime_resource(&self.manager, &archive, name)
                             && let Ok(bytes) = self.manager.read_by_entry_raw(&entry)
-                            && let Some(cache) = self.graph_dc_cache.as_mut()
                         {
-                            cache.store(Some(&archive), Some(name), &bytes, now);
+                            if let Some(cache) = self.graph_dc_cache.as_mut() {
+                                cache.store(Some(&archive), Some(name), &bytes, now);
+                            }
+                            let _ = self.load_graph_image_resource_with_raw(
+                                None,
+                                &archive,
+                                name,
+                                Some(&bytes),
+                            );
                         }
                     }
                 }
                 let loaded = self.load_graph_image_resource_target(None, &archive, &spec);
-                let key = format!("{archive}:{spec}");
+                let requested_key = format!("{archive}:{spec}");
+                let key = if self.graph_images.contains_key(&requested_key) {
+                    requested_key
+                } else {
+                    self.canonical_graph_image_key(&archive, &spec)
+                };
                 if loaded && let Some(image) = self.graph_images.get(&key) {
                     let format = self.graph_image_formats.get(&key).copied().unwrap_or(2);
-                    let bytes = crate::preload_image_buffer(image, format);
-                    let archive_key = (!archive.starts_with('0')).then(|| archive.to_ascii_lowercase());
+                    let archive_key =
+                        (!archive.starts_with('0')).then(|| archive.to_ascii_lowercase());
                     self.graph_blob_cache
                         .entry((archive_key, spec.to_ascii_lowercase()))
-                        .or_insert(bytes);
+                        .or_insert_with(|| crate::preload_image_buffer(image, format));
                 }
                 tracing::debug!(archive, spec, loaded, "Graph92PreloadBitmap");
                 call.complete_procedure(
@@ -197,9 +209,16 @@ impl RuntimeTraceApi {
                 let text=source.get(3).and_then(value_to_string).unwrap_or_default();
                 let (glyphs, result) = snapshot::with_bitmap_text(&text, |text| {
                     snapshot::layout_styled_bitmap_text(
-                        text, [x, y], size as u32, width_percent, int(7) != 0,
-                        int(8) != 0, int(9) as u32, id == 0x1d,
-                        if id == 0x1d { int(10) } else { 0 }, [image.width, image.height],
+                        text,
+                        [x, y],
+                        size as u32,
+                        width_percent,
+                        int(7) != 0,
+                        int(8) != 0,
+                        int(9) as u32,
+                        id == 0x1d,
+                        if id == 0x1d { int(10) } else { 0 },
+                        [image.width, image.height],
                     )
                 });
                 let format=self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
@@ -237,8 +256,15 @@ impl RuntimeTraceApi {
                 }
                 let (glyphs, advance) = snapshot::with_bitmap_text(&text, |text| {
                     snapshot::layout_direct_bitmap_text(
-                        text, x, y, size as u32, bold != 0, spacing, packed_rgb as u32,
-                        image.width, image.height,
+                        text,
+                        x,
+                        y,
+                        size as u32,
+                        bold != 0,
+                        spacing,
+                        packed_rgb as u32,
+                        image.width,
+                        image.height,
                     )
                 });
                 if !glyphs.is_empty() {

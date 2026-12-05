@@ -17,47 +17,53 @@ use std::sync::{
 mod async_program;
 mod child_thread;
 mod compact_bp;
-mod modern_bp;
-mod native_version;
-mod version_system;
+mod fused_bp;
+mod native_buffer_format;
 mod native_buffers;
 mod native_diagnostics;
 mod native_extension;
 mod native_inspector;
 mod native_memory_guard;
+mod native_version;
 mod parallel_call;
-pub use native_inspector::{NativeInspectorView,NativeInspectorRow,NativeInspectorTab,NativeInspectorEvent,NativeObjectInspector,NativeObjectInspectorProperty};
-pub use native_extension::{NativeExtension,NativeExtensionArgument};
-mod native_buffer_format;
-mod fused_bp;
+mod version_system;
+pub use native_extension::{NativeExtension, NativeExtensionArgument};
+pub use native_inspector::{
+    NativeInspectorEvent, NativeInspectorRow, NativeInspectorTab, NativeInspectorView,
+    NativeObjectInspector, NativeObjectInspectorProperty,
+};
 pub mod cpu_record;
 mod debug;
 mod extended_opcodes;
 mod host_request;
 mod input;
 mod local_window;
+mod modern_bp;
 pub use local_window::VmMemory;
+mod font_catalog;
 mod logic;
 pub mod native_call;
+mod native_encoding;
 pub mod native_input;
 pub mod native_motion;
 pub mod native_ownership;
 pub mod native_selection;
 mod native_strings;
 pub mod native_thread;
+mod native_utf8_probe;
 mod procedure_class_map;
 mod profile;
 mod program_thread;
 mod records;
 mod resource_io;
 mod scenario;
-mod stream_io;
-mod sentence_table;
 mod scheduler;
+mod sentence_table;
+mod stream_io;
 mod system80_state;
 mod system81_state;
-pub mod target_thread;
 mod target_heap;
+pub mod target_thread;
 mod time;
 mod user_data;
 mod user_dialog;
@@ -113,7 +119,7 @@ pub const DEFAULT_COOPERATIVE_WATCHDOG_STEPS: usize = TARGET_COOPERATIVE_QUANTUM
 static NEXT_VM_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub type VmResult<T> = std::result::Result<T, VmError>;
-pub use ethornell_script::native_abi::NativeAbiProfile;
+pub use ethornell_script::native_abi::{NativeAbiExtensions, NativeAbiProfile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmError {
@@ -417,11 +423,17 @@ pub trait SysApi {
 
     /// Load a maintained portable extension, not the game's executable DLL.
     /// Native failure statuses are 1 (not found) and 2 (missing entry point).
-    /// An existing library without a portable implementation fails visibly.
+    /// Windows-native companion DLLs (such as OnlineStorageManager.dll) cannot
+    /// be loaded in the portable runtime, so report native status 1 and let
+    /// scripts fall back gracefully to local operation.
     fn load_native_extension(&mut self,path:&str) -> VmResult<Result<Box<dyn NativeExtension>,i32>> {
         if self.path_exists(path) || self.path_exists(&format!("{path}.dll")) {
-            Err(VmError::Runtime(format!("native extension {path:?} has no portable host implementation")))
-        } else {Ok(Err(1))}
+            tracing::warn!(
+                path,
+                "native extension DLL has no portable host implementation; reporting unavailable"
+            );
+        }
+        Ok(Err(1))
     }
 
     /// Legacy desktop System81 helpers may use std::fs as a fallback. Sandboxed
@@ -444,8 +456,10 @@ pub trait SysApi {
         false
     }
     /// Opt-in numeric diagnostic only; never affects execution or guest state.
-    fn input_gate_diagnostics_enabled(&self)->bool {false}
-    fn record_input_gate(&mut self,_values:[u32;9]) {}
+    fn input_gate_diagnostics_enabled(&self) -> bool {
+        false
+    }
+    fn record_input_gate(&mut self, _values: [u32; 9]) {}
 
     /// Some(nonzero id) transfers this call to a VM continuation; None leaves
     /// the original desktop implementation in charge. IDs must be unique for
@@ -539,6 +553,25 @@ pub trait SysApi {
 
     fn load_file_bytes(&mut self, _archive: &str, _file: &str) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Reads up to `length` decoded bytes starting at `offset`, returning
+    /// `(bytes, total_decoded_len)`. Implementations may serve partial reads
+    /// of uncompressed archive entries without loading the whole entry.
+    fn load_file_bytes_range(
+        &mut self,
+        archive: &str,
+        file: &str,
+        offset: usize,
+        length: usize,
+    ) -> Option<(Vec<u8>, usize)> {
+        let bytes = self.load_file_bytes(archive, file)?;
+        let total = bytes.len();
+        if offset >= total || length == 0 {
+            return Some((Vec::new(), total));
+        }
+        let end = offset.saturating_add(length).min(total);
+        Some((bytes[offset..end].to_vec(), total))
     }
 
     /// Bytes of a file on disk only, no archive fallback; `path` is a
@@ -667,6 +700,13 @@ pub trait SysApi {
     /// methods require equivalent policy checks; this hook alone is no sandbox.
     fn write_file_bytes(&mut self, _path: &str, _bytes: &[u8]) -> bool {
         false
+    }
+
+    /// Best-effort diagnostic log write (`BGIError.txt`) after a VM runtime
+    /// error. Hosts with a read-only resource root must not let a denied log
+    /// write mask the original VM error.
+    fn write_error_log(&mut self, path: &str, bytes: &[u8]) {
+        let _ = self.write_file_bytes(path, bytes);
     }
 
     fn read_user_file_bytes(&mut self, _path: &str) -> Option<Vec<u8>> {
@@ -1168,7 +1208,9 @@ pub trait SysApi {
         false
     }
 
-    fn user_ui_language(&mut self) -> i32 { 0x0409 }
+    fn user_ui_language(&mut self) -> i32 {
+        0x0409
+    }
 
     fn launcher_mode(&mut self) -> i32 {
         0
@@ -1176,12 +1218,25 @@ pub trait SysApi {
     /// Portable host registration for BP 0x73's company/product InstalledFolder.
     /// It must persist metadata in the authorized user store, without requiring
     /// access to a machine-wide Windows registry on other platforms.
-    fn register_installation(&mut self, _company: &str, _product: &str, _folder: &str) -> VmResult<()> {
-        Err(VmError::Runtime("installation metadata host is not connected".into()))
+    fn register_installation(
+        &mut self,
+        _company: &str,
+        _product: &str,
+        _folder: &str,
+    ) -> VmResult<()> {
+        Err(VmError::Runtime(
+            "installation metadata host is not connected".into(),
+        ))
     }
 
-
     fn take_frame_yield(&mut self) -> bool {
+        false
+    }
+
+    /// True once a heavy asset decode has cooperatively paused the current
+    /// scheduler pass so the host presenter can yield a frame without running
+    /// unrelated threads against mid-transition state.
+    fn should_pause_for_load_pacing(&self) -> bool {
         false
     }
 }
@@ -1209,7 +1264,15 @@ pub struct GraphIconRecord {
 
 pub trait GraphApi {
     /// 90:78 / 424010 copies width*height native little-endian u16 tiles.
-    fn upload_map_tile_data(&mut self,_object:i32,_width:u32,_height:u32,_tiles:&[u16])->bool {false}
+    fn upload_map_tile_data(
+        &mut self,
+        _object: i32,
+        _width: u32,
+        _height: u32,
+        _tiles: &[u16],
+    ) -> bool {
+        false
+    }
 
     fn call_graph(&mut self, call: &mut NativeCallFrame) -> VmResult<Value>;
 
@@ -1248,15 +1311,21 @@ pub trait GraphApi {
 
     /// Register a native named-font coverage transform and tracking descriptor.
     fn register_named_font_transform(&mut self, _name: &str, _values: [i32; 5]) -> VmResult<()> {
-        Err(VmError::Runtime("named font transform host is not connected".into()))
+        Err(VmError::Runtime(
+            "named font transform host is not connected".into(),
+        ))
     }
     fn set_named_font_tracking(&mut self, _name: &str, _tracking: i32) -> VmResult<()> {
-        Err(VmError::Runtime("named font tracking host is not connected".into()))
+        Err(VmError::Runtime(
+            "named font tracking host is not connected".into(),
+        ))
     }
 
     /// Last glyph's horizontal extent relative to the message's start,
     /// stored by CDspObjWindow+0x3A0 (FD Graph92:95).
-    fn window_last_text_extent(&self, _window: i32) -> Option<i32> { None }
+    fn window_last_text_extent(&self, _window: i32) -> Option<i32> {
+        None
+    }
 
     /// Returns the two DWORD globals written by target helper sub_434410
     /// when Graph92:9B is called with selector 256.
@@ -1391,16 +1460,23 @@ pub trait GraphApi {
         None
     }
 
-    fn configure_background_frames(&mut self,_frames:&[i32],_alpha:i32)->VmResult<()> {
+    fn configure_background_frames(&mut self, _frames: &[i32], _alpha: i32) -> VmResult<()> {
         Err(VmError::Runtime("BackD backend unavailable".into()))
     }
 
-    fn start_native_selection(&mut self, _request: native_selection::NativeSelectionRequest) -> VmResult<u64> {
+    fn start_native_selection(
+        &mut self,
+        _request: native_selection::NativeSelectionRequest,
+    ) -> VmResult<u64> {
         Err(VmError::Runtime("CProcSelect backend unavailable".into()))
     }
 
-    fn poll_native_selection(&mut self, _selection_id: u64, _callbacks: &[[i32; 2]], _cancelled: bool)
-        -> Option<native_selection::NativeSelectionCompletion> {
+    fn poll_native_selection(
+        &mut self,
+        _selection_id: u64,
+        _callbacks: &[[i32; 2]],
+        _cancelled: bool,
+    ) -> Option<native_selection::NativeSelectionCompletion> {
         None
     }
 
@@ -1964,6 +2040,14 @@ fn target_dialog_max_bytes(value: i32, capacity: usize) -> usize {
     }
 }
 
+/// Renderable logical families and their Windows charset capabilities.
+#[derive(Debug, Clone)]
+pub struct FontFamily {
+    pub name: String,
+    pub charsets: Vec<u8>,
+    pub pitch_and_family: u8,
+}
+
 pub trait SoundApi {
     fn call_sound(&mut self, call: &mut NativeCallFrame) -> VmResult<Value>;
 
@@ -2011,15 +2095,28 @@ pub trait SoundApi {
         Vec::new()
     }
 
+    fn user_font_catalog(&self) -> Vec<FontFamily> {
+        self.user_font_families()
+            .into_iter()
+            .map(|name| FontFamily {
+                name,
+                charsets: vec![128],
+                pitch_and_family: 2,
+            })
+            .collect()
+    }
+
     /// B0:C5: GDI charset-filtered enumeration. Portable hosts may expose
     /// their substituted stock CJK faces for ANSI/DEFAULT/SHIFTJIS charsets.
     fn user_font_families_for_charset(&self, charset: u8) -> Vec<String> {
         // NSM_MYST's IPL enumerates SHIFTJIS then ANSI and frees each
         // result buffer. Expose the same substituted faces to both queries.
-        if matches!(charset, 0|1|128) { self.user_font_families() } else { Vec::new() }
+        if matches!(charset, 0 | 1 | 128) {
+            self.user_font_families()
+        } else {
+            Vec::new()
+        }
     }
-
-
     fn show_user_dialog(&mut self, _request: UserDialogRequest) -> Option<UserDialogResponse> {
         None
     }
@@ -2383,14 +2480,12 @@ fn adjusted_desktop_dimensions((width, height): (u32, u32)) -> (u32, u32) {
     } else {
         width
     };
-    let adjusted_height = if width != 0
-        && height / width != 0
-        && 100u32.wrapping_mul(height) / width < 125
-    {
-        height >> 1
-    } else {
-        height
-    };
+    let adjusted_height =
+        if width != 0 && height / width != 0 && 100u32.wrapping_mul(height) / width < 125 {
+            height >> 1
+        } else {
+            height
+        };
     (adjusted_width, adjusted_height)
 }
 
@@ -2443,7 +2538,9 @@ fn placeholder_loaded_program(
 pub struct Vm {
     parallel_worker_index:Option<i32>,
     native_abi_profile: NativeAbiProfile,
+    native_abi_extensions: NativeAbiExtensions,
     modern_pointer_tags: bool,
+    unicode_glyph_bridge: bool,
     trace_id: u64,
     pending_host_request: Option<host_request::PendingHostRequest>,
     ready_host_response: Option<HostResponse>,
@@ -2466,6 +2563,8 @@ pub struct Vm {
     /// the BP file header before appending code to CThread+0x2C, while the
     /// parser retains file offsets; this table bridges those two address spaces.
     program_code_bases: Vec<u32>,
+    /// Dense offset->pc lookup tables mirroring `programs` for O(1) branch dispatch.
+    program_label_tables: Vec<(u32, Arc<Vec<u32>>)>,
     /// Whether a program still occupies the target thread's append-only code
     /// region. Freed modules remain in `programs` only for stable Rust indices.
     program_active: Vec<bool>,
@@ -2512,6 +2611,8 @@ pub struct Vm {
     system80_shared: Arc<Mutex<system80_state::System80SharedState>>,
     /// Process-global state owned by the target System81 extended dispatcher.
     system81_shared: Arc<Mutex<system81_state::System81SharedState>>,
+    /// Lock-free mirror of `system81_shared.memory_guard.enabled` for VM writes.
+    memory_guard_enabled: Arc<std::sync::atomic::AtomicBool>,
     script_records: BTreeMap<u32, String>,
     /// Target System80:0x84/0x85 resource-name namespace.
     ///
@@ -2664,13 +2765,17 @@ impl ReadFlagBits {
     }
 }
 
-/// Split Shift-JIS bytes into target characters (`sub_495990`: a lead byte
-/// consumes the following byte too).
-fn sjis_units(bytes: &[u8]) -> Vec<&[u8]> {
+/// Split Shift-JIS or GBK bytes into target characters (`sub_495990`: a lead
+/// byte consumes the following byte too).
+fn mbcs_units(bytes: &[u8], gbk: bool) -> Vec<&[u8]> {
     let mut units = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        let lead = matches!(bytes[i], 0x81..=0x9f | 0xe0..=0xfc);
+        let lead = if gbk {
+            matches!(bytes[i], 0x81..=0xfe)
+        } else {
+            matches!(bytes[i], 0x81..=0x9f | 0xe0..=0xfc)
+        };
         let width = if lead { 2 } else { 1 }.min(bytes.len() - i);
         units.push(&bytes[i..i + width]);
         i += width;
@@ -2682,14 +2787,18 @@ fn sjis_units(bytes: &[u8]) -> Vec<&[u8]> {
 /// mismatch the current character is not retried as a match start, so e.g.
 /// `aab` is not found in `aaab`. Returns the byte offset of the match.
 fn target_find_mbs(needle: &[u8], haystack: &[u8]) -> Option<usize> {
-    let needle = sjis_units(needle);
+    target_find_mbs_for_encoding(needle, haystack, false)
+}
+
+fn target_find_mbs_for_encoding(needle: &[u8], haystack: &[u8], gbk: bool) -> Option<usize> {
+    let needle = mbcs_units(needle, gbk);
     if needle.is_empty() {
         return None;
     }
     let mut matched = 0usize;
     let mut start = 0usize;
     let mut position = 0usize;
-    for unit in sjis_units(haystack) {
+    for unit in mbcs_units(haystack, gbk) {
         if unit == needle[matched] {
             if matched == 0 {
                 start = position;
@@ -2709,10 +2818,19 @@ fn target_find_mbs(needle: &[u8], haystack: &[u8]) -> Option<usize> {
 /// `sub_495A80` as used by BP opcode 0x67: returns the rewritten bytes and
 /// the replacement count.
 fn target_strreplace(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> (Vec<u8>, i32) {
+    target_strreplace_for_encoding(haystack, needle, replacement, false)
+}
+
+fn target_strreplace_for_encoding(
+    haystack: &[u8],
+    needle: &[u8],
+    replacement: &[u8],
+    gbk: bool,
+) -> (Vec<u8>, i32) {
     let mut out = Vec::with_capacity(haystack.len());
     let mut rest = haystack;
     let mut count = 0i32;
-    while let Some(at) = target_find_mbs(needle, rest) {
+    while let Some(at) = target_find_mbs_for_encoding(needle, rest, gbk) {
         out.extend_from_slice(&rest[..at]);
         out.extend_from_slice(replacement);
         rest = &rest[at + needle.len()..];
@@ -2762,13 +2880,10 @@ impl Vm {
     /// Houkago FD sub_49A5AE uses 8 MiB code / 4 MiB data / 4096 slots;
     /// the default constructor retains sub_48C990's older limits. Children
     /// continue to use the region sizes supplied by Sys80:44.
-    pub fn with_main_thread_regions(
-        code_bytes: u32,
-        data_bytes: u32,
-        operand_slots: u32,
-    ) -> Self {
+    pub fn with_main_thread_regions(code_bytes: u32, data_bytes: u32, operand_slots: u32) -> Self {
         let mut vm = Self::new();
-        vm.thread.set_region_sizes(code_bytes, data_bytes, operand_slots);
+        vm.thread
+            .set_region_sizes(code_bytes, data_bytes, operand_slots);
         vm.sync_region_reservations(0);
         vm
     }
@@ -2781,7 +2896,10 @@ impl Vm {
 
     /// dword_503DE8 (Sys81:04): the largest clock step sub_499290 counts.
     pub fn clock_jump_threshold_ms(&self) -> u32 {
-        self.system81_shared.lock().expect("system81 state poisoned").clock_jump_threshold_ms as u32
+        self.system81_shared
+            .lock()
+            .expect("system81 state poisoned")
+            .clock_jump_threshold_ms as u32
     }
 
     /// How many threads ended their slice with Sys80:5F in the most recent
@@ -2857,6 +2975,8 @@ impl Vm {
         self.operand_slots_synced_len = 0;
         self.programs.clear();
         self.programs.push(program.clone());
+        self.program_label_tables.clear();
+        self.program_label_tables.push(build_label_table(program));
         self.program_code_bases.clear();
         self.program_code_bases.push(0);
         if install_code {
@@ -2890,10 +3010,10 @@ impl Vm {
     /// Debug harness entry for replaying a real loaded module with the
     /// initialized framework mediation table; never compiled into release.
     #[cfg(debug_assertions)]
-    pub fn diagnostic_start_with_initialized_framework(&mut self,program:&BpProgram) {
-        let mediation=self.mediation_programs.clone();
+    pub fn diagnostic_start_with_initialized_framework(&mut self, program: &BpProgram) {
+        let mediation = self.mediation_programs.clone();
         self.start(program);
-        self.mediation_programs=mediation;
+        self.mediation_programs = mediation;
     }
 
     pub fn run_loaded<A>(&mut self, api: &mut A, options: &VmRunOptions) -> VmRunReport
@@ -2952,7 +3072,12 @@ impl Vm {
         // 48D860 skips every non-owner before polling its CProcedure or
         // executing BP instructions. Child pumping above still reaches the
         // owner when the root itself is excluded.
-        let procedure_wait = if self.exclusive_thread_id.is_some_and(|owner| owner != self.thread.thread_id()) {
+        let procedure_wait = if api.should_pause_for_load_pacing() {
+            Some(VmStopReason::Yielded)
+        } else if self
+            .exclusive_thread_id
+            .is_some_and(|owner| owner != self.thread.thread_id())
+        {
             Some(VmStopReason::WaitingForProcedure)
         } else if let Some(error) = response_error {
             self.push_trace(format!("host response failed: {error}"));
@@ -3020,7 +3145,8 @@ impl Vm {
                 if self.recent_steps.len() >= 30 {
                     self.recent_steps.pop_front();
                 }
-                self.recent_steps.push_back((program_index, self.pc, inst.offset));
+                self.recent_steps
+                    .push_back((program_index, self.pc, inst.offset));
             }
             if trace_motion {
                 self.trace_mtn_body_dispatch(inst.offset);
@@ -3106,7 +3232,7 @@ impl Vm {
                         stop_reason = signal.stop_reason();
                         break;
                     }
-                    if api.take_frame_yield() {
+                    if inst.opcode.code() >= 0x80 && api.take_frame_yield() {
                         stop_reason = VmStopReason::Yielded;
                         break;
                     }
@@ -3124,7 +3250,13 @@ impl Vm {
                     break;
                 }
                 Err(err) => {
-                    self.report_script_error(api, program_index, inst.offset as u32, inst.raw.first().copied().unwrap_or(0), &err);
+                    self.report_script_error(
+                        api,
+                        program_index,
+                        inst.offset as u32,
+                        inst.raw.first().copied().unwrap_or(0),
+                        &err,
+                    );
                     self.push_trace(format!("error: {err}"));
                     tracing::error!(
                         vm = self.trace_id,
@@ -3276,24 +3408,56 @@ impl Vm {
                 .then(|| {
                     let mut trace = Vec::new();
                     if stop_reason.is_fatal() {
-                        trace.extend(self.recent_steps.iter().map(|&(program_index, pc, offset)| {
-                            let program = &self.programs[program_index.min(self.programs.len().saturating_sub(1))];
-                            let (name, operands) = program
-                                .instructions
-                                .get(pc)
-                                .map(|inst| (inst.opcode.name(), format!("{:?}", inst.operands)))
-                                .unwrap_or(("?", String::new()));
-                            format!(
-                                "program={} pc={pc} off=0x{offset:08X} {name} {operands}",
-                                self.program_name(program_index)
-                            )
-                        }));
+                        trace.extend(self.recent_steps.iter().map(
+                            |&(program_index, pc, offset)| {
+                                let program = &self.programs
+                                    [program_index.min(self.programs.len().saturating_sub(1))];
+                                let (name, operands) = program
+                                    .instructions
+                                    .get(pc)
+                                    .map(|inst| {
+                                        (inst.opcode.name(), format!("{:?}", inst.operands))
+                                    })
+                                    .unwrap_or(("?", String::new()));
+                                format!(
+                                    "program={} pc={pc} off=0x{offset:08X} {name} {operands}",
+                                    self.program_name(program_index)
+                                )
+                            },
+                        ));
                     }
                     trace.extend(self.recent_trace.iter().cloned());
                     trace
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    pub fn last_error_detail(&self) -> Option<&str> {
+        if let Some(report) = self.fatal_async_report.as_deref() {
+            if let Some(task) = self
+                .async_tasks
+                .iter()
+                .find(|task| task.vm.thread.thread_id() == report.thread.thread_id)
+            {
+                if let Some(detail) = task.vm.last_error_detail() {
+                    return Some(detail);
+                }
+            }
+        }
+        if let Some(local) = self
+            .recent_trace
+            .iter()
+            .rev()
+            .find(|line| line.starts_with("error:") || line.starts_with("host response failed:"))
+            .map(String::as_str)
+        {
+            return Some(local);
+        }
+        self.async_tasks
+            .iter()
+            .rev()
+            .find_map(|task| task.vm.last_error_detail())
     }
 
     pub fn dispatch<A>(&mut self, instruction: &BpInstruction, api: &mut A) -> VmResult<()>
@@ -3314,10 +3478,12 @@ impl Vm {
             module_size: 0,
             code: std::sync::Arc::new(Vec::new()),
         });
+        self.program_label_tables.push((0, Arc::new(Vec::new())));
         self.current_program = self.programs.len() - 1;
         self.pc = 0;
         let result = self.dispatch_program(self.current_program, instruction, api, false, false);
         self.programs.pop();
+        self.program_label_tables.pop();
         self.current_program = old_program;
         self.pc = old_pc;
         result
@@ -3343,7 +3509,9 @@ impl Vm {
             BpOpcode::Known { code: 0x00, .. } => {
                 self.push_value(Value::Int(read_op_i32(instruction)));
             }
-            BpOpcode::Known { code: 0x01 | 0x02, .. } => {
+            BpOpcode::Known {
+                code: 0x01 | 0x02, ..
+            } => {
                 self.push_value(Value::Int(read_op_i32(instruction)));
             }
             BpOpcode::Known { code: 0x04, .. } => {
@@ -3370,16 +3538,28 @@ impl Vm {
                                 .is_some_and(|offset| (offset as usize) < program.code.len())
                         });
                     if let Some(target) = literal {
-                        let base = self.program_code_bases.get(program_index).copied().unwrap_or_default();
-                        self.push_value(Value::Ptr(self.bp_code_tag() | base.wrapping_add(target - start)));
+                        let base = self
+                            .program_code_bases
+                            .get(program_index)
+                            .copied()
+                            .unwrap_or_default();
+                        self.push_value(Value::Ptr(
+                            self.bp_code_tag() | base.wrapping_add(target - start),
+                        ));
                     } else {
                         self.push_value(Value::Str(text.clone()));
                     }
                 } else if let Some(BpOperand::Offset(offset)) = instruction.operands.first() {
                     // Opcode 0x05: `(pc_base + off) | 0x04000000`.
                     let program = &self.programs[program_index];
-                    let base = self.program_code_bases.get(program_index).copied().unwrap_or_default();
-                    let address = base.wrapping_add(offset.wrapping_sub(Self::program_parser_code_start(program)));
+                    let base = self
+                        .program_code_bases
+                        .get(program_index)
+                        .copied()
+                        .unwrap_or_default();
+                    let address = base.wrapping_add(
+                        offset.wrapping_sub(Self::program_parser_code_start(program)),
+                    );
                     self.push_value(Value::Ptr(self.bp_code_tag() | address));
                 }
             }
@@ -3389,26 +3569,58 @@ impl Vm {
                 let code = self.code_offset_of(program_index, read_op_u32(instruction));
                 self.push_value(Value::Int(code as i32));
             }
-            BpOpcode::Known { code: 0xd4..=0xd8 | 0xda..=0xdf | 0xe2 | 0xe8..=0xea | 0xf0..=0xf2 | 0xf4..=0xf5 | 0xf7..=0xfb, .. } => {
+            BpOpcode::Known {
+                code:
+                    0xd4..=0xd8
+                    | 0xda..=0xdf
+                    | 0xe2
+                    | 0xe8..=0xea
+                    | 0xf0..=0xf2
+                    | 0xf4..=0xf5
+                    | 0xf7..=0xfb,
+                ..
+            } => {
                 if let Some(target) = self.execute_fused_bp(instruction)? {
                     let dest = self.code_offset_of(program_index, target);
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, parser_offset) =
+                        self.resolve_code_target(program_index, dest);
                     self.current_program = target_program;
                     next_pc = self.jump_target_index(target_program, parser_offset)?;
                 }
             }
-            BpOpcode::Known { code: 0x03 | 0x0d | 0x0e | 0x13 | 0x36 | 0x37 | 0x3e | 0x3f | 0x45..=0x47 | 0x55 | 0xe3..=0xe7 | 0xec | 0xed, .. } => {
+            BpOpcode::Known {
+                code:
+                    0x03
+                    | 0x0d
+                    | 0x0e
+                    | 0x13
+                    | 0x36
+                    | 0x37
+                    | 0x3e
+                    | 0x3f
+                    | 0x45..=0x47
+                    | 0x55
+                    | 0xe3..=0xe7
+                    | 0xec
+                    | 0xed,
+                ..
+            } => {
                 if let Some(target) = self.execute_modern_bp(instruction)? {
                     let dest = self.code_offset_of(program_index, target);
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, parser_offset) =
+                        self.resolve_code_target(program_index, dest);
                     self.current_program = target_program;
                     next_pc = self.jump_target_index(target_program, parser_offset)?;
                 }
             }
-            BpOpcode::Known { code: 0x0f | 0x12 | 0x18..=0x1f | 0x2c..=0x2f | 0x3b | 0x3c, .. } => {
+            BpOpcode::Known {
+                code: 0x0f | 0x12 | 0x18..=0x1f | 0x2c..=0x2f | 0x3b | 0x3c,
+                ..
+            } => {
                 if let Some(target) = self.execute_compact_bp(instruction)? {
                     let dest = self.code_offset_of(program_index, target);
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, parser_offset) =
+                        self.resolve_code_target(program_index, dest);
                     self.current_program = target_program;
                     next_pc = self.jump_target_index(target_program, parser_offset)?;
                 }
@@ -3484,7 +3696,7 @@ impl Vm {
                     value = %value_summary(&value),
                     "VM move_arg"
                 );
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f4
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -3569,7 +3781,11 @@ impl Vm {
                     3 => value >= 0,
                     4 => value <= 0,
                     5 => value < 0,
-                    _ => return Err(VmError::Runtime(format!("invalid BP branch predicate {kind:#x}"))),
+                    _ => {
+                        return Err(VmError::Runtime(format!(
+                            "invalid BP branch predicate {kind:#x}"
+                        )));
+                    }
                 };
                 if trace_vm_branches_enabled() {
                     tracing::debug!(
@@ -3588,19 +3804,25 @@ impl Vm {
                     );
                 }
                 if take {
-                    let (target_program, parser_offset) = self.resolve_code_target(program_index, dest);
+                    let (target_program, parser_offset) =
+                        self.resolve_code_target(program_index, dest);
                     self.current_program = target_program;
                     next_pc = self.jump_target_index(target_program, parser_offset)?;
                 }
             }
-            BpOpcode::Known { code: 0x16 | 0xee | 0xef, .. } => match {
+            BpOpcode::Known {
+                code: 0x16 | 0xee | 0xef,
+                ..
+            } => match {
                 let target = if code == 0xee {
                     Value::Int(self.code_offset_of(program_index, read_op_u32(instruction)) as i32)
                 } else if code == 0xef {
                     let packed = read_op_u32(instruction);
                     self.read_value(packed & 0x3fff_ffff, compact_bp::width(packed >> 30))?
-                } else { self.pop_value()? };
-                if std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some()
+                } else {
+                    self.pop_value()?
+                };
+                if trace_scrmain_dispatch_enabled()
                     && instruction.offset == 0x3f0
                     && self.program_name(program_index).contains("scrmain._bp")
                 {
@@ -3744,7 +3966,8 @@ impl Vm {
                             "VM ret"
                         );
                     }
-                    let (return_program, parser_offset) = self.resolve_code_target(program_id, ret_offset);
+                    let (return_program, parser_offset) =
+                        self.resolve_code_target(program_id, ret_offset);
                     self.current_program = return_program;
                     next_pc = self
                         .jump_target_index(return_program, parser_offset)
@@ -3871,7 +4094,9 @@ impl Vm {
                     (x.mul_add(x, y.mul_add(y, z * z)).sqrt()) as i32,
                 ));
             }
-            BpOpcode::Known { code: 0x48 | 0x49, .. } => {
+            BpOpcode::Known {
+                code: 0x48 | 0x49, ..
+            } => {
                 let angle = self.pop_int()? as f64;
                 let radians = angle * ((std::f64::consts::PI / 180.0) / 65_536.0);
                 let value = if code == 0x48 {
@@ -3881,14 +4106,22 @@ impl Vm {
                 };
                 self.push_value(Value::Int((value * 65_536.0) as i32));
             }
-            BpOpcode::Known { code: 0x50 | 0x51 | 0x52 | 0x53 | 0x54, .. } => {
+            BpOpcode::Known {
+                code: 0x50 | 0x51 | 0x52 | 0x53 | 0x54,
+                ..
+            } => {
                 self.execute_qword_arithmetic(code)?;
             }
-            BpOpcode::Known { code: 0x56 | 0x57, .. } => {
+            BpOpcode::Known {
+                code: 0x56 | 0x57, ..
+            } => {
                 let value = self.execute_fixed_arithmetic(code)?;
                 self.push_value(Value::Int(value));
             }
-            BpOpcode::Known { code: 0x58 | 0x59 | 0x5a | 0x5b | 0x5d | 0x5e | 0x5f, .. } => {
+            BpOpcode::Known {
+                code: 0x58 | 0x59 | 0x5a | 0x5b | 0x5d | 0x5e | 0x5f,
+                ..
+            } => {
                 self.execute_fixed_vector(code)?;
             }
             BpOpcode::Known { code: 0x60, .. } => {
@@ -4034,7 +4267,14 @@ impl Vm {
                         (std::mem::take(&mut haystack.bytes), 0)
                     }
                 } else {
-                    target_strreplace(&haystack.bytes, &needle.bytes, &replacement.bytes)
+                    let is_gbk = haystack.encoding.unwrap_or(self.graph_text_encoding())
+                        == encoding_rs::GBK;
+                    target_strreplace_for_encoding(
+                        &haystack.bytes,
+                        &needle.bytes,
+                        &replacement.bytes,
+                        is_gbk,
+                    )
                 };
                 haystack.bytes = bytes;
                 self.write_guest_string(dst, &haystack)?;
@@ -4053,7 +4293,10 @@ impl Vm {
                 // Modern uses the same conversion (Lovepical 4D1ED0 ->
                 // 4F5C50), while legacy 4745A0/ESchoolLife 47F1F0 compare
                 // bytes. Only the fused handler explicitly guards NULL.
-                let wide = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+                let wide = matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+                ) || self.native_abi_extensions.bp69_wide_compare;
                 let null_operand = self.native_abi_profile == NativeAbiProfile::ModernFused && (0..2).any(|from_top| {
                     self.operand_from_top(from_top).is_some_and(|operand| {
                         matches!(self.operand_value(operand), Value::None | Value::Int(0) | Value::Ptr(0))
@@ -4096,15 +4339,32 @@ impl Vm {
             }
             BpOpcode::Known { code: 0x6c, .. } => {
                 let string = self.pop_guest_string()?;
-                let modern = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
-                let kind = string.character_encoding(self.native_string_probe_limit(), self.system_encoding());
+                let pushes_width = matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+                ) || self.native_abi_extensions.bp6c_pushes_width;
+                let default_encoding = if self.system_encoding() == encoding_rs::SHIFT_JIS
+                    && self.graph_text_encoding == Some(encoding_rs::GBK)
+                {
+                    encoding_rs::GBK
+                } else {
+                    self.system_encoding()
+                };
+                let kind = string
+                    .character_encoding(self.native_string_probe_limit(), default_encoding);
                 let bytes = &string.bytes;
                 let (width, value, double) = version_system::character_info(bytes, kind)?;
-                // Modern 1400CAA10 pushes consumed bytes BEFORE the three
-                // legacy outputs. Missing that fourth result corrupts BP's
-                // operand ring even though all dispatch slots are present.
-                if modern { self.push_value(Value::Int(width as i32)); }
-                let delimiter = version_system::character_delimiter(&bytes[..width.min(bytes.len())], value, kind);
+                // Modern 1400CAA10 and BGI 1.656+ push consumed bytes BEFORE
+                // the three legacy outputs. Missing that fourth result corrupts
+                // BP's operand ring even though all dispatch slots are present.
+                if pushes_width {
+                    self.push_value(Value::Int(width as i32));
+                }
+                let delimiter = version_system::character_delimiter(
+                    &bytes[..width.min(bytes.len())],
+                    value,
+                    kind,
+                );
                 self.push_value(Value::Int(value as i32));
                 self.push_value(Value::Int(i32::from(double)));
                 self.push_value(Value::Int(i32::from(delimiter)));
@@ -4272,12 +4532,13 @@ impl Vm {
                     api.message_box("",&message);
                 } else {self.execute_resource_blend(api)?;}
             }
-            BpOpcode::Known { code: 0x80 | 0x81, .. } => {
+            BpOpcode::Known {
+                code: 0x80 | 0x81, ..
+            } => {
                 let id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
                 self.note_call("sys", code, id);
                 api.observe_dispatch(NativeOpcode { group: code, id });
-                if fail_on_stub
-                    && !self.effective_strict_support(NativeOpcode { group: code, id })
+                if fail_on_stub && !self.effective_strict_support(NativeOpcode { group: code, id })
                 {
                     self.note_stub("sys", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
@@ -4597,34 +4858,83 @@ impl Vm {
                 self.current_program = dest_program_index;
                 next_pc = self.jump_target_index(dest_program_index, 0x10)?;
             }
-            BpOpcode::Known { code: 0x90 | 0x91 | 0x92, .. } => {
+            BpOpcode::Known {
+                code: 0x90 | 0x91 | 0x92,
+                ..
+            } => {
                 let id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
                 self.note_call("graph", code, id);
                 api.observe_dispatch(NativeOpcode { group: code, id });
-                if fail_on_stub
-                    && !self.effective_strict_support(NativeOpcode { group: code, id })
+                // 91:00 is null in the base graphics table. Keep it unknown
+                // even when permissive dispatch allows other recovered calls.
+                if ((code, id) == (0x91, 0x00)
+                    && self.native_abi_profile == NativeAbiProfile::Tayutama)
+                    || (fail_on_stub
+                        && !self.effective_strict_support(NativeOpcode { group: code, id }))
                 {
                     self.note_stub("graph", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
-                let direct_version_result = self.try_version_graph(api,code,id,trace_events)?;
-                let result = if let Some(result) = direct_version_result { result } else if (code, id) == (0x92, 0x0e) && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
+                if (code, id) == (0x92, 0x98) {
+                    if let Some(operand) = self.operand_from_top(5) {
+                        let raw = self.operand_value(operand).as_i32();
+                        let normalized = self.native_glyph_registration_code(raw);
+                        if normalized < 0
+                            && self.native_abi_profile != NativeAbiProfile::Anipani
+                            && !self.unicode_glyph_bridge
+                        {
+                            return Err(VmError::Runtime(format!(
+                                "無効な文字コード [ {normalized} ] が指定されました"
+                            )));
+                        }
+                        self.replace_operand(operand, Value::Int(normalized));
+                    }
+                }
+                let direct_version_result =
+                    self.try_version_graph(api, code, id, trace_events)?;
+                let result = if let Some(result) = direct_version_result {
+                    result
+                } else if (code, id) == (0x92, 0x0e)
+                    && (matches!(
+                        self.native_abi_profile,
+                        NativeAbiProfile::HoukagoFd
+                            | NativeAbiProfile::Modern
+                            | NativeAbiProfile::ModernFused
+                    ) || self.native_abi_extensions.graph92_0e)
+                {
                     let pointer = self.pop_ptr()?;
                     let count = self.pop_int()?;
                     let name = self.pop_string_lossy()?;
-                    if !matches!(count, 4 | 5) { return Err(VmError::Runtime(format!("無効なパラメータ数 [ {count} ] が指定されました"))); }
+                    if !matches!(count, 4 | 5) {
+                        return Err(VmError::Runtime(format!(
+                            "無効なパラメータ数 [ {count} ] が指定されました"
+                        )));
+                    }
                     let mut values = [0; 5];
-                    for index in 0..count as usize { values[index] = self.read_int(pointer.wrapping_add(index as u32 * 4), 2)? as i32; }
+                    for index in 0..count as usize {
+                        values[index] =
+                            self.read_int(pointer.wrapping_add(index as u32 * 4), 2)? as i32;
+                    }
                     api.register_named_font_transform(&name, values)?;
                     Value::None
-                } else if (code, id) == (0x92, 0x0f) && matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
+                } else if (code, id) == (0x92, 0x0f)
+                    && matches!(
+                        self.native_abi_profile,
+                        NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+                    )
+                {
                     let tracking = self.pop_int()?;
                     let name = self.pop_string_lossy()?;
                     api.set_named_font_tracking(&name, tracking)?;
                     Value::None
-                } else if (code, id) == (0x92, 0x95) && self.native_abi_profile.supports_window_text_extent() {
+                } else if (code, id) == (0x92, 0x95)
+                    && (self.native_abi_profile.supports_window_text_extent()
+                        || self.native_abi_extensions.graph92_95)
+                {
                     let window = self.pop_int()?;
-                    let value = api.window_last_text_extent(window).ok_or_else(|| VmError::Runtime("無効なウィンドウハンドルが指定されました".into()))?;
+                    let value = api.window_last_text_extent(window).ok_or_else(|| {
+                        VmError::Runtime("無効なウィンドウハンドルが指定されました".into())
+                    })?;
                     Value::Int(value)
                 } else if self.native_abi_profile.supports_graph91_resource_mode()
                     && (code, id) == (0x91, 0x09)
@@ -4633,12 +4943,20 @@ impl Vm {
                     let mode = self.pop_int()?;
                     let valid = (0..=1).contains(&mode);
                     if valid {
-                        self.system81_shared.lock().expect("system81 state poisoned")
+                        self.system81_shared
+                            .lock()
+                            .expect("system81 state poisoned")
                             .graph91_resource_mode = mode;
                     }
                     Value::Int(i32::from(valid))
-                } else if matches!(self.native_abi_profile, NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused)
-                    && (code, id) == (0x92, 0x99)
+                } else if matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Amachoco
+                        | NativeAbiProfile::Anipani
+                        | NativeAbiProfile::HoukagoFd
+                        | NativeAbiProfile::Modern
+                        | NativeAbiProfile::ModernFused
+                ) && (code, id) == (0x92, 0x99)
                 {
                     self.handle_character_widths_call(api)?
                 } else if (code, id) == (0x90, 0xa1) {
@@ -4670,27 +4988,46 @@ impl Vm {
                         ));
                     }
                     Value::None
-                } else if (code,id)==(0x90,0x78) {
-                    let pointer=self.pop_ptr()?;
-                    let height=self.pop_int()? as u32;
-                    let width=self.pop_int()? as u32;
-                    let object=self.pop_int()?;
-                    let count=width.checked_mul(height).filter(|n|*n!=0).ok_or_else(||VmError::Runtime("90:78: invalid tile table dimensions".into()))?;
-                    let bytes=count.checked_mul(2).ok_or_else(||VmError::Runtime("90:78: tile table size overflow".into()))?;
+                } else if (code, id) == (0x90, 0x78) {
+                    let pointer = self.pop_ptr()?;
+                    let height = self.pop_int()? as u32;
+                    let width = self.pop_int()? as u32;
+                    let object = self.pop_int()?;
+                    let count = width
+                        .checked_mul(height)
+                        .filter(|n| *n != 0)
+                        .ok_or_else(|| {
+                            VmError::Runtime("90:78: invalid tile table dimensions".into())
+                        })?;
+                    let bytes = count.checked_mul(2).ok_or_else(|| {
+                        VmError::Runtime("90:78: tile table size overflow".into())
+                    })?;
                     // Validate the entire range before allocating a host vector.
-                    self.resolve_range(pointer,bytes as usize)?;
-                    let mut tiles=Vec::with_capacity(count as usize);
-                    for i in 0..count {tiles.push(self.read_int(pointer.wrapping_add(i*2),1)? as u16);}
-                    if !api.upload_map_tile_data(object,width,height,&tiles){return Err(VmError::Runtime("90:78: invalid map or tile dimensions".into()));}
+                    self.resolve_range(pointer, bytes as usize)?;
+                    let mut tiles = Vec::with_capacity(count as usize);
+                    for i in 0..count {
+                        tiles.push(self.read_int(pointer.wrapping_add(i * 2), 1)? as u16);
+                    }
+                    if !api.upload_map_tile_data(object, width, height, &tiles) {
+                        return Err(VmError::Runtime(
+                            "90:78: invalid map or tile dimensions".into(),
+                        ));
+                    }
                     Value::None
-                } else if (code,id)==(0x90,0x44) {
-                    let alpha=self.pop_int()?;
-                    let table=self.pop_ptr()?;
-                    let count=self.pop_int()?;
-                    if !(2..=32).contains(&count) {return Err(VmError::Runtime(format!("Graph90:44 invalid frame count {count}")));}
-                    let mut frames=Vec::with_capacity(count as usize);
-                    for index in 0..count {frames.push(self.read_int(table.wrapping_add(index as u32*4),2)? as i32);}
-                    api.configure_background_frames(&frames,alpha)?;
+                } else if (code, id) == (0x90, 0x44) {
+                    let alpha = self.pop_int()?;
+                    let table = self.pop_ptr()?;
+                    let count = self.pop_int()?;
+                    if !(2..=32).contains(&count) {
+                        return Err(VmError::Runtime(format!(
+                            "Graph90:44 invalid frame count {count}"
+                        )));
+                    }
+                    let mut frames = Vec::with_capacity(count as usize);
+                    for index in 0..count {
+                        frames.push(self.read_int(table.wrapping_add(index as u32 * 4), 2)? as i32);
+                    }
+                    api.configure_background_frames(&frames, alpha)?;
                     Value::None
                 } else if code == 0x90 && matches!(id, 0xA0 | 0xA2 | 0xA3 | 0xB0 | 0xB1) {
                     let opcode = NativeOpcode { group: code, id };
@@ -4699,15 +5036,23 @@ impl Vm {
                     let window = request.window;
                     let selection_id = api.start_native_selection(request)?;
                     let class_name = match id {
-                        0xA0 => "CProcSelectItem", 0xA2 => "CProcSelectItemEx",
-                        0xA3 => "CProcSelectItemExBlink", 0xB0 => "CProcSelectIcon",
+                        0xA0 => "CProcSelectItem",
+                        0xA2 => "CProcSelectItemEx",
+                        0xA3 => "CProcSelectItemExBlink",
+                        0xB0 => "CProcSelectIcon",
                         _ => "CProcSelectIconEx",
                     };
-                    self.install_cprocedure(InstalledCProcedure::graph(
-                        self.thread.thread_id(), opcode, class_name,
-                        native_thread::NativeGraphProcedureMode::Select,
-                        Some(window), Some(selection_id),
-                    ), trace_events);
+                    self.install_cprocedure(
+                        InstalledCProcedure::graph(
+                            self.thread.thread_id(),
+                            opcode,
+                            class_name,
+                            native_thread::NativeGraphProcedureMode::Select,
+                            Some(window),
+                            Some(selection_id),
+                        ),
+                        trace_events,
+                    );
                     Value::None
                 } else if (code, id) == (0x90, 0xbc) {
                     let object = self.pop_value()?;
@@ -4722,11 +5067,29 @@ impl Vm {
                                 value as u32,
                             )?;
                         }
-                        if self.native_abi_profile==NativeAbiProfile::Amachoco && api.input_gate_diagnostics_enabled() && state_buffer==(FRAME_SEGMENT|self.mem_ptr.wrapping_sub(0x64)) {
-                            let base=FRAME_SEGMENT|self.mem_ptr;
-                            let read=|offset:u32|self.read_int(base.wrapping_sub(offset),2).unwrap_or(u32::MAX);
-                            let event=read(0x70);
-                            if event!=0 {api.record_input_gate([self.pc as u32,self.mem_ptr,event,read(0x6c),read(0x68),read(0x44),read(0x40),state[0]as u32,self.read_int(1092,2).unwrap_or(u32::MAX)]);}
+                        if self.native_abi_profile == NativeAbiProfile::Amachoco
+                            && api.input_gate_diagnostics_enabled()
+                            && state_buffer == (FRAME_SEGMENT | self.mem_ptr.wrapping_sub(0x64))
+                        {
+                            let base = FRAME_SEGMENT | self.mem_ptr;
+                            let read = |offset: u32| {
+                                self.read_int(base.wrapping_sub(offset), 2)
+                                    .unwrap_or(u32::MAX)
+                            };
+                            let event = read(0x70);
+                            if event != 0 {
+                                api.record_input_gate([
+                                    self.pc as u32,
+                                    self.mem_ptr,
+                                    event,
+                                    read(0x6c),
+                                    read(0x68),
+                                    read(0x44),
+                                    read(0x40),
+                                    state[0] as u32,
+                                    self.read_int(1092, 2).unwrap_or(u32::MAX),
+                                ]);
+                            }
                         }
                     }
                     Value::Int(i32::from(exists))
@@ -4905,12 +5268,16 @@ impl Vm {
                                     "指定されたビットマップ [ {bitmap} ] はピクセル数が多過ぎます"
                                 ),
                                 0x8000_0008 => "必要なメモリが確保できませんでした".to_string(),
-                                0x8000_000A => format!("指定されたビットマップ [ {bitmap} ] は無効です"),
+                                0x8000_000A => {
+                                    format!("指定されたビットマップ [ {bitmap} ] は無効です")
+                                }
                                 0x8000_0011 => format!(
                                     "指定されたビットマップ [ {bitmap} ] のピクセルモードはサポートされていません"
                                 ),
                                 0x8000_0017 => format!("無効な形式 [ {format} ] が指定されました"),
-                                0x8000_0018 => format!("無効なパラメータ [ {format} ] が指定されました"),
+                                0x8000_0018 => {
+                                    format!("無効なパラメータ [ {format} ] が指定されました")
+                                }
                                 0xFFFF_FFFE => "エンコードに失敗しました".to_string(),
                                 _ => "想定外のエラーが発生しました".to_string(),
                             };
@@ -4989,8 +5356,8 @@ impl Vm {
                     let part_count = self.pop_int()?.max(0);
                     let bitmap = self.pop_int()?;
                     let landscape = self.pop_int()?;
-                    self.resolve_range(parts_ptr,part_count as usize*20)?;
-                    self.resolve_range(columns_ptr,column_count as usize*136)?;
+                    self.resolve_range(parts_ptr, part_count as usize * 20)?;
+                    self.resolve_range(columns_ptr, column_count as usize * 136)?;
                     let mut part_words = Vec::with_capacity(part_count as usize * 5);
                     for index in 0..part_count as usize * 5 {
                         part_words.push(
@@ -5023,7 +5390,7 @@ impl Vm {
                     } else {
                         0
                     };
-                    self.resolve_range(map_ptr,count*4)?;
+                    self.resolve_range(map_ptr, count * 4)?;
                     let mut map = Vec::with_capacity(count);
                     for index in 0..count {
                         map.push(self.read_int(map_ptr.wrapping_add((index * 4) as u32), 2)? as i32);
@@ -5035,7 +5402,7 @@ impl Vm {
                     let guide_count = self.pop_int()?.max(0);
                     let bitmap = self.pop_int()?;
                     let landscape = self.pop_int()?;
-                    self.resolve_range(guides_ptr,guide_count as usize*20)?;
+                    self.resolve_range(guides_ptr, guide_count as usize * 20)?;
                     let mut words = Vec::with_capacity(guide_count as usize * 5);
                     for index in 0..guide_count as usize * 5 {
                         words.push(
@@ -5051,7 +5418,7 @@ impl Vm {
                     let pairs_ptr = self.pop_ptr()?;
                     let point_count = self.pop_int()?.max(0);
                     let landscape = self.pop_int()?;
-                    self.resolve_range(pairs_ptr,point_count as usize*8)?;
+                    self.resolve_range(pairs_ptr, point_count as usize * 8)?;
                     let mut pairs = Vec::with_capacity(point_count as usize * 2);
                     for index in 0..point_count as usize * 2 {
                         pairs.push(
@@ -5595,7 +5962,9 @@ impl Vm {
                         self.clear_shadow_values(destination, byte_len);
                         for (index, record) in records.into_iter().take(count).enumerate() {
                             let base = range.start + index * 128;
-                            let encoding = record.encoding.unwrap_or(self.system_encoding());
+                            let encoding = record
+                                .encoding
+                                .unwrap_or_else(|| self.active_display_encoding());
                             let encoded = Self::bounded_string_bytes(&record.text, 95, encoding);
                             self.memory[base..base + encoded.len()].copy_from_slice(&encoded);
                             self.memory[base + 120..base + 124]
@@ -5948,31 +6317,108 @@ impl Vm {
                     self.push_value(result);
                 }
             }
-            BpOpcode::Known { code: 0xb0 | 0xc0, .. } => {
+            BpOpcode::Known {
+                code: 0xb0 | 0xc0, ..
+            } => {
                 let id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
                 self.note_call("user", code, id);
                 api.observe_dispatch(NativeOpcode { group: code, id });
-                if fail_on_stub
-                    && !self.effective_strict_support(NativeOpcode { group: code, id })
+                if ((code, id) == (0xb0, 0xc5)
+                    && !matches!(
+                        self.native_abi_profile,
+                        NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
+                    ))
+                    || (fail_on_stub
+                        && !self.effective_strict_support(NativeOpcode { group: code, id }))
                 {
                     self.note_stub("user", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
+                let vm_owned_extension = self.native_abi_profile == NativeAbiProfile::Anipani
+                    && matches!((code, id), (0xb0, 0xc5 | 0xc6));
                 if api.host_requests_enabled()
+                    && !vm_owned_extension
                     && self.intercept_native_host_request(api, NativeOpcode { group: code, id })?
                 {
                     self.pc = next_pc;
                     return Ok(());
                 }
-                self.normalize_user_string_args(code, id)?;
-                let inspector_result=if code==0xb0 {self.try_native_inspector(api,id)?} else {None};
-                let direct_result = if inspector_result.is_some() {inspector_result} else if (code,id)==(0xb0,0x1f) && self.native_abi_profile==NativeAbiProfile::ModernFused {
-                    let property=self.pop_int()?;let handle=self.pop_int()?;let output=self.pop_ptr()?;
-                    match api.native_child_window_property(handle,property) {
-                        Ok(value)=>{self.write_int(output,2,value as u32)?;Some(Value::Int(0))},
-                        Err(status)=>return Err(VmError::Runtime(format!("native child-window property {property} for {handle:#x}: status {status:#x}"))),
+                if !(self.native_abi_profile == NativeAbiProfile::Anipani
+                    && (code, id) == (0xb0, 0xc6))
+                {
+                    self.normalize_user_string_args(code, id)?;
+                }
+                let inspector_result = if code == 0xb0 && !vm_owned_extension {
+                    self.try_native_inspector(api, id)?
+                } else {
+                    None
+                };
+                let direct_result = if inspector_result.is_some() {
+                    inspector_result
+                } else if (code, id) == (0xb0, 0x1f)
+                    && self.native_abi_profile == NativeAbiProfile::ModernFused
+                {
+                    let property = self.pop_int()?;
+                    let handle = self.pop_int()?;
+                    let output = self.pop_ptr()?;
+                    match api.native_child_window_property(handle, property) {
+                        Ok(value) => {
+                            self.write_int(output, 2, value as u32)?;
+                            Some(Value::Int(0))
+                        }
+                        Err(status) => {
+                            return Err(VmError::Runtime(format!(
+                                "native child-window property {property} for {handle:#x}: status {status:#x}"
+                            )));
+                        }
                     }
-                } else if code == 0xb0 && matches!(id,0xc4|0xc5) {
+                } else if self.native_abi_profile == NativeAbiProfile::Anipani
+                    && matches!((code, id), (0xb0, 0xc4 | 0xc5))
+                {
+                    let charset = if id == 0xc5 { self.pop_int()? } else { 128 };
+                    let destination = self.pop_ptr()?;
+                    let records = api
+                        .user_font_catalog()
+                        .into_iter()
+                        .map(|font| font_catalog::NativeFontFamily {
+                            name: self.encode_native_string(&font.name).into_owned(),
+                            charsets: font.charsets,
+                        })
+                        .collect::<Vec<_>>();
+                    let (bytes, count) = font_catalog::serialize_native_records(&records, charset);
+                    let result = if destination == 0 {
+                        bytes.len()
+                    } else {
+                        let range = self.resolve_write_range(destination, bytes.len())?;
+                        self.memory[range].copy_from_slice(&bytes);
+                        self.clear_shadow_values(destination, bytes.len());
+                        count
+                    };
+                    Some(Value::Int(result as i32))
+                } else if self.native_abi_profile == NativeAbiProfile::Anipani
+                    && (code, id) == (0xb0, 0xc6)
+                {
+                    let name = self.pop_value()?;
+                    let destination = self.pop_ptr()?;
+                    let name = self.native_auto_string(name)?.to_lowercase();
+                    let catalog = api.user_font_catalog();
+                    let matched = [128, 136, 134, 0].iter().find_map(|charset| {
+                        catalog.iter().find(|font| {
+                            font.charsets.contains(charset) && font.name.to_lowercase() == name
+                        })
+                    });
+                    let result = if let Some(font) = matched {
+                        if destination == 0 {
+                            return Err(VmError::Runtime("font pitch output is null".into()));
+                        }
+                        self.write_int(destination, 2, u32::from(font.pitch_and_family & 3))?;
+                        self.clear_shadow_values(destination, 4);
+                        1
+                    } else {
+                        0
+                    };
+                    Some(Value::Int(result))
+                } else if code == 0xb0 && matches!(id, 0xc4 | 0xc5) {
                     // sub_479D60 -> sub_4694B0 -> sub_42DEB0/sub_42F030:
                     // null queries the byte count, including each terminator.
                     // A buffer receives consecutive C strings and returns
@@ -5997,12 +6443,12 @@ impl Vm {
                 } else if (code, id) == (0xb0, 0x27) {
                     let destination = self.pop_ptr()?;
                     let text = api.current_user_text();
-                    let bytes_written = self.write_c_string_bounded(destination, &text, 255)?;
+                    let bytes_written =
+                        self.write_c_string_display_bounded(destination, &text, 255)?;
                     Some(Value::Int(bytes_written as i32))
                 } else if user_dialog::is_user_dialog(code, id) {
-                    let (request, sink) = self
-                        .parse_user_dialog(id)?
-                        .expect("user dialog selector");
+                    let (request, sink) =
+                        self.parse_user_dialog(id)?.expect("user dialog selector");
                     if self.begin_host_continuation(
                         api,
                         HostRequest::UserDialog(request.clone()),
@@ -6071,7 +6517,11 @@ impl Vm {
                     let count = self.pop_int()?;
                     let handle = self.pop_int()?;
                     let layers = count;
-                    let count = if (1..=16).contains(&count) { count as usize } else { 0 };
+                    let count = if (1..=16).contains(&count) {
+                        count as usize
+                    } else {
+                        0
+                    };
                     let (first, second) = if count == 0 {
                         (Vec::new(), Vec::new())
                     } else if count == 1 && first_source == 0 {
@@ -6086,7 +6536,7 @@ impl Vm {
                             } else {
                                 self.read_int(first_source.wrapping_add(offset), 2)? as i32
                             });
-                            second.push(if count==1 || second_source == 0 {
+                            second.push(if count == 1 || second_source == 0 {
                                 0
                             } else {
                                 self.read_int(second_source.wrapping_add(offset), 2)? as i32
@@ -6122,11 +6572,13 @@ impl Vm {
                     let count = if id == 0x25 { 11 } else { 18 };
                     let pointer_index = if id == 0x25 { 10 } else { 14 };
                     let mut args = Vec::with_capacity(count);
-                    for _ in 0..count { args.push(self.pop_value()?); }
+                    for _ in 0..count {
+                        args.push(self.pop_value()?);
+                    }
                     args.reverse();
                     let pointer = args[pointer_index].as_i32() as u32;
                     args[pointer_index] = Value::Int(self.read_int(pointer, 2)? as i32);
-                    let mut call = NativeCallFrame::new(NativeOpcode {group: code, id}, args);
+                    let mut call = NativeCallFrame::new(NativeOpcode { group: code, id }, args);
                     Some(api.call_user(&mut call)?.unwrap_or(Value::None))
                 } else if (code, id) == (0xc0, 0xc2) {
                     // sub_4777B0 -> sub_495550: [handle, point_count,
@@ -6889,12 +7341,23 @@ impl Vm {
 
                     native_thread::NativeGraphProcedureMode::Select => {
                         if let Some(selection_id) = procedure.control_id {
-                            let callbacks = callbacks.iter().map(|v| [v[0].as_i32(), v[1].as_i32()]).collect::<Vec<_>>();
+                            let callbacks = callbacks
+                                .iter()
+                                .map(|v| [v[0].as_i32(), v[1].as_i32()])
+                                .collect::<Vec<_>>();
                             // 512 is an Icon-only forced-selection callback,
                             // not a base cancellation. Item procedures ignore it.
-                            let completion = api.poll_native_selection(selection_id, &callbacks, !self.procedure_alive(terminal));
-                            let Some(completion) = completion else { return Some(VmStopReason::WaitingForProcedure); };
-                            for value in &completion.values[..completion.count] { self.push_value(Value::Int(*value)); }
+                            let completion = api.poll_native_selection(
+                                selection_id,
+                                &callbacks,
+                                !self.procedure_alive(terminal),
+                            );
+                            let Some(completion) = completion else {
+                                return Some(VmStopReason::WaitingForProcedure);
+                            };
+                            for value in &completion.values[..completion.count] {
+                                self.push_value(Value::Int(*value));
+                            }
                             self.thread.clear_current_procedure();
                             return None;
                         }
@@ -7077,58 +7540,226 @@ impl Vm {
     pub fn set_modern_pointer_tags(&mut self, enabled: bool) {
         self.modern_pointer_tags = enabled;
     }
-    fn bp_frame_tag(&self) -> u32 { if self.modern_pointer_tags { 0x2000_0000 } else { FRAME_SEGMENT } }
-    fn bp_code_tag(&self) -> u32 { if self.modern_pointer_tags { 0x1000_0000 } else { CODE_SEGMENT } }
-
-    pub fn set_native_abi_profile(&mut self,profile:NativeAbiProfile) {
-        self.native_abi_profile=profile;
-        for task in &mut self.async_tasks {task.vm.set_native_abi_profile(profile);}
+    pub fn set_unicode_glyph_bridge(&mut self, enabled: bool) {
+        self.unicode_glyph_bridge = enabled;
+        for task in &mut self.async_tasks {
+            task.vm.set_unicode_glyph_bridge(enabled);
+        }
     }
-    pub fn native_abi_profile(&self)->NativeAbiProfile {self.native_abi_profile}
-    fn effective_arg_count(&self,group:u8,id:u16)->Option<usize> {
-        native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.argc).or_else(||known_call_arg_count(group,id))
+
+    fn native_glyph_registration_code(&self, code: i32) -> i32 {
+        if self.unicode_glyph_bridge && self.native_utf8_enabled() {
+            code | i32::MIN
+        } else {
+            code
+        }
     }
-    fn effective_output_count(&self,group:u8,id:u16)->usize {
-        native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.stack_outputs).unwrap_or_else(||known_call_stack_output_count(group,id))
+
+    fn bp_frame_tag(&self) -> u32 {
+        if self.modern_pointer_tags {
+            0x2000_0000
+        } else {
+            FRAME_SEGMENT
+        }
     }
-    fn effective_procedure(&self,group:u8,id:u16)->bool {
-        native_abi::lookup_profile(self.native_abi_profile,group,id).map(|a|a.installs_procedure).unwrap_or_else(||native_abi::installs_procedure(group,id))
+    fn bp_code_tag(&self) -> u32 {
+        if self.modern_pointer_tags {
+            0x1000_0000
+        } else {
+            CODE_SEGMENT
+        }
     }
-    fn effective_strict_support(&self,opcode:NativeOpcode)->bool {
-        if matches!(self.native_abi_profile,NativeAbiProfile::Anipani|NativeAbiProfile::ModernFused)
-            && opcode.group==0xb0&&matches!(opcode.id,0x2a|0xc5) {return true;}
-        if self.native_abi_profile==NativeAbiProfile::ModernFused && opcode.group==0xb0 && matches!(opcode.id,0x12|0x1b|0x1e|0x1f|0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f|0xc8|0xcf) {return true;}
 
-        if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused)
-            && matches!((opcode.group,opcode.id), (0x80,0x03|0x9f|0xec|0xed|0xee) | (0x81,0x00|0x20|0x21|0x27|0x48|0x80|0xb8|0xb9|0xd8|0xda)) {return true;}
-        if self.native_abi_profile == NativeAbiProfile::ModernFused && opcode.group==0x81 && matches!(opcode.id,0x06|0x34|0x66|0x67|0x6c|0x8c..=0x8f) {return true;}
-
-        if matches!((opcode.group,opcode.id),(0x90,0xc1 | 0xcf) | (0x92,0x31 | 0x3d)) { return true; }
-
-        if self.native_abi_profile == NativeAbiProfile::ModernFused && opcode.group==0x91 && matches!(opcode.id,0x04 | 0xbc | 0xbd | 0xf8..=0xfb) { return true; }
-        if self.native_abi_profile.supports_text_line_height_record() && (opcode.group,opcode.id)==(0x92,0x94) { return true; }
-        if self.native_abi_profile == NativeAbiProfile::HaremKingdom && (opcode.group, opcode.id) == (0x81, 0xb8) { return true; }
-
-        if self.native_abi_profile != NativeAbiProfile::Tayutama && (opcode.group,opcode.id)==(0x91,0) { return true; }
-        if self.native_abi_profile.supports_graph91_resource_mode() && (opcode.group, opcode.id) == (0x91, 0x09) { return true; }
-        if self.native_abi_profile == NativeAbiProfile::Anipani && (opcode.group,opcode.id)==(0x92,0x99) { return true; }
-
+    pub fn set_native_abi_profile(&mut self, profile: NativeAbiProfile) {
+        self.native_abi_profile = profile;
+        for task in &mut self.async_tasks {
+            task.vm.set_native_abi_profile(profile);
+        }
+    }
+    pub fn native_abi_profile(&self) -> NativeAbiProfile {
+        self.native_abi_profile
+    }
+    pub fn set_native_abi_extensions(&mut self, extensions: NativeAbiExtensions) {
+        self.native_abi_extensions = extensions;
+        for task in &mut self.async_tasks {
+            task.vm.set_native_abi_extensions(extensions);
+        }
+    }
+    pub fn native_abi_extensions(&self) -> NativeAbiExtensions {
+        self.native_abi_extensions
+    }
+    fn effective_arg_count(&self, group: u8, id: u16) -> Option<usize> {
+        native_abi::lookup_profile_with_extensions(
+            self.native_abi_profile,
+            self.native_abi_extensions,
+            group,
+            id,
+        )
+        .map(|a| a.argc)
+        .or_else(|| known_call_arg_count(group, id))
+    }
+    fn effective_output_count(&self, group: u8, id: u16) -> usize {
+        native_abi::lookup_profile_with_extensions(
+            self.native_abi_profile,
+            self.native_abi_extensions,
+            group,
+            id,
+        )
+        .map(|a| a.stack_outputs)
+        .unwrap_or_else(|| known_call_stack_output_count(group, id))
+    }
+    fn effective_procedure(&self, group: u8, id: u16) -> bool {
+        native_abi::lookup_profile_with_extensions(
+            self.native_abi_profile,
+            self.native_abi_extensions,
+            group,
+            id,
+        )
+        .map(|a| a.installs_procedure)
+        .unwrap_or_else(|| native_abi::installs_procedure(group, id))
+    }
+    fn effective_strict_support(&self, opcode: NativeOpcode) -> bool {
+        if match (opcode.group, opcode.id) {
+            (0x80, 0xec..=0xee) => self.native_abi_extensions.sys80_ec,
+            (0x81, 0x01) => self.native_abi_extensions.sys81_01,
+            (0x81, 0x02) => self.native_abi_extensions.sys81_02,
+            (0x81, 0x03) => self.native_abi_extensions.sys81_03,
+            (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x91, 0x04) => self.native_abi_extensions.graph91_04,
+            (0x92, 0x0e) => self.native_abi_extensions.graph92_0e,
+            (0x92, 0x94) => self.native_abi_extensions.graph92_94,
+            (0x92, 0x95) => self.native_abi_extensions.graph92_95,
+            (0xb0, 0xc8) => self.native_abi_extensions.user_b0_c8,
+            _ => false,
+        } {
+            return true;
+        }
+        if matches!(
+            self.native_abi_profile,
+            NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
+        ) && opcode.group == 0xb0
+            && matches!(opcode.id, 0x2a | 0xc5)
+        {
+            return true;
+        }
+        if self.native_abi_profile == NativeAbiProfile::ModernFused
+            && opcode.group == 0xb0
+            && matches!(
+                opcode.id,
+                0x12 | 0x1b
+                    | 0x1e
+                    | 0x1f
+                    | 0x60..=0x63
+                    | 0x66..=0x68
+                    | 0x6a
+                    | 0x6c
+                    | 0x6d
+                    | 0x6f
+                    | 0xc8
+                    | 0xcf
+            )
+        {
+            return true;
+        }
+        if matches!(
+            self.native_abi_profile,
+            NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
+        ) && matches!(
+            (opcode.group, opcode.id),
+            (0x80, 0x03 | 0x9f | 0xec | 0xed | 0xee)
+                | (0x81, 0x00 | 0x20 | 0x21 | 0x27 | 0x48 | 0x80 | 0xb8 | 0xb9 | 0xd8 | 0xda)
+        ) {
+            return true;
+        }
+        if self.native_abi_profile == NativeAbiProfile::ModernFused
+            && opcode.group == 0x81
+            && matches!(opcode.id, 0x06 | 0x34 | 0x66 | 0x67 | 0x6c | 0x8c..=0x8f)
+        {
+            return true;
+        }
+        if matches!(
+            (opcode.group, opcode.id),
+            (0x90, 0xc1 | 0xcf) | (0x92, 0x31 | 0x3d)
+        ) {
+            return true;
+        }
+        if self.native_abi_profile == NativeAbiProfile::ModernFused
+            && opcode.group == 0x91
+            && matches!(opcode.id, 0x04 | 0xbc | 0xbd | 0xf8..=0xfb)
+        {
+            return true;
+        }
+        if self.native_abi_profile.supports_text_line_height_record()
+            && (opcode.group, opcode.id) == (0x92, 0x94)
+        {
+            return true;
+        }
+        if self.native_abi_profile == NativeAbiProfile::HaremKingdom
+            && (opcode.group, opcode.id) == (0x81, 0xb8)
+        {
+            return true;
+        }
+        if self.native_abi_profile != NativeAbiProfile::Tayutama
+            && (opcode.group, opcode.id) == (0x91, 0)
+        {
+            return true;
+        }
+        if self.native_abi_profile.supports_graph91_resource_mode()
+            && (opcode.group, opcode.id) == (0x91, 0x09)
+        {
+            return true;
+        }
+        if self.native_abi_profile == NativeAbiProfile::Anipani
+            && (opcode.group, opcode.id) == (0x92, 0x99)
+        {
+            return true;
+        }
         if self.native_abi_profile == NativeAbiProfile::Amachoco
             && matches!((opcode.group, opcode.id), (0x81, 0x00) | (0x92, 0x99))
-        { return true; }
-        if self.native_abi_profile==NativeAbiProfile::Amachoco && opcode.group==0x81 && matches!(opcode.id,0x21|0xD8|0xDA) {return true;}
-        if matches!(self.native_abi_profile, NativeAbiProfile::Anipani | NativeAbiProfile::HaremKingdom)
-            && (opcode.group, opcode.id) == (0x91, 0x0a) { return true; }
+        {
+            return true;
+        }
+        if self.native_abi_profile == NativeAbiProfile::Amachoco
+            && opcode.group == 0x81
+            && matches!(opcode.id, 0x21 | 0xD8 | 0xDA)
+        {
+            return true;
+        }
+        if matches!(
+            self.native_abi_profile,
+            NativeAbiProfile::Anipani | NativeAbiProfile::HaremKingdom
+        ) && (opcode.group, opcode.id) == (0x91, 0x0a)
+        {
+            return true;
+        }
         if (opcode.group, opcode.id) == (0x92, 0x95)
             && self.native_abi_profile.supports_window_text_extent()
         {
             return true;
         }
-        if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused)
-            && matches!((opcode.group, opcode.id), (0x81, 0x00..=0x03) | (0x91, 0x05 | 0x0a) | (0x92, 0x0e | 0x99))
-        { return true; }
-        if matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) && (opcode.group, opcode.id) == (0x92, 0x0f) { return true; }
-        if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern) && (opcode.group, opcode.id) == (0x81, 0x21) { return true; }
+        if matches!(
+            self.native_abi_profile,
+            NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+        ) && matches!(
+            (opcode.group, opcode.id),
+            (0x81, 0x00..=0x03) | (0x91, 0x05 | 0x0a) | (0x92, 0x0e | 0x99)
+        ) {
+            return true;
+        }
+        if matches!(
+            self.native_abi_profile,
+            NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+        ) && (opcode.group, opcode.id) == (0x92, 0x0f)
+        {
+            return true;
+        }
+        if matches!(
+            self.native_abi_profile,
+            NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern
+        ) && (opcode.group, opcode.id) == (0x81, 0x21)
+        {
+            return true;
+        }
         native_call::is_strictly_supported(opcode)
     }
 
@@ -7223,8 +7854,8 @@ impl Vm {
         fail_on_stub: bool,
     ) -> VmResult<()> {
         if !native_return_audit_enabled()
-            || self.effective_output_count(group,id)==0
-            || self.effective_procedure(group,id)
+            || self.effective_output_count(group, id) == 0
+            || self.effective_procedure(group, id)
             || *result != Value::None
         {
             return Ok(());
@@ -7330,7 +7961,8 @@ impl Vm {
     /// Programs started by other means (for example `0xFF script_load`) do not
     /// occupy the thread's code region.
     pub(crate) fn module_chain_code_used(&self) -> u32 {
-        let initial = if self.target_loaded_programs.contains(&0) {
+        let initial = if self.child_thread_tag.is_some() || self.target_loaded_programs.contains(&0)
+        {
             0
         } else {
             self.programs
@@ -7379,18 +8011,32 @@ impl Vm {
         let Some(program) = self.programs.get(program_index) else {
             return parser_offset;
         };
-        let base = self.program_code_bases.get(program_index).copied().unwrap_or_default();
+        let base = self
+            .program_code_bases
+            .get(program_index)
+            .copied()
+            .unwrap_or_default();
         base.wrapping_add(parser_offset.wrapping_sub(Self::program_parser_code_start(program)))
     }
 
     /// A code-region offset back to (module, parser offset): the newest
     /// module covering it, else `program_index`.
     fn resolve_code_target(&self, program_index: usize, code_offset: u32) -> (usize, u32) {
-        self.resolve_target_code_offset(code_offset).unwrap_or_else(|| {
-            let program = &self.programs[program_index];
-            let base = self.program_code_bases.get(program_index).copied().unwrap_or_default();
-            (program_index, code_offset.wrapping_sub(base).wrapping_add(Self::program_parser_code_start(program)))
-        })
+        self.resolve_target_code_offset(code_offset)
+            .unwrap_or_else(|| {
+                let program = &self.programs[program_index];
+                let base = self
+                    .program_code_bases
+                    .get(program_index)
+                    .copied()
+                    .unwrap_or_default();
+                (
+                    program_index,
+                    code_offset
+                        .wrapping_sub(base)
+                        .wrapping_add(Self::program_parser_code_start(program)),
+                )
+            })
     }
 
     fn resolve_indirect_call_target(
@@ -7416,12 +8062,18 @@ impl Vm {
     /// region (segment 1).
     fn install_module_code(&mut self, base: u32, code: &[u8]) {
         let start = (LOCAL_MEMORY_BASE + CODE_WINDOW_OFFSET) as usize + base as usize;
-        let end = (start + code.len()).min((LOCAL_MEMORY_BASE + CODE_WINDOW_OFFSET + CODE_WINDOW_SIZE) as usize);
+        let end = (start + code.len())
+            .min((LOCAL_MEMORY_BASE + CODE_WINDOW_OFFSET + CODE_WINDOW_SIZE) as usize);
         if start >= end {
             return;
         }
         if self.memory.len() < end {
-            self.memory.resize(end.next_power_of_two().max(INITIAL_MEMORY_SIZE).min(MAX_MEMORY_SIZE), 0);
+            self.memory.resize(
+                end.next_power_of_two()
+                    .max(INITIAL_MEMORY_SIZE)
+                    .min(MAX_MEMORY_SIZE),
+                0,
+            );
         }
         self.memory[start..end].copy_from_slice(&code[..end - start]);
     }
@@ -7433,6 +8085,7 @@ impl Vm {
         if let Some(name) = program.script_name.clone() {
             self.program_cache.insert(name, index);
         }
+        self.program_label_tables.push(build_label_table(&program));
         self.programs.push(program);
         self.program_code_bases.push(code_base);
         self.program_active.push(true);
@@ -7495,6 +8148,7 @@ impl Vm {
             self.program_cache.insert(name, index);
         }
         self.install_module_code(code_base, &program.code);
+        self.program_label_tables.push(build_label_table(&program));
         self.programs.push(program);
         self.program_code_bases.push(code_base);
         self.program_active.push(true);
@@ -7566,25 +8220,24 @@ impl Vm {
     }
 
     fn program_index_for_program_value(&self, value: &Value) -> Option<usize> {
-        let program = match value {
-            Value::Program(program) => Some(program.as_ref()),
-            Value::Ptr(ptr) => self
-                .mem_values
-                .get(&self.value_key(*ptr))
-                .and_then(|value| match value {
-                    Value::Program(program) => Some(program.as_ref()),
-                    _ => None,
-                }),
-            Value::Int(ptr) => {
-                self.mem_values
-                    .get(&self.value_key(*ptr as u32))
+        let program =
+            match value {
+                Value::Program(program) => Some(program.as_ref()),
+                Value::Ptr(ptr) => self
+                    .mem_values
+                    .get(&self.value_key(*ptr))
                     .and_then(|value| match value {
                         Value::Program(program) => Some(program.as_ref()),
                         _ => None,
-                    })
-            }
-            Value::Str(_) | Value::Func { .. } | Value::None => None,
-        }?;
+                    }),
+                Value::Int(ptr) => self.mem_values.get(&self.value_key(*ptr as u32)).and_then(
+                    |value| match value {
+                        Value::Program(program) => Some(program.as_ref()),
+                        _ => None,
+                    },
+                ),
+                Value::Str(_) | Value::Func { .. } | Value::None => None,
+            }?;
 
         if let Some(name) = program.script_name.as_ref() {
             if let Some(index) = self.program_cache.get(name).copied() {
@@ -7604,6 +8257,7 @@ impl Vm {
             .find_map(|(index, loaded)| (loaded == program).then_some(index))
     }
 
+    #[inline(always)]
     fn push_value(&mut self, value: Value) {
         if self.operand_slots.len() != OPERAND_STACK_CAPACITY {
             self.operand_slots = vec![Value::Int(0); OPERAND_STACK_CAPACITY];
@@ -7621,6 +8275,7 @@ impl Vm {
         self.thread.sync_operand_index(self.stack.len());
     }
 
+    #[inline(always)]
     fn pop_value(&mut self) -> VmResult<Value> {
         if let Some(value) = self.stack.pop() {
             self.operand_slots_synced_len = self.operand_slots_synced_len.min(self.stack.len());
@@ -7743,7 +8398,9 @@ impl Vm {
 
     /// sub_48E8C0's fatal error for an address no segment maps.
     fn invalid_pointer(ptr: u32) -> VmError {
-        VmError::Runtime(format!("無効なポインタ [ ${ptr:08X} ] にアクセスしようとしました"))
+        VmError::Runtime(format!(
+            "無効なポインタ [ ${ptr:08X} ] にアクセスしようとしました"
+        ))
     }
 
     /// Validate the complete local span, not only its first byte. A store
@@ -7758,10 +8415,19 @@ impl Vm {
             Some((ptr >> 28, ptr & 0x0fff_ffff))
         } else if matches!(ptr >> 26, 1 | 2) {
             Some((ptr >> 26, ptr & 0x03ff_ffff))
-        } else { None };
+        } else {
+            None
+        };
         if let Some((segment, offset)) = region {
-            let limit = if segment == 1 { CODE_WINDOW_SIZE } else { CODE_WINDOW_OFFSET };
-            if (offset as usize).checked_add(size).is_none_or(|end| end > limit as usize) {
+            let limit = if segment == 1 {
+                CODE_WINDOW_SIZE
+            } else {
+                CODE_WINDOW_OFFSET
+            };
+            if (offset as usize)
+                .checked_add(size)
+                .is_none_or(|end| end > limit as usize)
+            {
                 return Err(Self::invalid_pointer(ptr));
             }
         }
@@ -7811,6 +8477,7 @@ impl Vm {
         Ok(start..end)
     }
 
+    #[inline(always)]
     fn read_int(&self, ptr: u32, width: u8) -> VmResult<u32> {
         if let Some(value) = self.scenario_guarded_read_int(ptr, width) {
             let size = 1usize << width.min(2);
@@ -7834,6 +8501,7 @@ impl Vm {
         Ok(value)
     }
 
+    #[inline(always)]
     fn write_int(&mut self, ptr: u32, width: u8, value: u32) -> VmResult<()> {
         let size = 1usize << width.min(2);
         let range = self.resolve_write_range(ptr, size)?;
@@ -7874,9 +8542,19 @@ impl Vm {
                 .programs
                 .get(program)
                 .and_then(|module| module.instructions.get(pc))
-                .map_or(0, |instruction| self.code_offset_of(program, instruction.offset as u32));
-            let base = self.program_code_bases.get(program).copied().unwrap_or_default();
-            message.push_str(&format!("( {} - ${:08X} )\n", self.program_name(program), offset.wrapping_sub(base)));
+                .map_or(0, |instruction| {
+                    self.code_offset_of(program, instruction.offset as u32)
+                });
+            let base = self
+                .program_code_bases
+                .get(program)
+                .copied()
+                .unwrap_or_default();
+            message.push_str(&format!(
+                "( {} - ${:08X} )\n",
+                self.program_name(program),
+                offset.wrapping_sub(base)
+            ));
         }
         if !frames.is_empty() {
             message.push('\n');
@@ -7887,14 +8565,20 @@ impl Vm {
             .clone()
             .unwrap_or_else(|| self.resource_primary_root(api));
         let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(&message);
-        api.write_file_bytes(&format!("{root}BGIError.txt"), &bytes);
-        let mut shared = self.system81_shared.lock().expect("system81 state poisoned");
+        api.write_error_log(&format!("{root}BGIError.txt"), &bytes);
+        let shared = self
+            .system81_shared
+            .lock()
+            .expect("system81 state poisoned");
         if shared.captured_error.is_none() {
             let capture = shared.error_capture_mode != 0;
             drop(shared);
             api.message_box("", &message);
             if capture {
-                self.system81_shared.lock().expect("system81 state poisoned").captured_error = Some(message);
+                self.system81_shared
+                    .lock()
+                    .expect("system81 state poisoned")
+                    .captured_error = Some(message);
             }
         }
     }
@@ -7921,9 +8605,10 @@ impl Vm {
         self.read_int(FRAME_SEGMENT | self.mem_ptr, 2)
     }
 
+    #[inline(always)]
     fn read_value(&self, ptr: u32, width: u8) -> VmResult<Value> {
-        let addr = self.value_key(ptr);
-        if width >= 2 {
+        if width >= 2 && !self.mem_values.is_empty() {
+            let addr = self.value_key(ptr);
             if let Some(value) = self.mem_values.get(&addr) {
                 let size = 1usize << width.min(2);
                 self.trace_watch_read(ptr, size, value, "read_value_tagged");
@@ -8060,7 +8745,8 @@ impl Vm {
             // sub_44A900 projects the 64-byte extended source group into the
             // common 52-byte runtime group: source +0x14/+0x18/+0x1C/+0x20
             // become internal +0x0C/+0x10/+0x14/+0x18 respectively.
-            descriptor.groups.push(GraphInputGroup { navigation_columns: self.read_int(group_ptr.wrapping_add(4),2)? as i32,
+            descriptor.groups.push(GraphInputGroup {
+                navigation_columns: self.read_int(group_ptr.wrapping_add(4), 2)? as i32,
                 index: group as i32,
                 initial_current_item: selected_index,
                 selection_enabled: self.read_int(group_ptr.wrapping_add(20), 2)? != 0,
@@ -8218,7 +8904,8 @@ impl Vm {
                 (self.read_int(group_ptr, 2)? & 0xffff).min(MAX_REGIONS_PER_GROUP as u32) as usize;
             let regions_ptr = self.read_pointer_field(group_ptr.wrapping_add(4))?;
             let selected_index = self.read_int(group_ptr.wrapping_add(8), 2)? as i32;
-            descriptor.groups.push(GraphInputGroup { navigation_columns: (self.read_int(group_ptr,2)?>>16) as i32,
+            descriptor.groups.push(GraphInputGroup {
+                navigation_columns: (self.read_int(group_ptr, 2)? >> 16) as i32,
                 index: group as i32,
                 initial_current_item: selected_index,
                 selection_enabled: self.read_int(group_ptr.wrapping_add(12), 2)? != 0,
@@ -8340,9 +9027,11 @@ impl Vm {
             self.write_int(dest, 2, width.wrapping_sub(spacing) as u32)?;
             return Ok(Value::Int(0));
         }
+        let legacy_encoding = self.active_display_encoding();
         let mut index = 0;
         while index < text.len() {
-            let double = is_sjis_lead_byte(text[index]) && text.get(index + 1).is_some_and(|&b| b != 0);
+            let double = version_system::is_legacy_lead(text[index], legacy_encoding)
+                && text.get(index + 1).is_some_and(|&b| b != 0);
             width = width
                 .wrapping_add(if double { cell } else { cell / 2 })
                 .wrapping_add(spacing);
@@ -8352,7 +9041,10 @@ impl Vm {
         Ok(Value::Int(0))
     }
 
-    fn handle_character_widths_call<A: GraphApi + ?Sized>(&mut self, api: &mut A) -> VmResult<Value> {
+    fn handle_character_widths_call<A: GraphApi + ?Sized>(
+        &mut self,
+        api: &mut A,
+    ) -> VmResult<Value> {
         // amachoco.exe sub_490540 -> sub_4041C0: optional ABC-width array,
         // optional UTF-16 character count, text, font, size, width%, style.
         let _style = self.pop_int()?;
@@ -8416,8 +9108,8 @@ impl Vm {
             .unwrap_or(self.native_abi_profile == NativeAbiProfile::Amachoco)
     }
 
+    #[inline(always)]
     fn write_value(&mut self, ptr: u32, width: u8, value: &Value) -> VmResult<()> {
-        let addr = self.value_key(ptr);
         // A native string value is still a non-NULL char pointer when its
         // DWORD is read by native code, exported in a structure, or copied
         // without typed shadows. Keep those bytes consistent with load2.
@@ -8426,25 +9118,20 @@ impl Vm {
         } else {
             value.as_i32() as u32
         };
+        // write_int clears any pre-existing shadow value covering [ptr, ptr+size).
         self.write_int(ptr, width, raw)?;
-        if width >= 2 {
-            match value {
-                // Pointers and code offsets are raw cells like the target's;
-                // strings retain a decoded shadow over their guest pointer.
-                Value::Int(_) | Value::None | Value::Ptr(_) | Value::Func { .. } => {
-                    self.mem_values.remove(&addr);
-                }
-                Value::Str(_) | Value::Program(_) => {
-                    self.mem_values.insert(addr, value.clone());
-                }
-            }
-        } else {
-            self.mem_values.remove(&addr);
+        if width >= 2 && matches!(value, Value::Str(_) | Value::Program(_)) {
+            let addr = self.value_key(ptr);
+            self.mem_values.insert(addr, value.clone());
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn trace_watch_write(&self, ptr: u32, size: usize, value: u32, source: &'static str) {
+        if trace_watch_addresses().is_empty() {
+            return;
+        }
         self.trace_watch_access(
             ptr,
             size,
@@ -8455,7 +9142,11 @@ impl Vm {
         );
     }
 
+    #[inline(always)]
     fn trace_watch_read(&self, ptr: u32, size: usize, value: &Value, source: &'static str) {
+        if trace_watch_addresses().is_empty() {
+            return;
+        }
         self.trace_watch_access(
             ptr,
             size,
@@ -8701,7 +9392,9 @@ impl Vm {
             return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
         }
         if self.native_utf8_enabled() {
-            if let Ok(text)=std::str::from_utf8(&bytes) {return Ok(text.to_owned());}
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                return Ok(text.to_owned());
+            }
         }
         let bytes = if encoding == encoding_rs::SHIFT_JIS {
             engine_shift_jis_bytes(&bytes)
@@ -8835,6 +9528,19 @@ impl Vm {
         self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
         Ok(())
     }
+    pub(crate) fn active_display_encoding(&self) -> &'static encoding_rs::Encoding {
+        if self.native_utf8_enabled() {
+            encoding_rs::UTF_8
+        } else {
+            self.graph_text_encoding
+                .unwrap_or_else(|| self.scenario_encoding())
+        }
+    }
+
+    pub(crate) fn encode_display_string<'a>(&self, text: &'a str) -> Cow<'a, [u8]> {
+        version_system::encode_text(text, self.active_display_encoding())
+    }
+
     fn native_string_encoding(&self) -> &'static encoding_rs::Encoding {
         if self.native_utf8_enabled() {
             encoding_rs::UTF_8
@@ -8894,6 +9600,38 @@ impl Vm {
             bytes.extend_from_slice(&encoded);
         }
         bytes
+    }
+
+    /// Write a display-encoded C string (GBK / Shift-JIS / UTF-8) bounded to
+    /// `max_bytes` without splitting a multibyte character. Used by edit
+    /// control getters (`UserB0:27`) so GBK save comments round-trip intact.
+    fn write_c_string_display_bounded(
+        &mut self,
+        ptr: u32,
+        text: &str,
+        max_bytes: usize,
+    ) -> VmResult<usize> {
+        if ptr == 0 {
+            return Err(VmError::Runtime(
+                "null writable display string pointer".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        for ch in text.chars().take_while(|&ch| ch != '\0') {
+            let mut character = [0; 4];
+            let encoded = self.encode_display_string(ch.encode_utf8(&mut character));
+            if encoded.len() > max_bytes.saturating_sub(bytes.len()) {
+                break;
+            }
+            bytes.extend_from_slice(&encoded);
+        }
+        let byte_len = bytes.len();
+        let range = self.resolve_write_range(ptr, byte_len + 1)?;
+        let start = range.start;
+        self.memory[start..start + byte_len].copy_from_slice(&bytes);
+        self.memory[start + byte_len] = 0;
+        self.clear_shadow_values(ptr, byte_len.saturating_add(1));
+        Ok(byte_len)
     }
 
     fn copy_buffer(&mut self, dst: u32, src: u32, size: usize) -> VmResult<()> {
@@ -9009,6 +9747,69 @@ impl Vm {
         None
     }
 
+    fn load_resource_range_with_search<A>(
+        &mut self,
+        api: &mut A,
+        archive: &str,
+        file: &str,
+        offset: usize,
+        length: usize,
+    ) -> Option<(Vec<u8>, usize, ResourceLoadOrigin)>
+    where
+        A: SysApi,
+    {
+        let mut archives = vec![archive.to_string()];
+        if let Some(components) = self.composite_archives.get(archive) {
+            archives.extend(components.iter().cloned());
+        }
+        for candidate_archive in &archives {
+            if let Some((bytes, total)) =
+                api.load_file_bytes_range(candidate_archive, file, offset, length)
+            {
+                let origin = if is_named_archive_argument(candidate_archive) {
+                    ResourceLoadOrigin::NamedArchive
+                } else {
+                    ResourceLoadOrigin::LooseFile
+                };
+                return Some((bytes, total, origin));
+            }
+        }
+
+        for root in [
+            self.primary_resource_root.clone(),
+            self.secondary_resource_root.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let candidate = join_native_path(&root, file);
+            if let Some((bytes, total)) = api.load_file_bytes_range("", &candidate, offset, length)
+            {
+                return Some((bytes, total, ResourceLoadOrigin::LooseFile));
+            }
+        }
+
+        if self.additional_resource_search_enabled {
+            let paths = self.additional_resource_paths.clone();
+            for path in paths {
+                let candidate = join_native_path(&path, file);
+                for candidate_archive in &archives {
+                    if let Some((bytes, total)) =
+                        api.load_file_bytes_range(candidate_archive, &candidate, offset, length)
+                    {
+                        let origin = if is_named_archive_argument(candidate_archive) {
+                            ResourceLoadOrigin::NamedArchive
+                        } else {
+                            ResourceLoadOrigin::LooseFile
+                        };
+                        return Some((bytes, total, origin));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Sys80:25 (sub_488F90 -> sub_467110): pop max count, recursive flag,
     /// pattern, buffer size and destination.
     fn sys80_25_enumerate_files<A>(&mut self, api: &mut A) -> VmResult<Value>
@@ -9076,7 +9877,11 @@ impl Vm {
             }
             written += bytes.len();
         }
-        let result = if destination == 0 { written } else { names.len() };
+        let result = if destination == 0 {
+            written
+        } else {
+            names.len()
+        };
         Ok(Value::Int(result.min(i32::MAX as usize) as i32))
     }
 
@@ -9106,42 +9911,69 @@ impl Vm {
             );
             return Ok((0, 3));
         }
-        let Some((bytes, origin)) = self.load_resource_bytes_with_search(api, archive, file) else {
-            tracing::debug!(
-                archive,
-                file,
-                offset,
-                length,
-                written = 0,
-                available = 0,
-                status = 1,
-                "VM ReadResourceToBuffer missing"
-            );
-            return Ok((0, 1));
+        let (slice, total_len, origin) = if let Some(req_len) = length {
+            let Some((slice, total_len, origin)) =
+                self.load_resource_range_with_search(api, archive, file, offset, req_len)
+            else {
+                tracing::debug!(
+                    archive,
+                    file,
+                    offset,
+                    length,
+                    written = 0,
+                    available = 0,
+                    status = 1,
+                    "VM ReadResourceToBuffer missing"
+                );
+                return Ok((0, 1));
+            };
+            (slice, total_len, origin)
+        } else {
+            let Some((bytes, origin)) = self.load_resource_bytes_with_search(api, archive, file)
+            else {
+                tracing::debug!(
+                    archive,
+                    file,
+                    offset,
+                    length,
+                    written = 0,
+                    available = 0,
+                    status = 1,
+                    "VM ReadResourceToBuffer missing"
+                );
+                return Ok((0, 1));
+            };
+            let total_len = bytes.len();
+            let slice = if offset < total_len {
+                bytes[offset..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (slice, total_len, origin)
         };
-        if offset >= bytes.len() && requested != 0 {
+        if offset >= total_len && requested != 0 {
             tracing::debug!(
                 archive,
                 file,
                 offset,
                 length,
                 written = 0,
-                available = bytes.len(),
+                available = total_len,
                 status = 2,
                 "VM ReadResourceToBuffer out of range"
             );
             return Ok((0, 2));
         }
-        let available = bytes.len().saturating_sub(offset);
+        let available = total_len.saturating_sub(offset);
         let requested = length.unwrap_or(available);
-        let count = requested.min(available);
+        let count = requested.min(available).min(slice.len());
 
         if buffer != 0 && count != 0 {
             let range = self.resolve_write_range(buffer, count)?;
-            self.memory[range].copy_from_slice(&bytes[offset..offset + count]);
+            self.memory[range].copy_from_slice(&slice[..count]);
             self.clear_shadow_values(buffer, count);
             if offset == 0 {
-                self.scenario_loaded_file_preprocess(file, buffer, &bytes[..count])?;
+                self.scenario_loaded_file_preprocess(file, buffer, &slice[..count])?;
             }
         }
 
@@ -9164,7 +9996,7 @@ impl Vm {
             offset,
             length,
             written = count,
-            available = bytes.len(),
+            available = total_len,
             status,
             ?origin,
             "VM ReadResourceToBuffer"
@@ -9312,6 +10144,7 @@ impl Vm {
     /// sub_46C310's length checks (31, 31, 31, 255, 511 bytes) with the
     /// caller's fatal texts: Sys80:94 (sub_48A730) or Sys80:96 (sub_48A960).
     fn validate_structured_history_record(
+        &self,
         record: &system80_state::StructuredHistoryRecord,
         from_buffer: bool,
     ) -> VmResult<()> {
@@ -9341,7 +10174,9 @@ impl Vm {
         ];
         for ((text, limit), message) in fields.into_iter().zip(messages) {
             if text.bytes.len() >= limit {
-                return Err(VmError::Runtime(message.replace("{}", &(limit - 1).to_string())));
+                return Err(VmError::Runtime(
+                    message.replace("{}", &(limit - 1).to_string()),
+                ));
             }
         }
         Ok(())
@@ -9366,7 +10201,7 @@ impl Vm {
             text: self.read_guest_string(ptr + 256)?,
             extended_text: self.read_guest_string(ptr + 512)?,
         };
-        Self::validate_structured_history_record(&record, true)?;
+        self.validate_structured_history_record(&record, true)?;
         Ok(record)
     }
 
@@ -9434,7 +10269,7 @@ impl Vm {
             text,
             extended_text: version_system::GuestStringBytes::default(),
         };
-        Self::validate_structured_history_record(&record, false)?;
+        self.validate_structured_history_record(&record, false)?;
         self.system80_shared
             .lock()
             .map_err(|_| VmError::Runtime("system80 shared state poisoned".into()))?
@@ -9511,7 +10346,12 @@ impl Vm {
             }
         };
         loop {
-            if api.launch_process(&current_directory, &command_line, hide_window, wait_for_uninstaller) {
+            if api.launch_process(
+                &current_directory,
+                &command_line,
+                hide_window,
+                wait_for_uninstaller,
+            ) {
                 return 1;
             }
             let Some(message) = error_message.as_deref() else {
@@ -9530,7 +10370,9 @@ impl Vm {
     /// Namespace 0x80000000 of the string tables (dword_503E00): the
     /// resource names of Sys80:84/85, saved in BGI.gdb, and spared by 80:D8.
     pub(crate) fn resource_names(&self) -> &[String] {
-        self.string_hash_tables.get(&RESOURCE_NAMESPACE).map_or(&[], Vec::as_slice)
+        self.string_hash_tables
+            .get(&RESOURCE_NAMESPACE)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// sub_496070(0x80000000, ..): a zero count removes the namespace.
@@ -9545,7 +10387,10 @@ impl Vm {
     fn sys80_84_intern_resource_name(&mut self) -> VmResult<Value> {
         let name = self.pop_string_lossy()?;
         // sub_496200 on namespace 0x80000000 (created on first use).
-        let names = self.string_hash_tables.entry(RESOURCE_NAMESPACE).or_default();
+        let names = self
+            .string_hash_tables
+            .entry(RESOURCE_NAMESPACE)
+            .or_default();
         if !names.iter().any(|entry| entry == &name) {
             names.push(name);
         }
@@ -9692,23 +10537,65 @@ impl Vm {
     ) -> VmResult<Option<Value>> {
         if let Some(result) = self.try_version_system(api, group, id)? { return Ok(Some(result)); }
         let result = match (group, id) {
-            (0x81, 0x00) if matches!(self.native_abi_profile, NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani | NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => {
+            (0x81, 0x00)
+                if matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Amachoco
+                        | NativeAbiProfile::Anipani
+                        | NativeAbiProfile::HoukagoFd
+                        | NativeAbiProfile::Modern
+                        | NativeAbiProfile::ModernFused
+                ) =>
+            {
                 // sub_494EF0 -> sub_49EA60: 0 selects CP932, 1 selects UTF-8.
                 let mode = self.pop_int()?;
                 let valid = (0..=1).contains(&mode);
                 if valid {
-                    self.system81_shared.lock().expect("system81 state poisoned")
+                    self.system81_shared
+                        .lock()
+                        .expect("system81 state poisoned")
                         .native_utf8_override = Some(mode == 1);
                 }
                 Value::Int(i32::from(valid))
             }
-            (0x81, 0x01..=0x03) if matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) => {
-                let requested = if id == 0x02 { Some(self.pop_int()?) } else { None };
-                let current = self.system81_shared.lock().expect("system81 state poisoned").ui_language;
-                let language = if requested == Some(0) || current.is_none() { api.user_ui_language() } else { current.unwrap() };
+            (0x81, 0x01..=0x03)
+                if matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::HoukagoFd
+                        | NativeAbiProfile::Modern
+                        | NativeAbiProfile::ModernFused
+                ) || match id {
+                    0x01 => self.native_abi_extensions.sys81_01,
+                    0x02 => self.native_abi_extensions.sys81_02,
+                    0x03 => self.native_abi_extensions.sys81_03,
+                    _ => false,
+                } =>
+            {
+                let requested = if id == 0x02 {
+                    Some(self.pop_int()?)
+                } else {
+                    None
+                };
+                let current = self
+                    .system81_shared
+                    .lock()
+                    .expect("system81 state poisoned")
+                    .ui_language;
+                let language = if requested == Some(0) || current.is_none() {
+                    api.user_ui_language()
+                } else {
+                    current.unwrap()
+                };
                 let language = requested.filter(|value| *value != 0).unwrap_or(language);
-                self.system81_shared.lock().expect("system81 state poisoned").ui_language = Some(language);
-                Value::Int(if id == 0x01 { i32::from(language & 0x3ff == 17) } else { language })
+                self.system81_shared
+                    .lock()
+                    .expect("system81 state poisoned")
+                    .ui_language = Some(language);
+                Value::Int(if id == 0x01 {
+                    i32::from(language & 0x3ff == 17)
+                } else {
+                    language
+                })
             }
             (0x80, 0x53) => {
                 // sub_489070 -> sub_48D190 arms the one-shot global gate.
@@ -9931,23 +10818,16 @@ impl Vm {
                     .message_auxiliary_input_mask = mask;
                 Value::None
             }
-            (0x81, 0x21) => {
-                if self.native_abi_profile!=NativeAbiProfile::Amachoco {return Ok(None);}
-                // amachoco.exe's sub_4953A0 pops source then destination and
-                // converts the source from CP932 to UTF-8. Retain the decoded
-                // string as a shadow value so later BP copies and graph calls
-                // do not lose it by treating the pointer as an integer.
-                let source = self.pop_value()?;
-                let destination = self.pop_ptr()?;
-                let text = self.value_as_native_string_lossy(source)?;
-                let bytes=text.as_bytes();
-                let range=self.resolve_write_range(destination,bytes.len()+1)?;
-                self.memory[range.start..range.start+bytes.len()].copy_from_slice(bytes);
-                self.memory[range.start+bytes.len()]=0;
-                self.clear_shadow_values(destination,bytes.len()+1);
-                self.mem_values
-                    .insert(self.value_key(destination), Value::Str(text));
-                Value::None
+            (0x81, 0x21)
+                if matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani
+                ) =>
+            {
+                self.sys81_convert_cp932()?
+            }
+            (0x81, 0x27) if self.native_abi_profile == NativeAbiProfile::Anipani => {
+                self.sys81_probe_utf8()?
             }
             (0x81, 0x28) => self.sys81_open_stream(api)?,
             (0x81, 0x29) => self.sys81_close_stream()?,
@@ -10174,7 +11054,11 @@ impl Vm {
                         packed.extend_from_slice(&bytes);
                         packed.push(0);
                     }
-                    let output = if destination == 0 { packed.len() } else { entries.len() };
+                    let output = if destination == 0 {
+                        packed.len()
+                    } else {
+                        entries.len()
+                    };
                     let output = u32::try_from(output)
                         .map_err(|_| VmError::Runtime("archive directory size overflow".into()))?;
                     if destination != 0 && !packed.is_empty() {
@@ -10259,7 +11143,13 @@ impl Vm {
                 let data_bytes = self.pop_int()? as u32;
                 let code_bytes = self.pop_int()? as u32;
                 let operand_slots = self.pop_int()? as u32;
-                Value::Int(self.start_child_thread(operand_slots, code_bytes, data_bytes, initial_ip, false)?)
+                Value::Int(self.start_child_thread(
+                    operand_slots,
+                    code_bytes,
+                    data_bytes,
+                    initial_ip,
+                    false,
+                )?)
             }
             (0x81, 0x60) => {
                 // sub_4615A0: index >= 8 (unsigned) -> 1, a zero dimension
@@ -10282,12 +11172,16 @@ impl Vm {
             (0x81, 0x62) => {
                 // sub_45ED90: dword_50721C = mode for mode <= 1 (unsigned).
                 let mode = self.pop_int()?;
-                Value::Int(i32::from(mode as u32 <= 1 && api.set_window_monitor_adapter_mode(mode)))
+                Value::Int(i32::from(
+                    mode as u32 <= 1 && api.set_window_monitor_adapter_mode(mode),
+                ))
             }
             (0x81, 0x63) => {
                 // sub_45EDC0: dword_565EAC = mode for mode <= 2 (unsigned).
                 let mode = self.pop_int()?;
-                Value::Int(i32::from(mode as u32 <= 2 && api.set_config_input_mode(mode)))
+                Value::Int(i32::from(
+                    mode as u32 <= 2 && api.set_config_input_mode(mode),
+                ))
             }
             (0x81, 0x64) => {
                 let height = self.pop_int()?;
@@ -10404,7 +11298,7 @@ impl Vm {
                         if lead == 0 {
                             break;
                         }
-                        let unit = if (0x81..=0x9f).contains(&lead) || lead >= 0xe0 && lead <= 0xfc {
+                        let unit = if version_system::is_legacy_lead(lead, self.active_display_encoding()) {
                             let trail = self.read_int(at.wrapping_add(1), 0)?;
                             at = at.wrapping_add(2);
                             u32::from(lead) << 8 | trail
@@ -10452,7 +11346,11 @@ impl Vm {
                     .blob_tables
                     .remove(&handle)
                     .is_some();
-                Value::Int(if removed { 0 } else { system81_state::NATIVE_NOT_FOUND })
+                Value::Int(if removed {
+                    0
+                } else {
+                    system81_state::NATIVE_NOT_FOUND
+                })
             }
             (0x81, 0xd2) => {
                 // sub_46AF30(index output, index, source; size in edx).
@@ -10476,9 +11374,16 @@ impl Vm {
                 } else {
                     let range = self.resolve_range(source, size as usize)?;
                     let bytes = self.memory[range].to_vec();
-                    let mut state = self.system81_shared.lock().expect("system81 state poisoned");
+                    let mut state = self
+                        .system81_shared
+                        .lock()
+                        .expect("system81 state poisoned");
                     let table = state.blob_tables.get_mut(&handle).expect("checked above");
-                    let slot = if index_destination != 0 { table.first_free() } else { index };
+                    let slot = if index_destination != 0 {
+                        table.first_free()
+                    } else {
+                        index
+                    };
                     table.store(slot, bytes);
                     drop(state);
                     if index_destination != 0 {
@@ -10491,12 +11396,21 @@ impl Vm {
                 // sub_46AF90 -> sub_447A20: free one stored slot.
                 let index = self.pop_int()? as u32;
                 let handle = self.pop_int()? as u32;
-                let mut state = self.system81_shared.lock().expect("system81 state poisoned");
-                Value::Int(match state.blob_tables.get_mut(&handle).map(|table| table.remove(index)) {
-                    None => system81_state::NATIVE_NOT_FOUND,
-                    Some(true) => 0,
-                    Some(false) => system81_state::NATIVE_INVALID_INDEX,
-                })
+                let mut state = self
+                    .system81_shared
+                    .lock()
+                    .expect("system81 state poisoned");
+                Value::Int(
+                    match state
+                        .blob_tables
+                        .get_mut(&handle)
+                        .map(|table| table.remove(index))
+                    {
+                        None => system81_state::NATIVE_NOT_FOUND,
+                        Some(true) => 0,
+                        Some(false) => system81_state::NATIVE_INVALID_INDEX,
+                    },
+                )
             }
             (0x81, 0xd4) => {
                 // sub_46AFC0 -> sub_447A60: copy a stored slot (when the
@@ -10506,8 +11420,14 @@ impl Vm {
                 let size_destination = self.pop_ptr()?;
                 let destination = self.pop_ptr()?;
                 let fetched = {
-                    let state = self.system81_shared.lock().expect("system81 state poisoned");
-                    state.blob_tables.get(&handle).map(|table| table.get(index).map(<[u8]>::to_vec))
+                    let state = self
+                        .system81_shared
+                        .lock()
+                        .expect("system81 state poisoned");
+                    state
+                        .blob_tables
+                        .get(&handle)
+                        .map(|table| table.get(index).map(<[u8]>::to_vec))
                 };
                 match fetched {
                     None => Value::Int(system81_state::NATIVE_NOT_FOUND),
@@ -10530,7 +11450,10 @@ impl Vm {
                 let count_destination = self.pop_ptr()?;
                 let destination = self.pop_ptr()?;
                 let entries = {
-                    let state = self.system81_shared.lock().expect("system81 state poisoned");
+                    let state = self
+                        .system81_shared
+                        .lock()
+                        .expect("system81 state poisoned");
                     state.blob_tables.get(&handle).map(|table| table.entries())
                 };
                 match entries {
@@ -10548,44 +11471,21 @@ impl Vm {
                     }
                 }
             }
-            (0x81, 0xda) => {
-                if self.native_abi_profile!=NativeAbiProfile::Amachoco {return Ok(None);}
-                // Confirmed ac_chinese.exe497340 ->4A47B0: resolve group/key,
-                // optionally copy UTF-8 including NUL, return payload bytes
-                // excluding NUL. A null destination is a length query.
-                let text = self.pop_value()?;
-                let keyword = self.pop_value()?;
-                let destination = self.pop_ptr()?;
-                let key=self.value_as_native_string_lossy(text)?;
-                let group=self.value_as_native_string_lossy(keyword)?;
-                let replacement=self.system81_shared.lock().map_err(|_|VmError::Runtime("sentence table state poisoned".into()))?.sentence_table.get(&group,&key).map(str::to_owned);
-                if let Some(replacement)=replacement {
-                    let bytes=replacement.as_bytes();let length=bytes.len();
-                    if destination!=0 {
-                        let range=self.resolve_write_range(destination,length+1)?;
-                        self.memory[range.start..range.start+length].copy_from_slice(bytes);self.memory[range.start+length]=0;
-                        self.clear_shadow_values(destination,length+1);self.mem_values.insert(self.value_key(destination),Value::Str(replacement));
-                    }
-                    Value::Int(length as i32)
-                } else {Value::Int(0)}
+            (0x81, 0xda)
+                if matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani
+                ) =>
+            {
+                self.sys81_sentence_lookup()?
             }
-            (0x81,0xd8) if self.native_abi_profile==NativeAbiProfile::Amachoco => {
-                // The confirmed later script consumes (bytes,length) and one
-                // result, unlike the default executable's unregistered slot.
-                // Only install a fully validated table; malformed data returns
-                // failure and leaves prior shared registrations unchanged.
-                let length=self.pop_int()?;
-                let pointer=self.pop_ptr()?;
-                if length==0 && pointer==0 {
-                    self.system81_shared.lock().map_err(|_|VmError::Runtime("sentence table state poisoned".into()))?.sentence_table=sentence_table::SentenceTable::default();
-                    Value::Int(1)
-                } else if length<0 || !sentence_table::SentenceTable::valid_size(length as usize) {Value::Int(0)} else {
-                    let bytes=self.resolve_range(pointer,length as usize)?;
-                    if let Some(table)=sentence_table::SentenceTable::parse(&self.memory[bytes]) {
-                        self.system81_shared.lock().map_err(|_|VmError::Runtime("sentence table state poisoned".into()))?.sentence_table=table;
-                        Value::Int(1)
-                    } else {Value::Int(0)}
-                }
+            (0x81, 0xd8)
+                if matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Amachoco | NativeAbiProfile::Anipani
+                ) =>
+            {
+                self.sys81_sentence_import()?
             }
             (0x81, 0xe0) => {
                 // sub_48CFE0 -> sub_472A10(current dir, message, exit code,
@@ -10662,7 +11562,10 @@ impl Vm {
                 let name = self.pop_string_lossy()?;
                 match api.create_named_mutex(&name) {
                     Some(token) => {
-                        let mut state = self.system81_shared.lock().expect("system81 state poisoned");
+                        let mut state = self
+                            .system81_shared
+                            .lock()
+                            .expect("system81 state poisoned");
                         state.last_mutex_handle = state.last_mutex_handle.wrapping_add(1);
                         let handle = state.last_mutex_handle;
                         state.named_mutexes.insert(handle, token);
@@ -10817,7 +11720,12 @@ impl Vm {
                 } else {
                     let text = self.value_as_string_lossy(path)?;
                     let parts = msvc_wsplitpath(&text);
-                    for (destination, part) in [(drive, &parts[0]), (dir, &parts[1]), (name, &parts[2]), (ext, &parts[3])] {
+                    for (destination, part) in [
+                        (drive, &parts[0]),
+                        (dir, &parts[1]),
+                        (name, &parts[2]),
+                        (ext, &parts[3]),
+                    ] {
                         if destination != 0 {
                             self.write_c_string(destination, part)?;
                         }
@@ -10965,8 +11873,18 @@ impl Vm {
                     }
                 }
                 // Then the class must be one of sub_46E500's ten tables (-1).
-                const CLASSES: [u32; 10] =
-                    [0x40, 0x80, 0x100, 0x200, 0x1000, 0x2000, 0x4000, 0x8000, 0x4000_0000, 0x8000_0000];
+                const CLASSES: [u32; 10] = [
+                    0x40,
+                    0x80,
+                    0x100,
+                    0x200,
+                    0x1000,
+                    0x2000,
+                    0x4000,
+                    0x8000,
+                    0x4000_0000,
+                    0x8000_0000,
+                ];
                 if !CLASSES.contains(&(class_mask as u32)) {
                     return Err(VmError::Runtime(format!(
                         "無効なスタンダードキー [ ${:08X} ] が指定されました",
@@ -11035,12 +11953,18 @@ impl Vm {
                     let range = self.resolve_range(source, requested)?;
                     let input = &self.memory[range];
                     let decoded = if input.starts_with(b"DSC FORMAT 1.00") {
-                        if input.get(20..24).is_some_and(|v| u32::from_le_bytes(v.try_into().unwrap()) <= 0x400_0000) {
+                        if input.get(20..24).is_some_and(|v| {
+                            u32::from_le_bytes(v.try_into().unwrap()) <= 0x400_0000
+                        }) {
                             ethornell_archive::dsc_decode(input).unwrap_or_default()
-                        } else { Vec::new() }
+                        } else {
+                            Vec::new()
+                        }
                     } else if ethornell_image::is_cbg_header(input) {
                         ethornell_image::decode_cbg_native_buffer(input).unwrap_or_default()
-                    } else { input.to_vec() };
+                    } else {
+                        input.to_vec()
+                    };
                     let count = decoded.len();
                     let range = self.resolve_write_range(destination, count)?;
                     self.memory[range].copy_from_slice(&decoded);
@@ -11603,9 +12527,39 @@ impl Vm {
             (0x80, 0x78) => {
                 // sub_489650 pops the label pointer first and the slot second.
                 // sub_48A140 ignores whether sub_4664F0 wrote the file.
-                let label = self.pop_string_lossy()?;
+                // Preserve raw guest C-string bytes verbatim so GBK/CP932/UTF-8
+                // save-slot labels round-trip cleanly through BGI%.4d.cad.
+                let label_value = self.pop_value()?;
                 let slot = self.pop_int()?;
-                self.save_config_slot(api, slot, &label)?;
+                let raw_label = match label_value {
+                    Value::Str(text) => self.encode_display_string(&text).into_owned(),
+                    Value::Ptr(ptr) if ptr != 0 => {
+                        if let Some(shadow) = self.shadow_string_at(ptr) {
+                            let bytes = self.read_c_string_bytes(ptr)?;
+                            if bytes.is_empty() {
+                                self.encode_display_string(&shadow).into_owned()
+                            } else {
+                                bytes
+                            }
+                        } else {
+                            self.read_c_string_bytes(ptr)?
+                        }
+                    }
+                    Value::Int(ptr) if ptr != 0 => {
+                        if let Some(shadow) = self.shadow_string_at(ptr as u32) {
+                            let bytes = self.read_c_string_bytes(ptr as u32)?;
+                            if bytes.is_empty() {
+                                self.encode_display_string(&shadow).into_owned()
+                            } else {
+                                bytes
+                            }
+                        } else {
+                            self.read_c_string_bytes(ptr as u32)?
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                self.save_config_slot_raw_label(api, slot, &raw_label)?;
                 Value::None
             }
             (0x80, 0x79) => {
@@ -12082,16 +13036,63 @@ impl Vm {
             (0x80, 0x2f) => &[0, 1],
             (0x80, 0x44) => &[3, 4],
             (0x80, 0xdc) => &[0],
+            (0x80, 0xe1) => {
+                // Sys80:E1 (RestartWithCommand) takes [dir, command_line, error_message].
+                // Scripts like title._bp commonly build `command_line` in a local buffer via
+                // sprintf and pass a VM address rather than a string literal; decode it so
+                // hosted begin_host_request can inspect the command while leaving a NULL
+                // pointer (0) intact for the VM's null-pointer contract check.
+                if let Some(operand) = self.operand_from_top(1)
+                    && !matches!(self.operand_value(operand), Value::Int(0))
+                {
+                    let text = self.value_as_string_lossy(self.operand_value(operand))?;
+                    self.replace_operand(operand, Value::Str(text));
+                }
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         for &from_top in positions_from_top {
             let Some(operand) = self.operand_from_top(from_top) else {
                 continue;
             };
-            let text = self.value_as_string_lossy(self.operand_value(operand))?;
+            let text = if (group, id) == (0x80, 0x66)
+                && self.active_display_encoding() == encoding_rs::GBK
+            {
+                match self.operand_value(operand) {
+                    Value::Ptr(ptr) if ptr != 0 => self.decode_window_title_bytes(ptr)?,
+                    Value::Int(ptr) if ptr != 0 => self.decode_window_title_bytes(ptr as u32)?,
+                    other => self.value_as_string_lossy(other)?,
+                }
+            } else {
+                self.value_as_string_lossy(self.operand_value(operand))?
+            };
             self.replace_operand(operand, Value::Str(text));
         }
         Ok(())
+    }
+
+    /// Decode `Sys80:66` (`SetWindowTitle`) under GBK sessions: Chinese patches
+    /// often rewrite the window title to GBK while leaving other games' Japanese
+    /// Shift-JIS titles intact. Prefer GBK when Shift-JIS decoding yields errors
+    /// or halfwidth-katakana mojibake that decodes cleanly as GBK.
+    fn decode_window_title_bytes(&self, ptr: u32) -> VmResult<String> {
+        let raw = self.read_c_string_bytes(ptr)?;
+        if !raw.is_ascii()
+            && let Ok(utf8) = std::str::from_utf8(&raw)
+        {
+            return Ok(utf8.to_owned());
+        }
+        let (sjis, _, sjis_err) = encoding_rs::SHIFT_JIS.decode(&raw);
+        let (gbk, _, gbk_err) = encoding_rs::GBK.decode(&raw);
+        let has_halfwidth_kana = sjis
+            .chars()
+            .any(|ch| ('\u{FF61}'..='\u{FF9F}').contains(&ch));
+        if !gbk_err && (sjis_err || has_halfwidth_kana) {
+            Ok(gbk.into_owned())
+        } else {
+            Ok(sjis.into_owned())
+        }
     }
 
     fn normalize_sound_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
@@ -12172,16 +13173,29 @@ impl Vm {
             (0xb0, 0xC3) | (0xb0, 0xC6) | (0xb0, 0xC7) => &[0, 1],
             // 1.687 1400D4560 converts both alias and face through the
             // guest char-pointer resolver, just like the legacy C7 slot.
-            (0xb0, 0xC8) if self.native_abi_profile == NativeAbiProfile::ModernFused => &[0, 1],
+            (0xb0, 0xC8)
+                if self.native_abi_profile == NativeAbiProfile::ModernFused
+                    || self.native_abi_extensions.user_b0_c8 =>
+            {
+                &[0, 1]
+            }
             (0xb0, 0xF0) => &[2],
             (0xc0, 0xF0) => &[1, 4],
             _ => return Ok(()),
         };
+        let display_slot = (group, id) == (0xb0, 0x26);
         for &from_top in positions_from_top {
             let Some(operand) = self.operand_from_top(from_top) else {
                 continue;
             };
-            let text = self.value_as_string_lossy(self.operand_value(operand))?;
+            let text = if display_slot {
+                self.value_as_string_with_encoding(
+                    self.operand_value(operand),
+                    self.active_display_encoding(),
+                )?
+            } else {
+                self.value_as_string_lossy(self.operand_value(operand))?
+            };
             self.replace_operand(operand, Value::Str(text));
         }
         Ok(())
@@ -12305,6 +13319,13 @@ impl Vm {
             // string fit (usdtwnd's save-slot excerpt loop); the lone lead
             // byte is not damage and must not send a valid pointer into the
             // descriptor fallback.
+            let int_in_memory = matches!(
+                original,
+                Value::Int(ptr)
+                    if ptr != 0
+                        && (self.shadow_string_at(ptr as u32).is_some()
+                            || self.read_c_string_bytes(ptr as u32).is_ok())
+            );
             let text = match original {
                 Value::Ptr(ptr) if ptr != 0 && self.shadow_string_at(ptr).is_some() => {
                     self.shadow_string_at(ptr).unwrap_or_default()
@@ -12312,7 +13333,7 @@ impl Vm {
                 Value::Ptr(ptr) if ptr != 0 && text_slot => {
                     self.value_as_string_with_encoding(original.clone(), encoding)?
                 }
-                Value::Int(ptr) if ptr != 0 && text_slot => {
+                Value::Int(_) if int_in_memory && text_slot => {
                     // Pointer arithmetic and indirect DWORD loads do not
                     // retain Value::Ptr. Native text slots still hold char*,
                     // including control-only strings; never scan neighbours.
@@ -12352,8 +13373,8 @@ impl Vm {
             // pointer that a renderer would draw as "0x...". Integers keep the
             // plausibility test because they may be plain numbers.
             let non_null_pointer = matches!(original, Value::Ptr(ptr) if ptr != 0);
-            let text_pointer = text_slot && matches!(original, Value::Ptr(ptr) if ptr != 0)
-                || text_slot && matches!(original, Value::Int(ptr) if ptr != 0);
+            let text_pointer = text_slot
+                && (matches!(original, Value::Ptr(ptr) if ptr != 0) || int_in_memory);
             if text_pointer {
                 self.replace_operand(operand, Value::Str(text));
             } else if non_null_pointer && !text.starts_with("0x") {
@@ -12500,8 +13521,7 @@ impl Vm {
                 Ok(bytes)
             }
             Value::Int(ptr) => {
-                let range =
-                    self.resolve_range(ptr as u32, size)?;
+                let range = self.resolve_range(ptr as u32, size)?;
                 Ok(self.memory[range].to_vec())
             }
             Value::Ptr(ptr) => {
@@ -12749,6 +13769,9 @@ impl Vm {
             if self
                 .read_c_string(ptr)
                 .is_ok_and(|decoded| decoded == *text)
+                || self
+                    .read_c_string_with_encoding(ptr, self.active_display_encoding())
+                    .is_ok_and(|decoded| decoded == *text)
             {
                 return Ok(raw);
             }
@@ -12938,7 +13961,14 @@ impl Vm {
         })
     }
 
+    #[inline(always)]
     fn jump_target_index(&self, program_index: usize, target: u32) -> VmResult<usize> {
+        if let Some((base, table)) = self.program_label_tables.get(program_index)
+            && let Some(&pc) = target.checked_sub(*base).and_then(|idx| table.get(idx as usize))
+            && pc != u32::MAX
+        {
+            return Ok(pc as usize);
+        }
         let program = self
             .programs
             .get(program_index)
@@ -13010,7 +14040,11 @@ impl Vm {
         if ptr >> 26 == 2 {
             // The data region shares the local window with the code region.
             let offset = ptr & 0x03FF_FFFF;
-            return if offset < CODE_WINDOW_OFFSET { LOCAL_MEMORY_BASE + offset } else { u32::MAX };
+            return if offset < CODE_WINDOW_OFFSET {
+                LOCAL_MEMORY_BASE + offset
+            } else {
+                u32::MAX
+            };
         }
         if ptr >> 26 == 1 {
             let offset = ptr & 0x03FF_FFFF;
@@ -13022,12 +14056,18 @@ impl Vm {
         }
         if target_heap::TargetHeap::is_heap_address(ptr) {
             return match self.target_heap.translate(ptr) {
-                Some((backing, inside)) => LOCAL_MEMORY_BASE.saturating_add(backing).saturating_add(inside),
+                Some((backing, inside)) => LOCAL_MEMORY_BASE
+                    .saturating_add(backing)
+                    .saturating_add(inside),
                 None => u32::MAX,
             };
         }
         // Segment 0: the globals, below the local window.
-        if ptr < LOCAL_MEMORY_BASE { ptr } else { u32::MAX }
+        if ptr < LOCAL_MEMORY_BASE {
+            ptr
+        } else {
+            u32::MAX
+        }
     }
 
     /// `memory_addr` for addresses that need no heap lookup (debug watch
@@ -13170,6 +14210,33 @@ fn trace_vm_branches_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("TRACE_VM_BRANCHES").is_some())
 }
 
+fn trace_scrmain_dispatch_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TRACE_SCRMAIN_DISPATCH").is_some())
+}
+
+fn build_label_table(program: &BpProgram) -> (u32, Arc<Vec<u32>>) {
+    const MAX_DENSE_TABLE_SPAN: usize = 256 * 1024;
+    if program.labels.is_empty() {
+        return (0, Arc::new(Vec::new()));
+    }
+    let mut min_off = u32::MAX;
+    let mut max_off = 0u32;
+    for &off in program.labels.keys() {
+        min_off = min_off.min(off);
+        max_off = max_off.max(off);
+    }
+    let span = (max_off - min_off) as usize + 1;
+    if span > MAX_DENSE_TABLE_SPAN {
+        return (0, Arc::new(Vec::new()));
+    }
+    let mut table = vec![u32::MAX; span];
+    for (&off, &pc) in program.labels.iter() {
+        table[(off - min_off) as usize] = pc as u32;
+    }
+    (min_off, Arc::new(table))
+}
+
 fn trace_watch_addresses() -> &'static [u32] {
     static ADDRESSES: OnceLock<Vec<u32>> = OnceLock::new();
     ADDRESSES.get_or_init(|| {
@@ -13245,7 +14312,10 @@ fn msvc_wsplitpath(path: &str) -> [String; 4] {
     } else {
         (String::new(), &chars[..])
     };
-    let split = rest.iter().rposition(|&c| c == '\\' || c == '/').map_or(0, |index| index + 1);
+    let split = rest
+        .iter()
+        .rposition(|&c| c == '\\' || c == '/')
+        .map_or(0, |index| index + 1);
     let directory = rest[..split].iter().collect::<String>();
     let leaf = &rest[split..];
     let dot = leaf.iter().rposition(|&c| c == '.').unwrap_or(leaf.len());
@@ -13275,8 +14345,18 @@ fn ntfs_order_key(name: &str) -> Vec<u16> {
         .collect()
 }
 
-fn target_file_enumeration_order(found: &[String], recursive: bool, max_count: usize) -> Vec<String> {
-    fn walk(paths: &[Vec<String>], depth: usize, recursive: bool, max: usize, out: &mut Vec<String>) {
+fn target_file_enumeration_order(
+    found: &[String],
+    recursive: bool,
+    max_count: usize,
+) -> Vec<String> {
+    fn walk(
+        paths: &[Vec<String>],
+        depth: usize,
+        recursive: bool,
+        max: usize,
+        out: &mut Vec<String>,
+    ) {
         let mut files = paths
             .iter()
             .filter(|path| path.len() == depth + 1)
@@ -13303,18 +14383,30 @@ fn target_file_enumeration_order(found: &[String], recursive: bool, max_count: u
         for directory in directories {
             let nested = paths
                 .iter()
-                .filter(|path| path.len() > depth + 1 && path[depth].eq_ignore_ascii_case(&directory))
+                .filter(|path| {
+                    path.len() > depth + 1 && path[depth].eq_ignore_ascii_case(&directory)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             let before = out.len();
             // a7 - v23 is unsigned: it wraps once the quirk has passed the limit.
-            walk(&nested, depth + 1, true, if max != 0 { max.wrapping_sub(count) } else { 0 }, out);
+            walk(
+                &nested,
+                depth + 1,
+                true,
+                if max != 0 { max.wrapping_sub(count) } else { 0 },
+                out,
+            );
             count += out.len() - before;
         }
     }
     let paths = found
         .iter()
-        .map(|path| path.split(['\\', '/']).map(str::to_owned).collect::<Vec<_>>())
+        .map(|path| {
+            path.split(['\\', '/'])
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     let mut out = Vec::new();
     walk(&paths, 0, recursive, max_count, &mut out);
@@ -14658,7 +15750,8 @@ mod tests {
             pixels: &[u8],
         ) -> bool {
             self.bitmap_pixels.insert(bitmap, pixels.to_vec());
-            self.bitmap_dimensions.insert(bitmap, (width as u32, height as u32));
+            self.bitmap_dimensions
+                .insert(bitmap, (width as u32, height as u32));
             true
         }
 
@@ -14919,13 +16012,21 @@ mod tests {
         let mut vm = Vm::new();
         let mut api = ArchiveApi;
         let packed = b"AnimationSet000\0Animation000\0";
-        vm.stack.extend([Value::Ptr(0), Value::Ptr(0x100), Value::Str("animation.arc".into())]);
+        vm.stack.extend([
+            Value::Ptr(0),
+            Value::Ptr(0x100),
+            Value::Str("animation.arc".into()),
+        ]);
         vm.dispatch(&op, &mut api).unwrap();
         assert_eq!(vm.stack.pop(), Some(Value::Int(0x100)));
         assert_eq!(vm.read_int(0x100, 2).unwrap(), packed.len() as u32);
 
         vm.memory[0x200..0x240].fill(0xa5);
-        vm.stack.extend([Value::Ptr(0x200), Value::Ptr(0x100), Value::Str("animation.arc".into())]);
+        vm.stack.extend([
+            Value::Ptr(0x200),
+            Value::Ptr(0x100),
+            Value::Str("animation.arc".into()),
+        ]);
         vm.dispatch(&op, &mut api).unwrap();
         assert_eq!(vm.stack.pop(), Some(Value::Int(0x100)));
         assert_eq!(vm.read_int(0x100, 2).unwrap(), 2);
@@ -14934,13 +16035,21 @@ mod tests {
 
         for destination in [0, 0x200] {
             vm.write_int(0x100, 2, 0x1234).unwrap();
-            vm.stack.extend([Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())]);
+            vm.stack.extend([
+                Value::Ptr(destination),
+                Value::Ptr(0x100),
+                Value::Str("absent.arc".into()),
+            ]);
             vm.dispatch(&op, &mut api).unwrap();
             assert_eq!(vm.stack.pop(), Some(Value::Int(1)));
             assert_eq!(vm.read_int(0x100, 2).unwrap(), 0x1234);
             assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
 
-            vm.stack.extend([Value::Ptr(destination), Value::Ptr(0x100), Value::Str("empty.arc".into())]);
+            vm.stack.extend([
+                Value::Ptr(destination),
+                Value::Ptr(0x100),
+                Value::Str("empty.arc".into()),
+            ]);
             vm.dispatch(&op, &mut api).unwrap();
             assert_eq!(vm.stack.pop(), Some(Value::Int(0x100)));
             assert_eq!(vm.read_int(0x100, 2).unwrap(), 0);
@@ -14961,17 +16070,38 @@ mod tests {
 
     #[test]
     fn file_enumeration_follows_the_find_first_file_walk() {
-        let found = ["b.txt", "Sub\\z.txt", "a.txt", "Sub\\Deep\\y.txt", "Sub\\c.txt"]
-            .map(String::from);
+        let found = [
+            "b.txt",
+            "Sub\\z.txt",
+            "a.txt",
+            "Sub\\Deep\\y.txt",
+            "Sub\\c.txt",
+        ]
+        .map(String::from);
         assert_eq!(
             super::target_file_enumeration_order(&found, true, 0),
-            ["a.txt", "b.txt", "Sub\\c.txt", "Sub\\z.txt", "Sub\\Deep\\y.txt"]
+            [
+                "a.txt",
+                "b.txt",
+                "Sub\\c.txt",
+                "Sub\\z.txt",
+                "Sub\\Deep\\y.txt"
+            ]
         );
-        assert_eq!(super::target_file_enumeration_order(&found, false, 1), ["a.txt"]);
+        assert_eq!(
+            super::target_file_enumeration_order(&found, false, 1),
+            ["a.txt"]
+        );
         // a7 - v23 reaches zero for the subdirectory, which then has no limit.
         assert_eq!(
             super::target_file_enumeration_order(&found, true, 2),
-            ["a.txt", "b.txt", "Sub\\c.txt", "Sub\\z.txt", "Sub\\Deep\\y.txt"]
+            [
+                "a.txt",
+                "b.txt",
+                "Sub\\c.txt",
+                "Sub\\z.txt",
+                "Sub\\Deep\\y.txt"
+            ]
         );
         // Inside Sub the limit is 1; Deep then gets 1 - 1 = 0, unlimited again.
         assert_eq!(
@@ -14984,10 +16114,19 @@ mod tests {
     fn enumerated_names_measure_pack_and_fail_on_overflow() {
         let names = ["ab".to_string(), "c".to_string()];
         let mut vm = Vm::new();
-        assert_eq!(vm.write_enumerated_names(0, 0, &names).unwrap(), Value::Int(5));
-        assert_eq!(vm.write_enumerated_names(0x100, 5, &names).unwrap(), Value::Int(2));
+        assert_eq!(
+            vm.write_enumerated_names(0, 0, &names).unwrap(),
+            Value::Int(5)
+        );
+        assert_eq!(
+            vm.write_enumerated_names(0x100, 5, &names).unwrap(),
+            Value::Int(2)
+        );
         assert_eq!(&vm.memory[0x100..0x105], b"ab\0c\0");
-        assert_eq!(vm.write_enumerated_names(0x200, 4, &names).unwrap(), Value::Int(-1));
+        assert_eq!(
+            vm.write_enumerated_names(0x200, 4, &names).unwrap(),
+            Value::Int(-1)
+        );
         assert_eq!(&vm.memory[0x200..0x203], b"ab\0");
     }
 
@@ -15015,7 +16154,8 @@ mod tests {
             centered: bool,
             color: i32,
         ) -> bool {
-            self.drawn.push((window, items.to_vec(), columns, centered, color));
+            self.drawn
+                .push((window, items.to_vec(), columns, centered, color));
             window == 0xB000_0001_u32 as i32
         }
     }
@@ -15052,13 +16192,24 @@ mod tests {
         assert!(vm.stack.is_empty());
         assert_eq!(
             api.drawn,
-            [(window, vec!["Yes".to_string(), "No".to_string()], 2, true, 0x00ff_00ff)]
+            [(
+                window,
+                vec!["Yes".to_string(), "No".to_string()],
+                2,
+                true,
+                0x00ff_00ff
+            )]
         );
 
-        for (window, count, columns) in [(window, 17, 2), (window, 2, 17), (window, 2, 0), (5, 2, 2)] {
+        for (window, count, columns) in
+            [(window, 17, 2), (window, 2, 17), (window, 2, 0), (5, 2, 2)]
+        {
             vm.stack.clear();
             vm.stack.extend(operands(window, count, columns));
-            assert!(vm.dispatch(&grid, &mut api).is_err(), "{window} {count} {columns}");
+            assert!(
+                vm.dispatch(&grid, &mut api).is_err(),
+                "{window} {count} {columns}"
+            );
         }
     }
 
@@ -15091,7 +16242,10 @@ mod tests {
         vm.dispatch(&sys(0x36), &mut api).unwrap();
         assert!(vm.stack.is_empty());
         assert!(vm.additional_resource_search_enabled);
-        assert_eq!(vm.additional_resource_paths, ["Script\\CVTD", "Graphic\\CVTD"]);
+        assert_eq!(
+            vm.additional_resource_paths,
+            ["Script\\CVTD", "Graphic\\CVTD"]
+        );
         assert_eq!(api.fallback, Some(true));
 
         let names = [0x200u32, 0x210];
@@ -15108,7 +16262,10 @@ mod tests {
             assert_eq!(vm.stack.pop(), Some(Value::Int(expected)));
         }
         let members = vec!["data05001.arc".to_string(), "data03001.arc".to_string()];
-        assert_eq!(api.composites, [("data05xxx.arc".to_string(), members.clone())]);
+        assert_eq!(
+            api.composites,
+            [("data05xxx.arc".to_string(), members.clone())]
+        );
         assert_eq!(vm.composite_archives.get("data05xxx.arc"), Some(&members));
 
         vm.stack.push(Value::Ptr(0x300));
@@ -15538,7 +16695,13 @@ mod tests {
             // Jump targets are code-region offsets: the loop starts at code
             // offset 2 (file offset 0x12).
             instructions: std::sync::Arc::new(vec![
-                test_instruction(0x10, 0x00, "push_byte", vec![0x00, 0x00], vec![BpOperand::U8(0)]),
+                test_instruction(
+                    0x10,
+                    0x00,
+                    "push_byte",
+                    vec![0x00, 0x00],
+                    vec![BpOperand::U8(0)],
+                ),
                 test_instruction(
                     0x12,
                     0x02,
@@ -17271,7 +18434,10 @@ mod tests {
     fn native_markup_strip_matches_sub_438430() {
         let strip = |text: &str| {
             let bytes = encoding_rs::SHIFT_JIS.encode(text).0;
-            encoding_rs::SHIFT_JIS.decode(&strip_native_markup_tags(&bytes)).0.into_owned()
+            encoding_rs::SHIFT_JIS
+                .decode(&strip_native_markup_tags(&bytes))
+                .0
+                .into_owned()
         };
         assert_eq!(strip("序章<Ruby>本文</Ruby><1>保持"), "序章本文<1>保持");
         assert_eq!(strip("未閉合<Tag"), "未閉合<Tag");
@@ -17580,7 +18746,11 @@ mod tests {
         vm.write_c_string_raw(empty, "").unwrap();
         vm.write_c_string_raw(empty + 1, "AutoSave").unwrap();
         for pointer in [Value::Int(empty as i32), Value::Ptr(empty)] {
-            vm.stack = vec![Value::Int(3790), Value::Str("data02xxx.arc".into()), pointer];
+            vm.stack = vec![
+                Value::Int(3790),
+                Value::Str("data02xxx.arc".into()),
+                pointer,
+            ];
             vm.normalize_graph_string_args(0x90, 0x10).unwrap();
             assert_eq!(vm.stack.last(), Some(&Value::Str(String::new())));
         }
@@ -17939,7 +19109,15 @@ mod tests {
     fn graph_text_control_pointer_does_not_read_adjacent_literals() {
         let mut vm = Vm::new();
         let pointer = crate::FRAME_SEGMENT | 0x3000;
-        for text in ["\u{c}", "\t", "\r\n", "\u{b}", "", "<ns>line</ns>", "0x1234"] {
+        for text in [
+            "\u{c}",
+            "\t",
+            "\r\n",
+            "\u{b}",
+            "",
+            "<ns>line</ns>",
+            "0x1234",
+        ] {
             vm.write_c_string_raw(pointer, text).unwrap();
             let neighbour = pointer + text.len() as u32 + 1;
             vm.write_c_string_raw(neighbour, "</ns>").unwrap();
@@ -17948,20 +19126,34 @@ mod tests {
             let original = vm.memory[range.clone()].to_vec();
             for (group, id, from_top) in [
                 (0x90, 0x90, 4),
-                (0x91, 0x91, 3), (0x91, 0x93, 4),
-                (0x91, 0x9c, 8), (0x91, 0x9c, 10),
-                (0x91, 0x9d, 9), (0x91, 0x9d, 11),
-                (0x92, 0x1c, 6), (0x92, 0x1d, 7),
-                (0x92, 0x1e, 5), (0x92, 0x1f, 0),
-                (0x92, 0x90, 13), (0x92, 0x91, 9),
-                (0x92, 0x9c, 14), (0x92, 0x9c, 17),
+                (0x91, 0x91, 3),
+                (0x91, 0x93, 4),
+                (0x91, 0x9c, 8),
+                (0x91, 0x9c, 10),
+                (0x91, 0x9d, 9),
+                (0x91, 0x9d, 11),
+                (0x92, 0x1c, 6),
+                (0x92, 0x1d, 7),
+                (0x92, 0x1e, 5),
+                (0x92, 0x1f, 0),
+                (0x92, 0x90, 13),
+                (0x92, 0x91, 9),
+                (0x92, 0x9c, 14),
+                (0x92, 0x9c, 17),
             ] {
-                let count = super::documented_opcode(super::NativeOpcode { group, id }).unwrap().parameters.len();
+                let count = super::documented_opcode(super::NativeOpcode { group, id })
+                    .unwrap()
+                    .parameters
+                    .len();
                 vm.stack = vec![Value::Int(0); count];
                 let index = count - 1 - from_top;
                 vm.stack[index] = Value::Ptr(pointer);
                 vm.normalize_graph_string_args(group, id).unwrap();
-                assert_eq!(vm.stack[index], Value::Str(text.into()), "{group:02x}:{id:02x} slot {from_top}");
+                assert_eq!(
+                    vm.stack[index],
+                    Value::Str(text.into()),
+                    "{group:02x}:{id:02x} slot {from_top}"
+                );
                 assert_eq!(&vm.memory[range.clone()], original.as_slice());
             }
         }
@@ -18063,6 +19255,63 @@ mod tests {
     }
 
     #[test]
+    fn sentence_import_preserves_other_groups_and_null_clears_regardless_of_length() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Amachoco);
+        for group in ["first", "second"] {
+            let mut bytes = 1u32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(group.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(b"key\0value\0");
+            vm.memory[0x3000..0x3000 + bytes.len()].copy_from_slice(&bytes);
+            vm.stack = vec![Value::Ptr(0x3000), Value::Int(bytes.len() as i32)];
+            assert_eq!(
+                vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0xd8)
+                    .unwrap(),
+                Some(Value::Int(1))
+            );
+        }
+        {
+            let state = vm.system81_shared.lock().unwrap();
+            assert_eq!(state.sentence_table.get("first", "key"), Some("value"));
+            assert_eq!(state.sentence_table.get("second", "key"), Some("value"));
+        }
+        vm.stack = vec![Value::Ptr(0), Value::Int(-1)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0xd8)
+                .unwrap(),
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            vm.system81_shared
+                .lock()
+                .unwrap()
+                .sentence_table
+                .get("second", "key"),
+            None
+        );
+    }
+
+    #[test]
+    fn glyph_code_bridge_depends_on_capability_and_current_encoding() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Anipani);
+        for (capability, mode, input, expected) in [
+            (false, 1, 0xf001, 0xf001),
+            (true, 0, 0xf001, 0xf001),
+            (true, 1, 0xf001, 0x8000_f001u32 as i32),
+            (true, 1, 0xff01, 0x8000_ff01u32 as i32),
+            (true, 1, 0x8000_f001u32 as i32, 0x8000_f001u32 as i32),
+        ] {
+            vm.set_unicode_glyph_bridge(capability);
+            vm.stack = vec![Value::Int(mode)];
+            vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0).unwrap();
+            assert_eq!(vm.native_glyph_registration_code(input), expected);
+        }
+    }
+
+    #[test]
     fn harem_kingdom_graph_resource_mode_preserves_stack_and_rejects_invalid_values() {
         let mut vm = Vm::new();
         vm.set_native_abi_profile(super::NativeAbiProfile::HaremKingdom);
@@ -18086,6 +19335,83 @@ mod tests {
             assert_eq!(vm.stack, [Value::Int(123), Value::Int(accepted)]);
             assert_eq!(vm.system81_shared.lock().unwrap().graph91_resource_mode, active);
         }
+    }
+
+    #[test]
+    fn font_pitch_lookup_rejects_null_only_when_a_face_matches() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Anipani);
+        let mut api = SchedulingApi {
+            font_families: vec!["Owned Test".into()],
+            ..SchedulingApi::default()
+        };
+        let instruction = test_instruction(0, 0xb0, "usr1", vec![0xb0, 0xc6], Vec::new());
+        vm.stack = vec![Value::Ptr(0), Value::Str("missing".into())];
+        vm.dispatch(&instruction, &mut api).unwrap();
+        assert_eq!(vm.stack, [Value::Int(0)]);
+        vm.stack = vec![Value::Ptr(0), Value::Str("OWNED TEST".into())];
+        assert!(vm.dispatch(&instruction, &mut api).is_err());
+    }
+
+    #[test]
+    fn cp932_conversion_null_destination_does_not_write_guest_memory() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Anipani);
+        vm.memory[..4].copy_from_slice(&[1, 2, 3, 4]);
+        vm.stack = vec![Value::Ptr(0), Value::Str("日本".into())];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0x21)
+                .unwrap(),
+            Some(Value::None)
+        );
+        assert_eq!(&vm.memory[..4], &[1, 2, 3, 4]);
+        assert!(vm.stack.is_empty());
+    }
+
+    #[test]
+    fn sentence_lookup_decodes_raw_utf8_in_cp932_mode_and_distinguishes_empty_from_missing() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Anipani);
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice("日本\0".as_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"key\0\0");
+        vm.system81_shared.lock().unwrap().sentence_table =
+            super::sentence_table::SentenceTable::parse(&bytes).unwrap();
+        vm.memory[0x3000..0x3007].copy_from_slice("日本\0".as_bytes());
+        vm.memory[0x3100] = 77;
+        for (key, expected) in [("missing", 77), ("key", 0)] {
+            vm.stack = vec![
+                Value::Ptr(0x3100),
+                Value::Ptr(0x3000),
+                Value::Str(key.into()),
+            ];
+            assert_eq!(
+                vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0xda)
+                    .unwrap(),
+                Some(Value::Int(0))
+            );
+            assert_eq!(vm.memory[0x3100], expected);
+        }
+    }
+
+    #[test]
+    fn cp932_conversion_ignores_the_current_utf8_mode() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Amachoco);
+        // C2 A2 is valid UTF-8 for cent, but CP932 means two halfwidth glyphs.
+        vm.memory[0x3000..0x3003].copy_from_slice(&[0xc2, 0xa2, 0]);
+        vm.stack = vec![Value::Int(123), Value::Ptr(0x3100), Value::Ptr(0x3000)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0x21)
+                .unwrap(),
+            Some(Value::None)
+        );
+        assert_eq!(
+            &vm.memory[0x3100..0x3107],
+            &[0xef, 0xbe, 0x82, 0xef, 0xbd, 0xa2, 0]
+        );
+        assert_eq!(vm.stack, [Value::Int(123)]);
     }
 
     #[test]
@@ -18172,8 +19498,13 @@ mod tests {
         vm.memory[0x3300..0x3305].copy_from_slice(&[b'A', 0x82, 0xa0, 0xb1, 0]);
         for text in [Value::Str("Aあｱ".into()), Value::Ptr(0x3300)] {
             vm.stack = vec![
-                Value::Ptr(0x3200), text, Value::Int(0), Value::Int(28),
-                Value::Int(100), Value::Int(0), Value::Int(0),
+                Value::Ptr(0x3200),
+                text,
+                Value::Int(0),
+                Value::Int(28),
+                Value::Int(100),
+                Value::Int(0),
+                Value::Int(0),
             ];
             vm.dispatch(&measure, &mut TraceApi).unwrap();
             assert_eq!(vm.stack, [Value::Int(0)]);
@@ -18211,7 +19542,10 @@ mod tests {
             Some(Value::None)
         );
         assert!(vm.stack.is_empty());
-        assert_eq!(vm.read_c_string_bytes(destination).unwrap(), "シナリオの台詞".as_bytes());
+        assert_eq!(
+            vm.read_c_string_bytes(destination).unwrap(),
+            "シナリオの台詞".as_bytes()
+        );
         assert_eq!(
             vm.mem_values.get(&vm.value_key(destination)),
             Some(&Value::Str("シナリオの台詞".into()))
@@ -19478,11 +20812,7 @@ mod tests {
         let error = vm
             .try_builtin_sys_with_api(&mut api, 0x80, 0x62)
             .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("キーの配列が長過ぎます")
-        );
+        assert!(error.to_string().contains("キーの配列が長過ぎます"));
         assert!(!api.fullscreen_hotkeys_enabled);
         assert!(api.fullscreen_hotkeys.is_empty());
     }
@@ -19838,7 +21168,13 @@ mod tests {
             functions: std::sync::Arc::new(Vec::new()),
             strings: std::sync::Arc::new(Vec::new()),
             instructions: std::sync::Arc::new(vec![
-                test_instruction(0x10, 0x00, "push_byte", vec![0x00, 0x00], vec![BpOperand::U8(0)]),
+                test_instruction(
+                    0x10,
+                    0x00,
+                    "push_byte",
+                    vec![0x00, 0x00],
+                    vec![BpOperand::U8(0)],
+                ),
                 test_instruction(0x12, 0x14, "jmp", vec![0x14], Vec::new()),
             ]),
             labels: std::sync::Arc::new([(0x10, 0), (0x12, 1)].into_iter().collect()),
@@ -19848,11 +21184,24 @@ mod tests {
         };
         let mut vm = Vm::new();
         vm.system81_shared.lock().unwrap().error_capture_mode = 1;
-        let report = vm.run(&program, &mut SchedulingApi::default(), &VmRunOptions::default());
+        let report = vm.run(
+            &program,
+            &mut SchedulingApi::default(),
+            &VmRunOptions::default(),
+        );
         assert_eq!(report.stop_reason, VmStopReason::Error);
-        let captured = vm.system81_shared.lock().unwrap().captured_error.clone().unwrap();
+        let captured = vm
+            .system81_shared
+            .lock()
+            .unwrap()
+            .captured_error
+            .clone()
+            .unwrap();
         assert!(captured.starts_with("Thread [ "), "{captured}");
-        assert!(captured.contains("Program [ err-test ] , IP [ $00000002 ] , Instruction [ $14 ]"), "{captured}");
+        assert!(
+            captured.contains("Program [ err-test ] , IP [ $00000002 ] , Instruction [ $14 ]"),
+            "{captured}"
+        );
         assert!(captured.contains("jmp to null target"), "{captured}");
     }
 
@@ -20093,7 +21442,11 @@ mod tests {
             report = vm.run_loaded(&mut TraceApi, &VmRunOptions::default());
         }
         assert!(vm.halted, "{report:?}");
-        assert_eq!(report.stop_reason, VmStopReason::InterpreterTerminated, "{report:?}");
+        assert_eq!(
+            report.stop_reason,
+            VmStopReason::InterpreterTerminated,
+            "{report:?}"
+        );
     }
 
     #[test]
@@ -20101,7 +21454,9 @@ mod tests {
         let program = ethornell_script::parse_bp_program(Some("frame-owner._bp".into()), &[0x17]);
         let mut owner = Vm::new();
         owner.start(&program);
-        owner.start_child_thread(16, 0x100, 0x100, 0, false).unwrap();
+        owner
+            .start_child_thread(16, 0x100, 0x100, 0, false)
+            .unwrap();
         let mut task = owner.async_tasks.remove(0);
         super::child_thread::lend_local_window(&mut owner, &mut task.vm);
         let child = &mut task.vm;
@@ -20126,9 +21481,13 @@ mod tests {
         let program = ethornell_script::parse_bp_program(Some("frame-owner._bp".into()), &[0x17]);
         let mut owner = Vm::new();
         owner.start(&program);
-        owner.start_child_thread(16, 0x100, 0x100, 0, false).unwrap();
+        owner
+            .start_child_thread(16, 0x100, 0x100, 0, false)
+            .unwrap();
         let limit = 0x3ff00;
-        owner.write_int(crate::FRAME_SEGMENT | limit, 2, 0x12345678).unwrap();
+        owner
+            .write_int(crate::FRAME_SEGMENT | limit, 2, 0x12345678)
+            .unwrap();
         let store = test_instruction(0, 0x11, "store_base", vec![0x11], Vec::new());
         owner.stack.push(Value::Int(limit as i32 - 1));
         owner.dispatch(&store, &mut TraceApi).unwrap();
@@ -20136,7 +21495,10 @@ mod tests {
             owner.stack.push(Value::Int(rejected as i32));
             assert!(owner.dispatch(&store, &mut TraceApi).is_err());
             assert_eq!(owner.mem_ptr, limit - 1);
-            assert_eq!(owner.read_int(crate::FRAME_SEGMENT | limit, 2).unwrap(), 0x12345678);
+            assert_eq!(
+                owner.read_int(crate::FRAME_SEGMENT | limit, 2).unwrap(),
+                0x12345678
+            );
         }
     }
 
@@ -20156,7 +21518,9 @@ mod tests {
             assert_eq!(vm.mem_ptr, size - 1);
         }
         let program = ethornell_script::parse_bp_program(Some("frame-worker._bp".into()), &[0x17]);
-        default.start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false).unwrap();
+        default
+            .start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false)
+            .unwrap();
         default.set_newest_async_thread_regions(0x100, 0x80, 16);
         let worker = &mut default.async_tasks.last_mut().unwrap().vm;
         worker.stack.push(Value::Int(0x80));
@@ -20200,10 +21564,23 @@ mod tests {
         drop(regions);
         // A block that does not fit, and an IP past the child's code block.
         let instruction = test_instruction(0, 0x81, "sys2", vec![0x81, 0x44], Vec::new());
-        vm.stack.extend([Value::Int(4), Value::Int(0x100), Value::Int(0x40001), Value::Int(0x15)]);
+        vm.stack.extend([
+            Value::Int(4),
+            Value::Int(0x100),
+            Value::Int(0x40001),
+            Value::Int(0x15),
+        ]);
         let error = vm.dispatch(&instruction, &mut TraceApi).unwrap_err();
-        assert!(error.to_string().contains("[ 262145 ] のスタック領域"), "{error}");
-        vm.stack.extend([Value::Int(4), Value::Int(0x100), Value::Int(0x10), Value::Int(0x80000)]);
+        assert!(
+            error.to_string().contains("[ 262145 ] のスタック領域"),
+            "{error}"
+        );
+        vm.stack.extend([
+            Value::Int(4),
+            Value::Int(0x100),
+            Value::Int(0x10),
+            Value::Int(0x80000),
+        ]);
         let error = vm.dispatch(&instruction, &mut TraceApi).unwrap_err();
         assert!(error.to_string().contains("$80000"), "{error}");
     }
@@ -20614,30 +21991,35 @@ mod tests {
 
     #[test]
     fn exclusive_child_owner_suspends_the_root_interpreter() {
-        let mut vm=Vm::new();
+        let mut vm = Vm::new();
         vm.start(&empty_loaded_program("exclusive-root._bp".into()));
-        vm.exclusive_thread_id=Some(vm.thread.thread_id()+1);
-        let report=vm.run_loaded(&mut TraceApi,&VmRunOptions::default());
-        assert_eq!(report.stop_reason,VmStopReason::WaitingForProcedure);
+        vm.exclusive_thread_id = Some(vm.thread.thread_id() + 1);
+        let report = vm.run_loaded(&mut TraceApi, &VmRunOptions::default());
+        assert_eq!(report.stop_reason, VmStopReason::WaitingForProcedure);
         assert!(!vm.halted);
-        vm.exclusive_thread_id=None;
-        let report=vm.run_loaded(&mut TraceApi,&VmRunOptions::default());
-        assert_eq!(report.stop_reason,VmStopReason::Completed);
+        vm.exclusive_thread_id = None;
+        let report = vm.run_loaded(&mut TraceApi, &VmRunOptions::default());
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
     }
 
     #[test]
     fn sys80_cf_resolves_tagged_raw_input_and_returns_decoded_length() {
-        let mut vm=Vm::new();
-        let source=crate::CODE_SEGMENT|0x1000;
-        let destination=0x2000u32;
-        let at = vm.memory_addr(source) as usize; vm.memory[at..at + 4].copy_from_slice(b"data");
-        vm.stack.extend([Value::Ptr(destination),Value::Ptr(source),Value::Int(4)]);
-        let instruction=test_instruction(0,0x80,"sys1",vec![0x80,0xcf],Vec::new());
-        vm.dispatch(&instruction,&mut TraceApi).unwrap();
+        let mut vm = Vm::new();
+        let source = crate::CODE_SEGMENT | 0x1000;
+        let destination = 0x2000u32;
+        let at = vm.memory_addr(source) as usize;
+        vm.memory[at..at + 4].copy_from_slice(b"data");
+        vm.stack
+            .extend([Value::Ptr(destination), Value::Ptr(source), Value::Int(4)]);
+        let instruction = test_instruction(0, 0x80, "sys1", vec![0x80, 0xcf], Vec::new());
+        vm.dispatch(&instruction, &mut TraceApi).unwrap();
         assert!(vm.stack.is_empty());
-        assert_eq!(&vm.memory[destination as usize..destination as usize+4],b"data");
-        assert_eq!(vm.poll_current_procedure(&mut TraceApi,false),None);
-        assert_eq!(vm.stack,[Value::Int(4)]);
+        assert_eq!(
+            &vm.memory[destination as usize..destination as usize + 4],
+            b"data"
+        );
+        assert_eq!(vm.poll_current_procedure(&mut TraceApi, false), None);
+        assert_eq!(vm.stack, [Value::Int(4)]);
     }
 
     #[test]
@@ -21187,11 +22569,14 @@ mod tests {
         assert_eq!(vm.try_builtin_sys(0x81, 0x0e).unwrap(), Some(Value::None));
         assert_eq!(vm.read_int(0x1000, 2).unwrap(), 0);
 
-        vm.stack.extend([Value::Int(8), Value::Int(1280), Value::Int(720)]);
+        vm.stack
+            .extend([Value::Int(8), Value::Int(1280), Value::Int(720)]);
         assert_eq!(vm.try_builtin_sys(0x81, 0x60).unwrap(), Some(Value::Int(1)));
-        vm.stack.extend([Value::Int(3), Value::Int(0), Value::Int(720)]);
+        vm.stack
+            .extend([Value::Int(3), Value::Int(0), Value::Int(720)]);
         assert_eq!(vm.try_builtin_sys(0x81, 0x60).unwrap(), Some(Value::Int(2)));
-        vm.stack.extend([Value::Int(3), Value::Int(1280), Value::Int(720)]);
+        vm.stack
+            .extend([Value::Int(3), Value::Int(1280), Value::Int(720)]);
         assert_eq!(vm.try_builtin_sys(0x81, 0x60).unwrap(), Some(Value::Int(0)));
 
         vm.stack.push(Value::Int(2));
@@ -21229,6 +22614,210 @@ mod tests {
                 .message_auxiliary_input_mask,
             0x4000
         );
+    }
+
+    #[test]
+    fn write_loaded_file_uses_range_read_without_full_load() {
+        struct RangeOnlyApi {
+            payload: Vec<u8>,
+            full_loads: usize,
+            range_loads: usize,
+        }
+        impl SysApi for RangeOnlyApi {
+            fn call_sys(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn load_file_bytes(&mut self, _archive: &str, _file: &str) -> Option<Vec<u8>> {
+                self.full_loads += 1;
+                Some(self.payload.clone())
+            }
+            fn load_file_bytes_range(
+                &mut self,
+                _archive: &str,
+                _file: &str,
+                offset: usize,
+                length: usize,
+            ) -> Option<(Vec<u8>, usize)> {
+                self.range_loads += 1;
+                let total = self.payload.len();
+                let start = offset.min(total);
+                let end = start.saturating_add(length).min(total);
+                Some((self.payload[start..end].to_vec(), total))
+            }
+        }
+        let mut api = RangeOnlyApi {
+            payload: (0..256).map(|i| i as u8).collect(),
+            full_loads: 0,
+            range_loads: 0,
+        };
+        let mut vm = Vm::new();
+        let (written, status) = vm
+            .write_loaded_file(&mut api, 0x2000, "data01000.arc", "bgm001", 16, Some(32))
+            .unwrap();
+        assert_eq!((written, status), (32, 0));
+        assert_eq!(api.range_loads, 1);
+        assert_eq!(api.full_loads, 0);
+        let copied: Vec<u8> = (0..32)
+            .map(|i| vm.read_int(0x2000 + i, 0).unwrap() as u8)
+            .collect();
+        assert_eq!(copied, (16..48).map(|i| i as u8).collect::<Vec<u8>>());
+
+        // Unbounded load (length = None) still reads the full entry.
+        let (written_all, status_all) = vm
+            .write_loaded_file(&mut api, 0x3000, "data01000.arc", "bgm001", 0, None)
+            .unwrap();
+        assert_eq!((written_all, status_all), (256, 0));
+        assert_eq!(api.full_loads, 1);
+    }
+
+    #[test]
+    fn native_memory_guard_atomic_toggle_enforces_watched_writes() {
+        struct WarningCapture(Vec<String>);
+        impl SysApi for WarningCapture {
+            fn call_sys(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn message_box(&mut self, _title: &str, text: &str) {
+                self.0.push(text.to_string());
+            }
+        }
+        let mut vm = Vm::new();
+        let mut api = WarningCapture(Vec::new());
+        assert!(!vm.memory_guard_enabled.load(std::sync::atomic::Ordering::Relaxed));
+        vm.stack.extend([
+            Value::Int(0x1000),
+            Value::Int(16),
+            Value::Str("guard".into()),
+        ]);
+        assert_eq!(vm.register_native_memory_guard().unwrap(), 1);
+        // Disabled: fast atomic bypass emits no warning.
+        vm.check_native_guarded_write(&mut api, 0x1004, 4);
+        assert!(api.0.is_empty());
+
+        // Enabled via execute_set_memory_mode: flips shared atomic flag and triggers warning.
+        vm.stack.push(Value::Int(1));
+        vm.execute_set_memory_mode().unwrap();
+        assert!(vm.memory_guard_enabled.load(std::sync::atomic::Ordering::Relaxed));
+        vm.check_native_guarded_write(&mut api, 0x1004, 4);
+        assert_eq!(api.0.len(), 1);
+        assert!(api.0[0].contains("guard"));
+    }
+
+    #[test]
+    fn gbk_string_opcodes_save_labels_and_history_preserve_gb2312_bytes() {
+        #[derive(Default)]
+        struct MemFileApi {
+            files: std::collections::BTreeMap<String, Vec<u8>>,
+        }
+        impl SysApi for MemFileApi {
+            fn call_sys(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn write_file_bytes(&mut self, path: &str, bytes: &[u8]) -> bool {
+                self.files.insert(path.to_owned(), bytes.to_vec());
+                true
+            }
+            fn read_user_file_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
+                self.files.get(path).cloned()
+            }
+        }
+        impl GraphApi for MemFileApi {
+            fn call_graph(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+        impl SoundApi for MemFileApi {
+            fn call_sound(&mut self, _call: &mut NativeCallFrame) -> crate::VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+
+        let mut vm = Vm::new();
+        vm.set_graph_text_encoding(encoding_rs::GBK);
+
+        // 1. GBK lead/trail boundary: 0x81 0x41 ("丂") has ASCII 'A' as trail byte.
+        //    Lowercasing (opcode 0x6d) must keep 0x81 0x41 untouched while lowercasing 'A'/'Z'.
+        let mixed = [0x81u8, 0x41, b'A', b'Z', 0xC4, 0xE3, 0];
+        vm.memory[0x1000..0x1000 + mixed.len()].copy_from_slice(&mixed);
+        let tolower = test_instruction(0, 0x6d, "tolower", vec![0x6d], Vec::new());
+        vm.stack = vec![Value::Ptr(0x1000)];
+        let mut api = MemFileApi::default();
+        vm.dispatch(&tolower, &mut api).unwrap();
+        assert_eq!(&vm.memory[0x1000..0x1006], &[0x81, 0x41, b'a', b'z', 0xC4, 0xE3]);
+
+        // 2. 0x6c character info recognizes GBK 2-byte characters & GBK punctuation (0xA1A3 = "。").
+        let gbk_kind = crate::version_system::CharacterEncoding::Legacy(encoding_rs::GBK);
+        assert_eq!(
+            crate::version_system::character_info(&[0xC4, 0xE3], gbk_kind).unwrap(),
+            (2, 0xC4E3, true)
+        );
+        assert!(crate::version_system::character_delimiter(&[0xA1, 0xA3], 0xA1A3, gbk_kind));
+
+        // 3. GBK text replace avoids false matches across double-byte boundaries.
+        let src_gbk = encoding_rs::GBK.encode("你好世界你好").0.into_owned();
+        let needle_gbk = encoding_rs::GBK.encode("你好").0.into_owned();
+        let repl_gbk = encoding_rs::GBK.encode("早安").0.into_owned();
+        let (replaced, count) =
+            super::target_strreplace_for_encoding(&src_gbk, &needle_gbk, &repl_gbk, true);
+        assert_eq!(count, 2);
+        assert_eq!(replaced, encoding_rs::GBK.encode("早安世界早安").0.as_ref());
+
+        // 4. Save slot (0x80, 0x78) preserves 18-char GBK label without HTML-entity overflow.
+        assert!(vm.allocate_global_config(0));
+        let label = "终有一日愿遂彼空的存档测试标题文字";
+        let gbk_label = encoding_rs::GBK.encode(label).0.into_owned();
+        assert!(gbk_label.len() <= 39);
+        assert!(vm.save_config_slot(&mut api, 3, label).unwrap());
+        let header = vm.read_config_slot_header(&mut api, 3).unwrap();
+        assert_eq!(&header[16..16 + gbk_label.len()], gbk_label.as_slice());
+        assert_eq!(header[16 + gbk_label.len()], 0);
+
+        // 5. Structured history round-trips GBK speaker + dialogue without Shift-JIS corruption.
+        let gbk_guest = |s: &str| crate::version_system::GuestStringBytes {
+            bytes: encoding_rs::GBK.encode(s).0.into_owned(),
+            encoding: Some(encoding_rs::GBK),
+        };
+        let buf = 0x4000u32;
+        vm.write_structured_history_record(
+            buf,
+            &system80_state::StructuredHistoryRecord {
+                values: [1, 2, 3, 4, 0, 0, 0, 0, 0],
+                short_text: [gbk_guest("bg01"), gbk_guest("vo01"), gbk_guest("绿野")],
+                text: gbk_guest("终有一日愿遂彼空"),
+                extended_text: crate::version_system::GuestStringBytes::default(),
+            },
+            true,
+        )
+        .unwrap();
+        let decoded = vm.read_structured_history_record(buf).unwrap();
+        assert_eq!(decoded.short_text[2].decode(6, encoding_rs::GBK), "绿野");
+        assert_eq!(decoded.text.decode(6, encoding_rs::GBK), "终有一日愿遂彼空");
+
+        // 6. Sys80:66 window title decoding under GBK decodes GBK Chinese titles
+        //    cleanly while preserving untouched Japanese Shift-JIS titles.
+        let gbk_title = encoding_rs::GBK.encode("大图书馆的牧羊人").0.into_owned();
+        vm.memory[0x5000..0x5000 + gbk_title.len()].copy_from_slice(&gbk_title);
+        vm.memory[0x5000 + gbk_title.len()] = 0;
+        assert_eq!(vm.decode_window_title_bytes(0x5000).unwrap(), "大图书馆的牧羊人");
+        let sjis_title = encoding_rs::SHIFT_JIS.encode("いつか、届く、あの空に。").0.into_owned();
+        vm.memory[0x5100..0x5100 + sjis_title.len()].copy_from_slice(&sjis_title);
+        vm.memory[0x5100 + sjis_title.len()] = 0;
+        assert_eq!(vm.decode_window_title_bytes(0x5100).unwrap(), "いつか、届く、あの空に。");
+
+        // 7. UserB0:26 (SetEditText) & UserB0:27 (GetEditText) preserve GBK save comments
+        //    including bytes >= 0xEF41 (e.g. "忘记" 0xCDFC 0xBCC7) and 0xEC/0xBF ("天空").
+        let comment = "\u{3000}但是，我本来并不应该忘记这片天空。";
+        let comment_gbk = encoding_rs::GBK.encode(comment).0.into_owned();
+        vm.memory[0x5200..0x5200 + comment_gbk.len()].copy_from_slice(&comment_gbk);
+        vm.memory[0x5200 + comment_gbk.len()] = 0;
+        vm.stack = vec![Value::Ptr(0x5200)];
+        vm.normalize_user_string_args(0xb0, 0x26).unwrap();
+        assert_eq!(vm.stack, vec![Value::Str(comment.to_owned())]);
+        let written = vm
+            .write_c_string_display_bounded(0x5300, comment, 255)
+            .unwrap();
+        assert_eq!(written, comment_gbk.len());
+        assert_eq!(vm.read_c_string_bytes(0x5300).unwrap(), comment_gbk);
     }
 }
 

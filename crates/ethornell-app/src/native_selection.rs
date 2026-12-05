@@ -89,7 +89,7 @@ impl RuntimeTraceApi {
             } => {
                 if overlays.is_some() {
                     for [bitmap, _, _] in overlays.as_ref().unwrap() {
-                        if *bitmap != -1 && self.graph_bitmap_image(*bitmap).is_none() {
+                        if *bitmap != -1 && !self.has_graph_bitmap_image(*bitmap) {
                             return Err(error("selection bracket bitmap does not exist"));
                         }
                     }
@@ -721,7 +721,7 @@ impl RuntimeTraceApi {
             if state.current >= 0 {
                 let r = records[state.current as usize];
                 // 43AE20 clears/redraws only when the old highlight resolves.
-                if self.graph_bitmap_image(r[3]).is_some() {
+                if self.has_graph_bitmap_image(r[3]) {
                     if let Some(surface) = self.graph_surfaces.get(&window) {
                         let (x, y) = (surface.valid_left + r[0], surface.valid_top + r[1]);
                         let _ = self.composite_graph_bitmap(window, r[3], x, y, 0x40, 1);
@@ -731,7 +731,7 @@ impl RuntimeTraceApi {
             }
             if selected >= 0 {
                 let r = records[selected as usize];
-                if self.graph_bitmap_image(r[3]).is_some() {
+                if self.has_graph_bitmap_image(r[3]) {
                     if let Some(surface) = self.graph_surfaces.get(&window) {
                         let (x, y) = (surface.valid_left + r[0], surface.valid_top + r[1]);
                         let _ = self.composite_graph_bitmap(window, r[2], x, y, 0x40, 1);
@@ -831,12 +831,7 @@ impl RuntimeTraceApi {
 fn selection_text_width(text: &str, glyph: i32) -> i32 {
     text.chars()
         .map(|ch| {
-            if encoding_rs::SHIFT_JIS
-                .encode(ch.encode_utf8(&mut [0; 4]))
-                .0
-                .len()
-                > 1
-            {
+            if !(ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch)) {
                 glyph
             } else {
                 glyph / 2

@@ -1460,7 +1460,7 @@ mod tests {
 
     #[test]
     fn names_every_opcode_registered_by_the_native_interpreter() {
-        assert_eq!(NATIVE_REGISTERED_OPCODES.len(), 136);
+        assert_eq!(NATIVE_REGISTERED_OPCODES.len(), 161);
         assert!(
             NATIVE_REGISTERED_OPCODES
                 .iter()

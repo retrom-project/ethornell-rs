@@ -4,9 +4,9 @@ use super::*;
 use ethornell_vm::GraphApi;
 #[derive(Debug, Clone)]
 pub(crate) struct EffectorRaster {
-    bindings: Vec<(i32, u64)>,
-    transform: [i32; 5],
-    waves: Vec<i16>,
+    pub(super) bindings: Vec<(i32, u64)>,
+    pub(super) transform: [i32; 5],
+    pub(super) waves: Vec<i16>,
     feedback: DecodedImage,
 }
 
@@ -325,21 +325,54 @@ impl RuntimeTraceApi {
             )?,
             3 => effector_affine(source, raster.transform, filter.unwrap_or(p[5]) != 0),
             4 => {
-                let mut image = source.clone();
                 let df = self
                     .bitmap_formats
                     .get(&NATIVE_SCREEN_BITMAP)
                     .copied()
                     .unwrap_or(1);
+                let param = 256 - alpha;
+                if df == 1 {
+                    let fb = &mut self.native_effector_rasters.get_mut(&object)?.feedback;
+                    if fb.width == source.width && fb.height == source.height {
+                        if (1..=255).contains(&param) {
+                            let weight = param >> 1;
+                            for (fpx, spx) in fb
+                                .rgba
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(source.rgba.as_chunks::<4>().0)
+                            {
+                                for lane in 0..3 {
+                                    let delta = (i32::from(spx[lane]) - i32::from(fpx[lane])) * weight;
+                                    let delta = i32::from(delta as i16) >> 7;
+                                    fpx[lane] = (i32::from(fpx[lane]) + delta).clamp(0, 255) as u8;
+                                }
+                                fpx[3] = 255;
+                            }
+                        } else if param != 0 {
+                            fb.rgba.copy_from_slice(&source.rgba);
+                            for fpx in fb.rgba.as_chunks_mut::<4>().0 {
+                                fpx[3] = 255;
+                            }
+                        } else {
+                            for fpx in fb.rgba.as_chunks_mut::<4>().0 {
+                                fpx[3] = 255;
+                            }
+                        }
+                        return Some(fb.clone());
+                    }
+                }
+                let mut image = source.clone();
                 crate::bitmap_blend::blit_mode(
                     &mut image,
                     df,
-                    &raster.feedback,
+                    &self.native_effector_rasters.get(&object)?.feedback,
                     df,
                     0,
                     0,
                     1,
-                    256 - alpha,
+                    param,
                 );
                 self.native_effector_rasters.get_mut(&object)?.feedback = image.clone();
                 image
@@ -577,11 +610,15 @@ fn modern_blur_pass(source: &DecodedImage, alpha: i32, vertical: bool, clamp: bo
     let row_bytes = w * 4;
     let mut output = crate::native_map_filter::blank(source.width, source.height);
     let max_workers = {
+        #[cfg(target_arch = "wasm32")]
+        {
+            1usize
+        }
         #[cfg(target_os = "vita")]
         {
             3usize
         }
-        #[cfg(not(target_os = "vita"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "vita")))]
         {
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -780,13 +817,20 @@ pub(super) fn native_inverse_affine(
             }
         }
     };
-    let threads = if out_w * out_h >= 65_536 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(out_h)
-    } else {
-        1
+    let threads = {
+        #[cfg(target_arch = "wasm32")]
+        {
+            1usize
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if out_w * out_h >= 65_536 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(out_h)
+        } else {
+            1
+        }
     };
     if threads <= 1 {
         render_rows(0, &mut out.rgba);

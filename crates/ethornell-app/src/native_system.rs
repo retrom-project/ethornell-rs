@@ -39,6 +39,31 @@ impl RuntimeTraceApi {
         self.disk_file_exists(path)
     }
 
+    /// Whether a `Sys80:E1` (`RestartWithCommand`) command targets the current
+    /// game's own Ethornell executable (e.g. after switching UI language and
+    /// persisting `BGI.gdb`) rather than an arbitrary external OS binary.
+    pub(super) fn is_self_restart_command(&mut self, command_line: &str) -> bool {
+        let tokens = split_native_command_line(command_line);
+        let Some(first) = tokens.first() else {
+            return false;
+        };
+        let basename = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        let lower = basename.to_ascii_lowercase();
+        if lower.is_empty()
+            || lower.contains("..")
+            || lower.contains(':')
+            || !lower.ends_with(".exe")
+            || lower.contains("uninst")
+        {
+            return false;
+        }
+        lower == "bgi.exe"
+            || self.required_file_present(basename)
+            || self.cached_file_exists("", basename)
+            || file_policy::active()
+                .is_some_and(|policy| policy.metadata(basename).is_some_and(|m| m.is_file()))
+    }
+
     pub(super) fn dispatch_native_system(
         &mut self,
         call: &mut ethornell_vm::NativeCallFrame,

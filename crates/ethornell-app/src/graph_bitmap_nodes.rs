@@ -206,7 +206,6 @@ impl RuntimeTraceApi {
                 return 0;
             }
         }
-
         let mut rgba = Vec::new();
         if rgba.try_reserve_exact(pixel_count).is_err() {
             return 1;

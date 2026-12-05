@@ -111,16 +111,36 @@ pub(crate) fn archive_directory_names(
         return None;
     }
     let name = parts.iter().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-    let index = manager.archives().archives.iter().find(|index| {
-        if parts.len() == 1 {
-            index.path.file_name().is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(&name))
+    let mut merged = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut matched = false;
+    for (archive_index, index) in manager.archives().archives.iter().enumerate() {
+        if manager.is_loose_overlay_archive(archive_index) {
+            continue;
+        }
+        let matches = if parts.len() == 1 {
+            index
+                .path
+                .file_name()
+                .is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(&name))
         } else {
             index.path.strip_prefix(&manager.archives().root).is_ok_and(|relative| {
-                relative.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(&name)
+                relative
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case(&name)
             })
+        };
+        if matches {
+            matched = true;
+            for entry in &index.entries {
+                if seen.insert(entry.name.to_ascii_lowercase()) {
+                    merged.push(entry.name.clone());
+                }
+            }
         }
-    })?;
-    Some(index.entries.iter().map(|entry| entry.name.clone()).collect())
+    }
+    matched.then_some(merged)
 }
 
 pub(crate) fn script_game_root(native_root: &Path) -> String {
@@ -430,7 +450,7 @@ pub(crate) fn read_runtime_bytes(
         }
         // Native file reads share the user-data aliases used by writes,
         // existence and size queries. Original installed saves stay separate.
-        let file = super::file_policy::user_data_alias(&scoped_name(archive, file)?);
+        let file = policy.resolve_user_alias(&scoped_name(archive, file)?);
         let file = file.as_str();
         match policy.read_loose(file) {
             Ok(bytes) => return Some(bytes),
@@ -466,6 +486,114 @@ pub(crate) fn read_runtime_bytes(
     manager.read_by_entry_decoded(&entry).ok()
 }
 
+fn read_archive_entry_range(
+    manager: &ResourceManager,
+    entry: &ethornell_archive::ResourceEntry,
+    offset: usize,
+    length: usize,
+    max_size: Option<usize>,
+) -> Option<(Vec<u8>, usize)> {
+    if let Some(limit) = max_size
+        && (entry.packed_size > limit as u64
+            || entry.unpacked_size.unwrap_or(0) > limit as u64)
+    {
+        return None;
+    }
+    let packed = usize::try_from(entry.packed_size).ok()?;
+    if length < packed {
+        if offset == 0 && length <= 65_536 {
+            let mut prefix = manager
+                .read_by_entry_raw_prefix(entry, length.max(32))
+                .ok()?;
+            if !prefix.starts_with(b"DSC FORMAT 1.00") && !prefix.starts_with(b"BSE 1.") {
+                prefix.truncate(length.min(packed));
+                return Some((prefix, packed));
+            }
+        } else {
+            let prefix = manager.read_by_entry_raw_prefix(entry, 32).ok()?;
+            if !prefix.starts_with(b"DSC FORMAT 1.00") && !prefix.starts_with(b"BSE 1.") {
+                let slice = manager
+                    .read_by_entry_raw_range(entry, offset as u64, length)
+                    .ok()?;
+                return Some((slice, packed));
+            }
+        }
+    }
+    let bytes = manager.read_by_entry_decoded(entry).ok()?;
+    if max_size.is_some_and(|limit| bytes.len() > limit) {
+        return None;
+    }
+    let total = bytes.len();
+    let slice = if offset >= total || length == 0 {
+        Vec::new()
+    } else {
+        bytes[offset..offset.saturating_add(length).min(total)].to_vec()
+    };
+    Some((slice, total))
+}
+
+pub(crate) fn read_runtime_bytes_range(
+    manager: &ResourceManager,
+    archive: &str,
+    file: &str,
+    offset: usize,
+    length: usize,
+) -> Option<(Vec<u8>, usize)> {
+    let slice_full = |bytes: Vec<u8>| -> (Vec<u8>, usize) {
+        let total = bytes.len();
+        if offset >= total || length == 0 {
+            (Vec::new(), total)
+        } else {
+            (
+                bytes[offset..offset.saturating_add(length).min(total)].to_vec(),
+                total,
+            )
+        }
+    };
+    if let Some(policy) = super::file_policy::active() {
+        if !authorized_archive_arg(archive) {
+            return None;
+        }
+        if named_archive(archive) {
+            let entry = find_runtime_resource(manager, archive, file)?;
+            return read_archive_entry_range(manager, &entry, offset, length, None);
+        }
+        let scoped = policy.resolve_user_alias(&scoped_name(archive, file)?);
+        let scoped_str = scoped.as_str();
+        match policy.read_loose(scoped_str) {
+            Ok(bytes) => return Some(slice_full(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        if scoped_str.replace('\\', "/").starts_with("bgi-user/")
+            || scoped_str.replace('\\', "/").starts_with("bgi-resource/")
+        {
+            return None;
+        }
+        if let Some(container) = authorized_container_name(manager, scoped_str) {
+            return policy
+                .read_resource(&container, 256 * 1024 * 1024)
+                .ok()
+                .map(slice_full);
+        }
+        let entry = find_runtime_resource(manager, archive, scoped_str)?;
+        return read_archive_entry_range(
+            manager,
+            &entry,
+            offset,
+            length,
+            Some(256 * 1024 * 1024),
+        );
+    }
+    if let Some(path) = find_runtime_file(manager, archive, file)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        return Some(slice_full(bytes));
+    }
+    let entry = find_runtime_resource(manager, archive, file)?;
+    read_archive_entry_range(manager, &entry, offset, length, None)
+}
+
 /// Open a movie resource for playback. Uncompressed MP4 containers are backed
 /// directly by an authorized archive slice or open file descriptor so large
 /// videos are streamed on demand instead of copied whole into heap RAM.
@@ -493,9 +621,20 @@ pub(crate) fn read_runtime_movie_bytes(
                     .map(super::MovieBytes::from_vec);
             }
             // Fall through to policy-authorized read for loose/aliased files,
-            // trying streaming archive slice when no loose file matches.
-            let scoped = super::file_policy::user_data_alias(&scoped_name(archive, file)?);
+            // trying streaming archive slice when an overlay entry or base archive matches.
+            let scoped = policy.resolve_user_alias(&scoped_name(archive, file)?);
             let scoped_str = scoped.as_str();
+            if !scoped_str.replace('\\', "/").starts_with("bgi-user/")
+                && !scoped_str.replace('\\', "/").starts_with("bgi-resource/")
+                && let Some(entry) = find_runtime_resource(manager, archive, scoped_str)
+                && manager.is_overlay_entry(&entry)
+                && let Ok(Some(slice)) = manager.open_raw_slice_by_entry(&entry)
+            {
+                let movie = super::MovieBytes::ArchiveSlice(slice);
+                if movie.probe_mp4() {
+                    return Some(movie);
+                }
+            }
             match policy.read_loose(scoped_str) {
                 Ok(bytes) => return Some(super::MovieBytes::from_vec(bytes)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
