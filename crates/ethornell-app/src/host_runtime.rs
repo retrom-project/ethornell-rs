@@ -1481,6 +1481,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn hosted_runtime_exposes_hd_virtual_desktop_to_sys81_0e() {
         let (root, mut host) = minimal_host("virtual-desktop");
         let (w, h) = ethornell_vm::SysApi::desktop_display_size(&mut host.runtime.api);
