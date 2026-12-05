@@ -908,14 +908,19 @@ impl RuntimeTraceApi {
         }
 
         let mut candidate = self.native_user.text.clone();
+        let mut byte_len: usize = candidate
+            .chars()
+            .map(|c| if c.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&c) { 1 } else { 2 })
+            .sum();
         for ch in text.chars().filter(|ch| !ch.is_control()) {
             if candidate.chars().count() >= edit.max_chars {
                 break;
             }
-            let next = format!("{candidate}{ch}");
-            if encoding_rs::SHIFT_JIS.encode(&next).0.len() > MAX_EDIT_TEXT_BYTES {
+            let ch_len = if ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch) { 1 } else { 2 };
+            if byte_len + ch_len > MAX_EDIT_TEXT_BYTES {
                 break;
             }
+            byte_len += ch_len;
             candidate.push(ch);
         }
         self.native_user.text = candidate;
@@ -1490,10 +1495,12 @@ impl RuntimeTraceApi {
             // VM owns the destination pointer write.
             0x27 => {
                 let _destination = stack.pop();
-                let bytes = encoding_rs::SHIFT_JIS
-                    .encode(&self.native_user.text)
-                    .0
-                    .len();
+                let bytes: usize = self
+                    .native_user
+                    .text
+                    .chars()
+                    .map(|ch| if ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch) { 1 } else { 2 })
+                    .sum();
                 ethornell_vm::Value::Int(bytes.min(MAX_EDIT_TEXT_BYTES) as i32)
             }
             0x28 => {
@@ -1729,15 +1736,18 @@ impl RuntimeTraceApi {
 }
 
 fn truncate_shift_jis(text: &str, max_bytes: usize) -> String {
-    if encoding_rs::SHIFT_JIS.encode(text).0.len() <= max_bytes {
-        return text.to_string();
-    }
+    let mut bytes = 0usize;
     let mut output = String::new();
     for ch in text.chars() {
-        let candidate = format!("{output}{ch}");
-        if encoding_rs::SHIFT_JIS.encode(&candidate).0.len() > max_bytes {
+        let width = if ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+            1
+        } else {
+            2
+        };
+        if bytes + width > max_bytes {
             break;
         }
+        bytes += width;
         output.push(ch);
     }
     output

@@ -128,6 +128,10 @@ pub(super) fn encode_text<'a>(text: &'a str, encoding: &'static Encoding) -> Cow
     Cow::Owned(output)
 }
 
+pub(super) fn encode_cp932(text: &str) -> Vec<u8> {
+    encode_text(text, SHIFT_JIS).into_owned()
+}
+
 /// 4F4640 encodes the original unsigned delimiter, including the older
 /// five/six-byte UTF-8 forms. Rust char rejects those native input values.
 pub(super) fn encode_utf8_codepoint(value: u32) -> Vec<u8> {
@@ -149,14 +153,24 @@ pub(super) fn encode_utf8_codepoint(value: u32) -> Vec<u8> {
 
 fn utf8_character(bytes: &[u8]) -> VmResult<(u32, usize)> {
     let first = bytes.first().copied().unwrap_or(0);
-    if first < 0x80 { return Ok((u32::from(first), 1)); }
+    if first < 0x80 {
+        return Ok((u32::from(first), 1));
+    }
     let width = first.leading_ones() as usize;
-    if !(2..=6).contains(&width) || bytes.get(1..width)
-        .is_none_or(|tail| tail.iter().any(|b| b & 0xc0 != 0x80)) {
-        return Err(VmError::Runtime("invalid native UTF-8 character".into()));
+    // Native 49FF50 never raises a VM error on truncated or mixed-encoding
+    // bytes after encoding_kind's bounded 3/6-character prefix probe. Consume
+    // one raw byte on malformed sequences so scans stay bounded and progress.
+    if !(2..=6).contains(&width)
+        || bytes
+            .get(1..width)
+            .is_none_or(|tail| tail.iter().any(|b| b & 0xc0 != 0x80))
+    {
+        return Ok((u32::from(first), 1));
     }
     let mut value = u32::from(first & ((1 << (7 - width)) - 1));
-    for &byte in &bytes[1..width] { value = (value << 6) | u32::from(byte & 0x3f); }
+    for &byte in &bytes[1..width] {
+        value = (value << 6) | u32::from(byte & 0x3f);
+    }
     Ok((value, width))
 }
 
@@ -179,11 +193,15 @@ pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<
         CharacterEncoding::Ascii => Ok((1, u32::from(first), false)),
         CharacterEncoding::Legacy(encoding) => {
             let double = is_legacy_lead(first, encoding)
-                && (encoding != GBK || bytes.get(1).is_some_and(|&trail| {
-                    (0x40..=0xfe).contains(&trail) && trail != 0x7f
-                }));
-            let value = if double { (u32::from(first) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0)) }
-                else { u32::from(first) };
+                && (encoding != GBK
+                    || bytes
+                        .get(1)
+                        .is_some_and(|&trail| (0x40..=0xfe).contains(&trail) && trail != 0x7f));
+            let value = if double {
+                (u32::from(first) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0))
+            } else {
+                u32::from(first)
+            };
             Ok((if double { 2 } else { 1 }, value, double))
         }
     }
@@ -200,7 +218,9 @@ pub(super) fn is_legacy_lead(byte: u8, encoding: &'static Encoding) -> bool {
 
 pub(super) fn character_delimiter(bytes: &[u8], value: u32, kind: CharacterEncoding) -> bool {
     match kind {
-        CharacterEncoding::Legacy(encoding) if encoding == SHIFT_JIS => is_sjis_delimiter(value as u16),
+        CharacterEncoding::Legacy(encoding) if encoding == SHIFT_JIS => {
+            is_sjis_delimiter(value as u16)
+        }
         CharacterEncoding::Legacy(encoding) => encoding
             .decode_without_bom_handling(bytes)
             .0
@@ -279,10 +299,16 @@ impl Vm {
         }
         let legacy_conversion = group == 0x81 && id == 0x21
             && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern);
-        if !legacy_conversion && !matches!(
-            self.native_abi_profile,
-            NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
-        ) {
+        let native_ext_dispatch = group == 0x80
+            && matches!(id, 0xec..=0xee)
+            && self.native_abi_extensions.sys80_ec;
+        if !legacy_conversion
+            && !native_ext_dispatch
+            && !matches!(
+                self.native_abi_profile,
+                NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
+            )
+        {
             return Ok(None);
         }
         let modern = self.native_abi_profile == NativeAbiProfile::ModernFused;
@@ -290,7 +316,7 @@ impl Vm {
         Ok(Some(match (group, id) {
             (0x80, 0xec..=0xee) => self.execute_native_extension(api,id)?,
             (0x81, 0xb8|0xb9) => Value::Int(self.search_native_records(id == 0xb9)?),
-            (0x81, 0x34) if modern => {
+            (0x81, 0x34) if modern || self.native_abi_extensions.sys81_34 => {
                 // EC050 -> DCProcExamineHealthOfFile. The null archive is 9;
                 // an absent file is 1, before installing the native procedure.
                 let file=self.pop_string_lossy()?;
@@ -443,9 +469,14 @@ impl Vm {
                 // 494E20 -> 49ECC0 / 1400EC6B0 -> F7D30 explicitly converts legacy text to UTF-8.
                 let source = self.pop_guest_string()?;
                 let output = self.pop_ptr()?;
-                let text = source.encoding.unwrap_or(self.system_encoding())
-                    .decode_without_bom_handling(&source.bytes).0;
-                self.write_version_utf8(output, &text)?;
+                let text = source
+                    .encoding
+                    .unwrap_or(self.system_encoding())
+                    .decode_without_bom_handling(&source.bytes)
+                    .0;
+                if output != 0 {
+                    self.write_version_utf8(output, &text)?;
+                }
                 Value::None
             }
             (0x81, 0x27) => {
@@ -542,6 +573,16 @@ mod tests {
         }
         fn secure_random_u32(&mut self) -> VmResult<u32> {
             Ok(0x8000_0001)
+        }
+    }
+    impl GraphApi for Host {
+        fn call_graph(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+            unreachable!()
+        }
+    }
+    impl SoundApi for Host {
+        fn call_sound(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+            unreachable!()
         }
     }
     fn call(vm: &mut Vm, id: u16, args: Vec<Value>) -> Value {
@@ -737,6 +778,117 @@ mod tests {
             ),
             Value::Int(0)
         );
+    }
+
+    #[test]
+    fn truncated_or_mixed_utf8_bytes_do_not_fault_string_scans() {
+        // Three valid UTF-8 chars make encoding_kind(..., 3) return 1 (UTF-8),
+        // followed by a truncated 3-byte sequence (0xe4, 0xb8) or raw CP932 byte.
+        let mut mixed = "一二三".as_bytes().to_vec();
+        mixed.extend_from_slice(&[0xe4, 0xb8]);
+        assert_eq!(encoding_kind(&mixed, 3), 1);
+        assert_eq!(character_info(&[0xe4, 0xb8], CharacterEncoding::Utf8).unwrap(), (1, 0xe4, true));
+        assert_eq!(character_info(&[0xff], CharacterEncoding::Utf8).unwrap(), (1, 0xff, true));
+        assert_eq!(find_native_string(&mixed, "二".as_bytes(), CharacterEncoding::Utf8).unwrap(), Some(3));
+        assert_eq!(find_native_string(&mixed, b"missing", CharacterEncoding::Utf8).unwrap(), None);
+        let (replaced, count) = replace_native_string(&mixed, "二".as_bytes(), "四".as_bytes(), CharacterEncoding::Utf8).unwrap();
+        assert_eq!(count, 1);
+        assert!(replaced.starts_with("一四三".as_bytes()));
+    }
+
+    #[test]
+    fn abi_extensions_enable_four_output_6c_and_wide_69_on_anipani() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Anipani);
+        let ext = NativeAbiExtensions {
+            bp6c_pushes_width: true,
+            bp69_wide_compare: true,
+            sys81_01: true,
+            graph91_04: true,
+            graph92_94: true,
+            graph92_95: true,
+            user_b0_c8: true,
+            ..NativeAbiExtensions::default()
+        };
+        vm.set_native_abi_extensions(ext);
+        assert_eq!(vm.effective_arg_count(0x81, 0x01), Some(0));
+        assert_eq!(vm.effective_output_count(0x81, 0x01), 1);
+        assert_eq!(vm.effective_arg_count(0x91, 0x04), Some(6));
+        assert!(vm.effective_procedure(0x91, 0x04));
+        assert_eq!(vm.effective_arg_count(0xb0, 0xc8), Some(2));
+        assert_eq!(vm.effective_output_count(0xb0, 0xc8), 0);
+
+        // BP 0x6C on a 3-byte UTF-8 character pushes width=3 before code, double, delimiter.
+        let utf8_char = "中\0".as_bytes();
+        for (i, &b) in utf8_char.iter().enumerate() {
+            vm.write_int(256 + i as u32, 0, u32::from(b)).unwrap();
+        }
+        let prog6c = ethornell_script::parse_bp_program(Some("6c".into()), &[0x6c, 0x17]);
+        vm.start(&prog6c);
+        vm.stack = vec![Value::Ptr(256)];
+        vm.run_loaded(&mut Host, &VmRunOptions::default());
+        assert_eq!(vm.stack, vec![Value::Int(3), Value::Int('中' as i32), Value::Int(1), Value::Int(0)]);
+
+        // BP 0x69 compares CP932 bytes against UTF-8 bytes as equal Unicode strings.
+        let sjis = encoding_rs::SHIFT_JIS.encode("日本").0.into_owned();
+        let utf8 = "日本".as_bytes();
+        for (i, &b) in sjis.iter().chain([0].iter()).enumerate() {
+            vm.write_int(300 + i as u32, 0, u32::from(b)).unwrap();
+        }
+        for (i, &b) in utf8.iter().chain([0].iter()).enumerate() {
+            vm.write_int(320 + i as u32, 0, u32::from(b)).unwrap();
+        }
+        let prog69 = ethornell_script::parse_bp_program(Some("69".into()), &[0x69, 0x17]);
+        vm.start(&prog69);
+        vm.stack = vec![Value::Ptr(300), Value::Ptr(320)];
+        vm.run_loaded(&mut Host, &VmRunOptions::default());
+        assert_eq!(vm.stack, vec![Value::Int(1)]);
+    }
+
+    #[test]
+    fn sys80_ec_extension_dispatches_on_tayutama_and_falls_back_cleanly() {
+        struct DllPresentHost;
+        impl SysApi for DllPresentHost {
+            fn call_sys(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                Ok(Value::None)
+            }
+            fn path_exists(&mut self, path: &str) -> bool {
+                path.eq_ignore_ascii_case("OnlineStorageManager.dll")
+            }
+        }
+        impl crate::GraphApi for DllPresentHost {
+            fn call_graph(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+        impl crate::SoundApi for DllPresentHost {
+            fn call_sound(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Tayutama);
+        vm.set_native_abi_extensions(NativeAbiExtensions {
+            sys80_ec: true,
+            ..NativeAbiExtensions::default()
+        });
+        assert_eq!(vm.effective_arg_count(0x80, 0xec), Some(2));
+        assert_eq!(vm.effective_output_count(0x80, 0xec), 1);
+        assert!(vm.effective_strict_support(NativeOpcode {
+            group: 0x80,
+            id: 0xec,
+        }));
+
+        let name = b"OnlineStorageManager.dll\0";
+        for (i, &b) in name.iter().enumerate() {
+            vm.write_int(400 + i as u32, 0, u32::from(b)).unwrap();
+        }
+        vm.stack = vec![Value::Ptr(350), Value::Ptr(400)];
+        let result = vm
+            .try_version_system(&mut DllPresentHost, 0x80, 0xec)
+            .expect("missing portable DLL implementation must not abort VM");
+        assert_eq!(result, Some(Value::Int(1)));
     }
 }
 

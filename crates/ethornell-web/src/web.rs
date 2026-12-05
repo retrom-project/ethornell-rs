@@ -1,5 +1,5 @@
-use ethornell_app::hosted_files::{self, ResourceFiles, UserStore};
 use ethornell_app::host_runtime::{HostConfig, HostRuntime};
+use ethornell_app::hosted_files::{self, ResourceFiles, UserStore};
 use ethornell_archive::ArchiveSource;
 use ethornell_core::clock::{self, WallTime};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -45,7 +45,8 @@ impl Read for JsFile {
         if count == 0 {
             return Ok(0);
         }
-        let read = js_read_at(self.id, self.position as f64, &mut out[..count]).map_err(js_error)?;
+        let read =
+            js_read_at(self.id, self.position as f64, &mut out[..count]).map_err(js_error)?;
         self.position += u64::from(read);
         Ok(read as usize)
     }
@@ -76,7 +77,10 @@ struct PickedFolder {
 
 impl ResourceFiles for PickedFolder {
     fn list(&self) -> Vec<(String, u64)> {
-        self.files.iter().map(|(path, len, _)| (path.clone(), *len)).collect()
+        self.files
+            .iter()
+            .map(|(path, len, _)| (path.clone(), *len))
+            .collect()
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn ArchiveSource>> {
@@ -85,7 +89,11 @@ impl ResourceFiles for PickedFolder {
             .iter()
             .find(|(candidate, _, _)| candidate == path)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        Ok(Box::new(JsFile { id: *id, len: *len, position: 0 }))
+        Ok(Box::new(JsFile {
+            id: *id,
+            len: *len,
+            position: 0,
+        }))
     }
 }
 
@@ -112,13 +120,18 @@ fn browser_clock() -> WallTime {
 fn install_panic_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::panic::set_hook(Box::new(|info| console_error(&format!("ethornell panic: {info}"))));
+        std::panic::set_hook(Box::new(|info| {
+            console_error(&format!("ethornell panic: {info}"))
+        }));
     });
 }
 
-/// The game text font, handed to `createRenderer`.
+/// The game text font (plus optional bundled CJK fallback), handed to `createRenderer`.
 #[wasm_bindgen]
-pub struct WebFont(ab_glyph::FontArc);
+pub struct WebFont {
+    primary: ab_glyph::FontArc,
+    fallback: Option<ab_glyph::FontArc>,
+}
 
 /// A renderer on the page's canvas, ready for `WebEngine::attach`.
 #[wasm_bindgen]
@@ -136,10 +149,17 @@ pub async fn create_renderer(
     height: u32,
     font: WebFont,
 ) -> Result<WebRenderer, JsValue> {
-    let renderer = ethornell_render::Renderer::new_web(canvas, width, height, font.0)
+    let mut renderer = ethornell_render::Renderer::new_web(canvas, width, height, font.primary)
         .await
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
-    Ok(WebRenderer { renderer, width, height })
+    if let Some(fallback) = font.fallback {
+        renderer.set_fallback_font(Some(fallback));
+    }
+    Ok(WebRenderer {
+        renderer,
+        width,
+        height,
+    })
 }
 
 /// The AudioContext's rate; call before creating the engine.
@@ -186,17 +206,56 @@ impl WebEngine {
         files: js_sys::Array,
         user_files: js_sys::Array,
         font: Vec<u8>,
-        gbk: bool,
+        text_encoding: JsValue,
         silent: bool,
+        overlay_roots: JsValue,
+        overlay_font: JsValue,
     ) -> Result<WebEngine, JsValue> {
         install_panic_hook();
         clock::install(browser_clock);
+        let parsed_encoding = if let Some(label) = text_encoding.as_string() {
+            label
+                .parse::<ethornell_app::TextEncoding>()
+                .unwrap_or(ethornell_app::TextEncoding::Auto)
+        } else if let Some(gbk) = text_encoding.as_bool() {
+            if gbk {
+                ethornell_app::TextEncoding::Gbk
+            } else {
+                ethornell_app::TextEncoding::Auto
+            }
+        } else {
+            ethornell_app::TextEncoding::Auto
+        };
+        let parsed_overlay_roots: Vec<String> = if overlay_roots.is_undefined() || overlay_roots.is_null() {
+            Vec::new()
+        } else if js_sys::Array::is_array(&overlay_roots) {
+            js_sys::Array::from(&overlay_roots)
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_string()
+                        .ok_or_else(|| JsValue::from_str("overlayRoots entries must be strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            return Err(JsValue::from_str("overlayRoots must be an array of strings"));
+        };
+        let parsed_overlay_font: Option<Vec<u8>> = if overlay_font.is_undefined() || overlay_font.is_null() {
+            None
+        } else {
+            let bytes = js_sys::Uint8Array::new(&overlay_font).to_vec();
+            (!bytes.is_empty()).then_some(bytes)
+        };
         let files = files
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
                 let entry = js_sys::Array::from(&entry);
-                Some((entry.get(0).as_string()?, entry.get(1).as_f64()? as u64, index as u32))
+                Some((
+                    entry.get(0).as_string()?,
+                    entry.get(1).as_f64()? as u64,
+                    index as u32,
+                ))
             })
             .collect();
         let user_files = user_files
@@ -207,25 +266,50 @@ impl WebEngine {
                 Some((entry.get(0).as_string()?, bytes))
             })
             .collect();
-        hosted_files::install(Arc::new(PickedFolder { files }), Arc::new(PageStorage), user_files);
+        hosted_files::install(
+            Arc::new(PickedFolder { files }),
+            Arc::new(PageStorage),
+            user_files,
+        );
         let host = HostRuntime::create(HostConfig {
             resource_root: "/game".into(),
             user_root: "/user".into(),
             font_path: None,
             font_data: Some(font),
+            overlay_font_data: parsed_overlay_font,
+            overlay_roots: parsed_overlay_roots,
             font_face_index: 0,
-            gbk,
+            gbk: parsed_encoding == ethornell_app::TextEncoding::Gbk,
+            text_encoding: Some(parsed_encoding),
             backend: 0,
             strict: false,
             trace: false,
             silent,
         })
         .map_err(message)?;
-        Ok(Self { host, generation: 0 })
+        Ok(Self {
+            host,
+            generation: 0,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.host.screen_dimensions().0
+    }
+
+    pub fn height(&self) -> u32 {
+        self.host.screen_dimensions().1
+    }
+
+    pub fn frames(&self) -> f64 {
+        self.host.engine_frames() as f64
     }
 
     pub fn font(&self) -> WebFont {
-        WebFont(self.host.font())
+        WebFont {
+            primary: self.host.font(),
+            fallback: self.host.fallback_font(),
+        }
     }
 
     /// Draws on `renderer` from now on (replacing any previous canvas).
@@ -234,19 +318,28 @@ impl WebEngine {
         let generation = self.generation;
         self.host
             .scope(|host| {
-                host.attach_renderer(renderer.renderer, renderer.width, renderer.height, generation)
+                host.attach_renderer(
+                    renderer.renderer,
+                    renderer.width,
+                    renderer.height,
+                    generation,
+                )
             })
             .map_err(message)
     }
 
     /// The canvas backing store is now `width` x `height` pixels.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), JsValue> {
-        self.host.scope(|host| host.resize_surface(width, height)).map_err(message)
+        self.host
+            .scope(|host| host.resize_surface(width, height))
+            .map_err(message)
     }
 
     pub fn detach(&mut self) -> Result<(), JsValue> {
         let generation = self.generation;
-        self.host.scope(|host| host.detach_surface(generation)).map_err(message)
+        self.host
+            .scope(|host| host.detach_surface(generation))
+            .map_err(message)
     }
 
     /// `now_ms`: a monotonic clock (`performance.now()`).
@@ -256,8 +349,17 @@ impl WebEngine {
     }
 
     /// The mobile ABI's input kinds; `x`/`y` in canvas pixels.
-    pub fn input(&mut self, kind: u32, x: f32, y: f32, code: i32, value: f32) -> Result<(), JsValue> {
-        self.host.scope(|host| host.input(kind, x, y, code, value)).map_err(message)
+    pub fn input(
+        &mut self,
+        kind: u32,
+        x: f32,
+        y: f32,
+        code: i32,
+        value: f32,
+    ) -> Result<(), JsValue> {
+        self.host
+            .scope(|host| host.input(kind, x, y, code, value))
+            .map_err(message)
     }
 
     /// Bit 0: page hidden; bit 1: a dialog is open.
@@ -267,7 +369,9 @@ impl WebEngine {
 
     #[wasm_bindgen(js_name = requestClose)]
     pub fn request_close(&mut self) -> Result<(), JsValue> {
-        self.host.scope(|host| host.request_close()).map_err(message)
+        self.host
+            .scope(|host| host.request_close())
+            .map_err(message)
     }
 
     #[wasm_bindgen(js_name = pollEvent)]
@@ -293,11 +397,15 @@ impl WebEngine {
 
     #[wasm_bindgen(js_name = completeRequest)]
     pub fn complete_request(&mut self, id: f64, result: i32) -> Result<(), JsValue> {
-        self.host.scope(|host| host.complete_request(id as u64, result)).map_err(message)
+        self.host
+            .scope(|host| host.complete_request(id as u64, result))
+            .map_err(message)
     }
 
     #[wasm_bindgen(js_name = completeDialog)]
     pub fn complete_dialog(&mut self, id: f64, response: &str) -> Result<(), JsValue> {
-        self.host.scope(|host| host.complete_dialog(id as u64, response)).map_err(message)
+        self.host
+            .scope(|host| host.complete_dialog(id as u64, response))
+            .map_err(message)
     }
 }

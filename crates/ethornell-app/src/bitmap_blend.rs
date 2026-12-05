@@ -70,17 +70,18 @@ fn for_each_pixel(
     let Some(c) = clip(destination, source, x, y) else {
         return;
     };
+    let row_bytes = c.width * 4;
+    let src_stride = source.width as usize * 4;
+    let dst_stride = destination.width as usize * 4;
     for row in 0..c.height {
-        let s_base = ((c.src_y + row) * source.width as usize + c.src_x) * 4;
-        let d_base = ((c.dst_y + row) * destination.width as usize + c.dst_x) * 4;
-        for col in 0..c.width {
-            let s: [u8; 4] = source.rgba[s_base + col * 4..s_base + col * 4 + 4]
-                .try_into()
-                .unwrap();
-            let d: &mut [u8; 4] = (&mut destination.rgba[d_base + col * 4..d_base + col * 4 + 4])
-                .try_into()
-                .unwrap();
-            kernel(&s, d);
+        let s_base = (c.src_y + row) * src_stride + c.src_x * 4;
+        let d_base = (c.dst_y + row) * dst_stride + c.dst_x * 4;
+        let s_chunks = source.rgba[s_base..s_base + row_bytes].as_chunks::<4>().0;
+        let d_chunks = destination.rgba[d_base..d_base + row_bytes]
+            .as_chunks_mut::<4>()
+            .0;
+        for (s, d) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+            kernel(s, d);
         }
     }
 }
@@ -98,18 +99,28 @@ fn for_each_pair(
     let Some(c) = clip(destination, source, x, y) else {
         return;
     };
+    let pair_bytes = (c.width & !1) * 4;
+    let src_stride = source.width as usize * 4;
+    let dst_stride = destination.width as usize * 4;
     for row in 0..c.height {
-        let s_base = ((c.src_y + row) * source.width as usize + c.src_x) * 4;
-        let d_base = ((c.dst_y + row) * destination.width as usize + c.dst_x) * 4;
-        for col in (0..c.width & !1).step_by(2) {
-            let at = |base: usize| base + col * 4..base + col * 4 + 8;
-            let s: [u8; 8] = source.rgba[at(s_base)].try_into().unwrap();
-            pair(&s, (&mut destination.rgba[at(d_base)]).try_into().unwrap());
+        let s_base = (c.src_y + row) * src_stride + c.src_x * 4;
+        let d_base = (c.dst_y + row) * dst_stride + c.dst_x * 4;
+        let s_pairs = source.rgba[s_base..s_base + pair_bytes].as_chunks::<8>().0;
+        let d_pairs = destination.rgba[d_base..d_base + pair_bytes]
+            .as_chunks_mut::<8>()
+            .0;
+        for (s, d) in s_pairs.iter().zip(d_pairs.iter_mut()) {
+            pair(s, d);
         }
         if c.width & 1 != 0 {
-            let at = |base: usize| base + (c.width - 1) * 4..base + c.width * 4;
-            let s: [u8; 4] = source.rgba[at(s_base)].try_into().unwrap();
-            tail(&s, (&mut destination.rgba[at(d_base)]).try_into().unwrap());
+            let s_tail: &[u8; 4] = (&source.rgba[s_base + pair_bytes..s_base + pair_bytes + 4])
+                .try_into()
+                .unwrap();
+            let d_tail: &mut [u8; 4] = (&mut destination.rgba
+                [d_base + pair_bytes..d_base + pair_bytes + 4])
+                .try_into()
+                .unwrap();
+            tail(s_tail, d_tail);
         }
     }
 }

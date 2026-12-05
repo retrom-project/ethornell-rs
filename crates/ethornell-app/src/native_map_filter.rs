@@ -388,6 +388,7 @@ impl RuntimeTraceApi {
             && self.native_effector_rasters.is_empty()
             && self.native_landscapes.is_empty()
         {
+            self.native_filter_base = None;
             return;
         }
         let mut items = self.graph_output_draw_items();
@@ -400,7 +401,10 @@ impl RuntimeTraceApi {
                     || self.native_effector_rasters.contains_key(&object)
             }) || item.key.starts_with("runtime:landscape:")
         };
-        let Some(last_effect) = items.iter().rposition(is_effect) else { return; };
+        let Some(last_effect) = items.iter().rposition(is_effect) else {
+            self.native_filter_base = None;
+            return;
+        };
         let first_effect = items.iter().position(is_effect).unwrap_or(last_effect);
         items.truncate(last_effect + 1);
         let (w, h) = snapshot::runtime_frame_size(self);
@@ -759,11 +763,15 @@ fn apply_filter_to_image(
     let row_count = y_hi - y_lo;
     let total_pixels = row_count * span;
     let max_workers = {
+        #[cfg(target_arch = "wasm32")]
+        {
+            1usize
+        }
         #[cfg(target_os = "vita")]
         {
             3usize
         }
-        #[cfg(not(target_os = "vita"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "vita")))]
         {
             std::thread::available_parallelism()
                 .map(|n| n.get())

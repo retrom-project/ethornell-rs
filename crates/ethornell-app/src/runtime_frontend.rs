@@ -18,6 +18,11 @@ pub(crate) fn drive_runtime_frame(
         elapsed_ms,
         audio_elapsed_ms,
     );
+    if std::mem::take(&mut runtime.api.bootstrap_restarted)
+        && let Some(audio) = audio.as_deref_mut()
+    {
+        audio.stop_all();
+    }
     let mut requests =
         coalesce_channel_replacements(std::mem::take(&mut runtime.api.audio_requests));
     while let Some(request) = requests.pop_front() {
@@ -60,6 +65,11 @@ pub(crate) fn drive_runtime_frame_checked(
         elapsed_ms,
         audio_elapsed_ms,
     );
+    if runtime.api.bootstrap_restarted
+        && let Some(audio) = audio.as_deref_mut()
+    {
+        audio.stop_all();
+    }
     let mut requests =
         coalesce_channel_replacements(std::mem::take(&mut runtime.api.audio_requests));
     while let Some(request) = requests.pop_front() {

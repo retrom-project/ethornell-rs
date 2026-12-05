@@ -25,7 +25,27 @@ impl DcCache {
 
     /// sub_446310: refused when empty or larger than half the budget; a
     /// duplicate key is stored again rather than replaced.
-    pub(crate) fn store(&mut self, namespace: Option<&str>, name: Option<&str>, bytes: &[u8], now: u32) -> bool {
+    pub(crate) fn store(
+        &mut self,
+        namespace: Option<&str>,
+        name: Option<&str>,
+        bytes: &[u8],
+        now: u32,
+    ) -> bool {
+        let size = bytes.len() as u32;
+        if size == 0 || size > self.budget >> 1 {
+            return false;
+        }
+        self.store_owned(namespace, name, bytes.to_vec(), now)
+    }
+
+    pub(crate) fn store_owned(
+        &mut self,
+        namespace: Option<&str>,
+        name: Option<&str>,
+        bytes: Vec<u8>,
+        now: u32,
+    ) -> bool {
         let size = bytes.len() as u32;
         if size == 0 || size > self.budget >> 1 {
             return false;
@@ -35,12 +55,15 @@ impl DcCache {
             let entry = self.entries.remove(oldest);
             self.used = self.used.wrapping_sub(entry.bytes.len() as u32);
         }
-        self.entries.insert(0, Entry {
-            namespace: namespace.map(str::to_owned),
-            name: name.map(str::to_owned),
-            bytes: bytes.to_vec(),
-            time: now,
-        });
+        self.entries.insert(
+            0,
+            Entry {
+                namespace: namespace.map(str::to_owned),
+                name: name.map(str::to_owned),
+                bytes,
+                time: now,
+            },
+        );
         self.used = self.used.wrapping_add(size);
         true
     }
@@ -56,17 +79,32 @@ impl DcCache {
         best.map(|(index, _)| index)
     }
 
-    /// sub_446430: exact (case-sensitive) key match, null matching null.
-    pub(crate) fn lookup(&mut self, namespace: Option<&str>, name: Option<&str>, now: u32) -> Option<Vec<u8>> {
+    /// sub_446430: exact (case-sensitive) key match, null matching null,
+    /// without cloning the cached payload.
+    pub(crate) fn touch(
+        &mut self,
+        namespace: Option<&str>,
+        name: Option<&str>,
+        now: u32,
+    ) -> Option<&[u8]> {
         let index = self
             .entries
             .iter()
             .position(|entry| entry.namespace.as_deref() == namespace && entry.name.as_deref() == name)?;
         let mut entry = self.entries.remove(index);
         entry.time = now;
-        let bytes = entry.bytes.clone();
         self.entries.insert(0, entry);
-        Some(bytes)
+        Some(self.entries[0].bytes.as_slice())
+    }
+
+    /// sub_446430: exact (case-sensitive) key match, null matching null.
+    pub(crate) fn lookup(
+        &mut self,
+        namespace: Option<&str>,
+        name: Option<&str>,
+        now: u32,
+    ) -> Option<Vec<u8>> {
+        self.touch(namespace, name, now).map(<[u8]>::to_vec)
     }
 }
 

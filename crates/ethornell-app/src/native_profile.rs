@@ -2,6 +2,9 @@
 //! Allocation sizes, SE bank bounds and BP pointer tags are independent.
 use super::*;
 
+#[path = "native_glyph_bridge.rs"]
+mod glyph_bridge;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Capabilities {
     version: NativeVersion,
@@ -11,7 +14,9 @@ struct Capabilities {
     modern_tags: bool,
     fused_bp: bool,
     legacy_graph_extensions: bool,
+    unicode_glyph_bridge: bool,
     legacy_utf8_strings: bool,
+    abi_extensions: ethornell_vm::NativeAbiExtensions,
 }
 
 /// BGI's declared compatibility line is a baseline, not a complete native ABI.
@@ -113,9 +118,13 @@ struct Executable<'a> {
 
 impl<'a> Executable<'a> {
     fn code(&self, va: u64) -> Option<&'a [u8]> {
+        self.section_bytes(va, 0x20000000)
+    }
+
+    fn section_bytes(&self, va: u64, characteristics: u32) -> Option<&'a [u8]> {
         let rva = u32::try_from(va.checked_sub(self.base)?).ok()?;
         let section = self.pe.section_headers().iter().find(|s| {
-            s.Characteristics & 0x20000000 != 0
+            s.Characteristics & characteristics == characteristics
                 && rva >= s.VirtualAddress
                 && rva - s.VirtualAddress < s.SizeOfRawData
         })?;
@@ -219,7 +228,9 @@ impl<'a> Executable<'a> {
         }
         // Confirm the old extended Graph91 table's two actual algorithms,
         // independently of IPL/title bytes (translations can change those).
-        self.tables(&[0, 3, 6, 9, 10, 11, 12, 13, 14, 15], &[1, 2, 4, 5, 7, 8])
+        // Slot 4 (DCProcRegisterBmp) was added in BGI 1.658+ while preserving
+        // the exact same Graph91:09/0A algorithms and table layout.
+        self.tables(&[0, 3, 6, 9, 10, 11, 12, 13, 14, 15], &[1, 2, 5, 7, 8])
             .iter()
             .any(|table| {
                 let mode = self.calls(table[9]);
@@ -284,6 +295,123 @@ impl<'a> Executable<'a> {
         })
     }
 
+    fn read_group_table(&self, va: u64) -> Option<Vec<u64>> {
+        if self.width != 4 {
+            return None;
+        }
+        let rva = u32::try_from(va.checked_sub(self.base)?).ok()?;
+        let size = 256 * 4;
+        for section in self.pe.section_headers() {
+            if section.Characteristics & 0x20000000 != 0 {
+                continue;
+            }
+            if rva < section.VirtualAddress {
+                continue;
+            }
+            let offset = (rva - section.VirtualAddress) as usize;
+            let Ok(bytes) = self.pe.get_section_bytes(section) else {
+                continue;
+            };
+            let Some(table) = bytes.get(offset..offset + size) else {
+                continue;
+            };
+            let mut entries = Vec::with_capacity(256);
+            let mut valid = 0usize;
+            for chunk in table.chunks_exact(4) {
+                let ptr = u64::from(u32::from_le_bytes(chunk.try_into().unwrap()));
+                if ptr != 0 {
+                    if self.code(ptr).is_none() {
+                        return None;
+                    }
+                    valid += 1;
+                }
+                entries.push(ptr);
+            }
+            return (valid >= 3).then_some(entries);
+        }
+        None
+    }
+
+    fn group_table(&self, bp_table: &[u64], group: usize) -> Option<Vec<u64>> {
+        let handler = *bp_table.get(group)?;
+        let code = self.code(handler)?;
+        let code = &code[..code.len().min(128)];
+        for bytes in code.windows(4) {
+            let candidate = u64::from(u32::from_le_bytes(bytes.try_into().unwrap()));
+            if let Some(table) = self.read_group_table(candidate) {
+                return Some(table);
+            }
+        }
+        None
+    }
+
+    fn calls_bounded(&self, function: u64, limit: usize) -> Vec<u64> {
+        let Some(bytes) = self.code(function) else {
+            return Vec::new();
+        };
+        bytes[..bytes.len().min(limit)]
+            .windows(5)
+            .enumerate()
+            .filter_map(|(offset, bytes)| {
+                if bytes[0] != 0xe8 {
+                    return None;
+                }
+                let displacement = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                let address = function
+                    .checked_add(offset as u64 + 5)?
+                    .checked_add_signed(i64::from(displacement))?;
+                self.code(address).map(|_| address)
+            })
+            .collect()
+    }
+
+    fn detect_abi_extensions(&self, bp_table: &[u64]) -> ethornell_vm::NativeAbiExtensions {
+        let mut ext = ethornell_vm::NativeAbiExtensions::default();
+        if self.width != 4 {
+            return ext;
+        }
+        // BP 0x00 pushes one immediate int; its last call is the push_int helper.
+        // In BGI 1.653 (3 runtime outputs), BP 0x6C has 4 static push_int calls
+        // (value, double, and one per delimiter branch). Starting in 1.656,
+        // BP 0x6C also pushes consumed byte width first (5 static calls).
+        if let Some(&push_int) = self.calls_bounded(bp_table[0], 64).last() {
+            let pushes = self
+                .calls_bounded(bp_table[0x6c], 140)
+                .into_iter()
+                .filter(|&target| target == push_int)
+                .count();
+            ext.bp6c_pushes_width = pushes >= 5;
+        }
+        // BGI 1.656+ BP 0x69 converts both operands to UTF-16 and runs a 16-bit
+        // wide comparison (mov r16, [r32]; cmp r16, [r32] -> 0x66 0x8b / 0x66 0x3b).
+        if let Some(code) = self.code(bp_table[0x69]) {
+            let code = &code[..code.len().min(120)];
+            ext.bp69_wide_compare = code.windows(2).any(|w| w == [0x66, 0x8b])
+                && code.windows(2).any(|w| w == [0x66, 0x3b]);
+        }
+        if let Some(table) = self.group_table(bp_table, 0x80) {
+            ext.sys80_ec = table[0xec] != 0;
+        }
+        if let Some(table) = self.group_table(bp_table, 0x81) {
+            ext.sys81_01 = table[0x01] != 0;
+            ext.sys81_02 = table[0x02] != 0;
+            ext.sys81_03 = table[0x03] != 0;
+            ext.sys81_34 = table[0x34] != 0;
+        }
+        if let Some(table) = self.group_table(bp_table, 0x91) {
+            ext.graph91_04 = table[0x04] != 0;
+        }
+        if let Some(table) = self.group_table(bp_table, 0x92) {
+            ext.graph92_0e = table[0x0e] != 0;
+            ext.graph92_94 = table[0x94] != 0;
+            ext.graph92_95 = table[0x95] != 0;
+        }
+        if let Some(table) = self.group_table(bp_table, 0xb0) {
+            ext.user_b0_c8 = table[0xc8] != 0;
+        }
+        ext
+    }
+
     fn display_modes(&self) -> Option<[(i32,i32);16]> {
         // 1.687 heights[16] at 1401CB780, widths[16] at 1401CB7C0.
         // Discover their values rather than treating later size IDs as aliases
@@ -313,8 +441,11 @@ impl<'a> Executable<'a> {
                 continue;
             };
             for s in bytes.windows(48) {
-                // x86: push data; push code; push operand-ring; two stack LEAs;
-                // call initialization. x64: stack data, r9d code, r8d ring.
+                // x86 cdecl: push data; push code; push operand-ring; two stack LEAs;
+                // call initialization.
+                // x86 fastcall (BGI 1.636–1.647): push operand-ring; two (lea; push) pairs;
+                // mov edx, data; mov ecx, code (or reversed); call initialization.
+                // x64: stack data, r9d code, r8d ring.
                 let pair = if self.width == 4
                     && s[0] == 0x68
                     && s[5] == 0x68
@@ -327,6 +458,29 @@ impl<'a> Executable<'a> {
                         u32::from_le_bytes(s[6..10].try_into().ok()?),
                         u32::from_le_bytes(s[1..5].try_into().ok()?),
                     ))
+                } else if self.width == 4
+                    && s[0..5] == [0x68, 0, 0x10, 0, 0]
+                    && s[5] == 0x8d
+                    && matches!(s[6], 0x8d | 0x95)
+                    && matches!(s[11], 0x51 | 0x52)
+                    && s[12] == 0x8d
+                    && matches!(s[13], 0x8d | 0x95)
+                    && matches!(s[18], 0x51 | 0x52)
+                    && s[29] == 0xe8
+                {
+                    if s[19] == 0xba && s[24] == 0xb9 {
+                        Some((
+                            u32::from_le_bytes(s[25..29].try_into().ok()?),
+                            u32::from_le_bytes(s[20..24].try_into().ok()?),
+                        ))
+                    } else if s[19] == 0xb9 && s[24] == 0xba {
+                        Some((
+                            u32::from_le_bytes(s[20..24].try_into().ok()?),
+                            u32::from_le_bytes(s[25..29].try_into().ok()?),
+                        ))
+                    } else {
+                        None
+                    }
                 } else if self.width == 8
                     && s[..4] == [0xc7, 0x44, 0x24, 0x20]
                     && s[8..10] == [0x41, 0xb9]
@@ -356,6 +510,33 @@ impl<'a> Executable<'a> {
     }
 }
 
+impl glyph_bridge::Image for Executable<'_> {
+    fn code(&self, address: u64) -> Option<&[u8]> {
+        Executable::code(self, address)
+    }
+
+    fn data(&self, address: u64) -> Option<&[u8]> {
+        self.section_bytes(address, 0)
+    }
+
+    fn writable(&self, address: u64, size: u32) -> bool {
+        let Some(rva) = address
+            .checked_sub(self.base)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return false;
+        };
+        self.pe.section_headers().iter().any(|s| {
+            s.Characteristics & 0xa0000000 == 0x80000000
+                && rva.checked_sub(s.VirtualAddress).is_some_and(|offset| {
+                    offset
+                        .checked_add(size)
+                        .is_some_and(|end| end <= s.VirtualSize.max(s.SizeOfRawData))
+                })
+        })
+    }
+}
+
 enum InspectOutcome {
     Ignored,
     Detected(Capabilities),
@@ -381,7 +562,9 @@ fn versions_compatible(detected: NativeVersion, companion: NativeVersion) -> boo
 }
 
 fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
-    let Ok(pe) = pelite::PeFile::from_bytes(bytes) else { return Ok(InspectOutcome::Ignored) };
+    let Ok(pe) = pelite::PeFile::from_bytes(bytes) else {
+        return Ok(InspectOutcome::Ignored);
+    };
     if pe.section_headers().as_slice().len() > 96
         || pe
             .section_headers()
@@ -436,6 +619,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     // Later compatibility-declaring builds still require that dispatcher.
     let tables: Vec<_> = tables.into_iter().filter(|t|
         version.compatibility.is_none() || exe.code(t[0x81]).is_some()).collect();
+    let mut matched_bp_table: Option<&[u64]> = None;
     let mut tags = tables.iter().filter_map(|table| {
         let code = exe.code(table[4])?;
         let code = &code[..code.len().min(40)];
@@ -449,7 +633,10 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
                 && code.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x12]));
         let modern = code.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x20])
             || code.windows(4).any(|s| s == [0x0f, 0xba, 0xe8, 29]);
-        (old != modern).then_some(modern)
+        (old != modern).then(|| {
+            matched_bp_table.get_or_insert(table.as_slice());
+            modern
+        })
     });
     let Some(modern_tags) = tags.next() else {
         return Ok(InspectOutcome::MissingDispatchLayout {
@@ -481,6 +668,15 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     if fused_bp && !modern_tags {
         return Err(unsupported("fused dispatch conflicts with BP pointer layout"));
     }
+    let legacy_graph_extensions = exe.legacy_graph_extensions();
+    let legacy_utf8_strings = exe.legacy_utf8_strings();
+    let abi_extensions = if !modern_tags {
+        matched_bp_table
+            .map(|table| exe.detect_abi_extensions(table))
+            .unwrap_or_default()
+    } else {
+        ethornell_vm::NativeAbiExtensions::default()
+    };
     Ok(InspectOutcome::Detected(Capabilities {
         version,
         regions: exe.regions(),
@@ -488,8 +684,10 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
         display_modes: exe.display_modes(),
         modern_tags,
         fused_bp,
-        legacy_graph_extensions: exe.legacy_graph_extensions(),
-        legacy_utf8_strings: exe.legacy_utf8_strings(),
+        legacy_graph_extensions,
+        unicode_glyph_bridge: width == 4 && glyph_bridge::detect(&exe, &tables),
+        legacy_utf8_strings,
+        abi_extensions,
     }))
 }
 
@@ -687,7 +885,9 @@ pub(super) fn apply(
         profile.se_channels = channels;
     }
     profile.modern_pointer_tags = caps.modern_tags;
+    profile.unicode_glyph_bridge = caps.unicode_glyph_bridge;
     profile.display_modes = caps.display_modes;
+    profile.abi_extensions = caps.abi_extensions;
     if caps.legacy_graph_extensions && profile.abi == ethornell_vm::NativeAbiProfile::Tayutama {
         profile.abi = ethornell_vm::NativeAbiProfile::Anipani;
     }
@@ -730,7 +930,9 @@ mod tests {
             modern_tags: false,
             fused_bp: false,
             legacy_graph_extensions: false,
+            unicode_glyph_bridge: false,
             legacy_utf8_strings: false,
+            abi_extensions: ethornell_vm::NativeAbiExtensions::default(),
         };
         let caps_modern = Capabilities {
             version: v1687,

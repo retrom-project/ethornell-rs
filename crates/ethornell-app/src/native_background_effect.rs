@@ -380,7 +380,7 @@ impl RuntimeTraceApi {
 
 pub(super) fn native_horizontal_blur(source: &DecodedImage, alpha: i32, clamp: bool) -> DecodedImage {
     let radius = (alpha as u32).min(255) as i32;
-    if radius == 0 {
+    if radius == 0 || source.width == 0 || source.height == 0 {
         return source.clone();
     }
     let count = 2 * radius + 1;
@@ -392,30 +392,72 @@ pub(super) fn native_horizontal_blur(source: &DecodedImage, alpha: i32, clamp: b
         2
     };
     let reciprocal = 0x10003 / count;
-    let mut output = source.clone();
+    let width = source.width as i32;
+    let w_usize = source.width as usize;
+    let row_bytes = w_usize * 4;
+    let mut output = DecodedImage {
+        width: source.width,
+        height: source.height,
+        rgba: vec![0; source.rgba.len()],
+    };
+    let mid_start = radius.min(width);
+    let mid_end = (width - radius - 1).max(mid_start);
     for y in 0..source.height as usize {
-        let sample = |x: i32, c: usize| -> i32 {
+        let src_row = &source.rgba[y * row_bytes..(y + 1) * row_bytes];
+        let dst_row = &mut output.rgba[y * row_bytes..(y + 1) * row_bytes];
+        let sample_px = |x: i32| -> [i32; 4] {
             let x = if clamp {
-                x.clamp(0, source.width as i32 - 1)
-            } else if x < 0 || x >= source.width as i32 {
-                return 0;
+                x.clamp(0, width - 1)
+            } else if x < 0 || x >= width {
+                return [0; 4];
             } else {
                 x
             };
-            i32::from(source.rgba[(y * source.width as usize + x as usize) * 4 + c]) >> shift
+            let base = x as usize * 4;
+            [
+                i32::from(src_row[base]) >> shift,
+                i32::from(src_row[base + 1]) >> shift,
+                i32::from(src_row[base + 2]) >> shift,
+                i32::from(src_row[base + 3]) >> shift,
+            ]
         };
         let mut sums = [0i32; 4];
         for dx in -radius..=radius {
+            let p = sample_px(dx);
             for c in 0..4 {
-                sums[c] += sample(dx, c);
+                sums[c] += p[c];
             }
         }
-        for x in 0..source.width as i32 {
+        for x in 0..mid_start {
+            let dst = x as usize * 4;
+            let rem = sample_px(x - radius);
+            let add = sample_px(x + radius + 1);
             for c in 0..4 {
-                output.rgba[(y * source.width as usize + x as usize) * 4 + c] =
+                dst_row[dst + c] =
                     ((((sums[c] as i16 as i32) * reciprocal) >> 16) << shift).clamp(0, 255) as u8;
-                sums[c] -= sample(x - radius, c);
-                sums[c] += sample(x + radius + 1, c);
+                sums[c] = sums[c] - rem[c] + add[c];
+            }
+        }
+        let r_usize = radius as usize;
+        for x in mid_start as usize..mid_end as usize {
+            let dst = x * 4;
+            let rem_base = (x - r_usize) * 4;
+            let add_base = (x + r_usize + 1) * 4;
+            for c in 0..4 {
+                dst_row[dst + c] =
+                    ((((sums[c] as i16 as i32) * reciprocal) >> 16) << shift).clamp(0, 255) as u8;
+                sums[c] = sums[c] - (i32::from(src_row[rem_base + c]) >> shift)
+                    + (i32::from(src_row[add_base + c]) >> shift);
+            }
+        }
+        for x in mid_end..width {
+            let dst = x as usize * 4;
+            let rem = sample_px(x - radius);
+            let add = sample_px(x + radius + 1);
+            for c in 0..4 {
+                dst_row[dst + c] =
+                    ((((sums[c] as i16 as i32) * reciprocal) >> 16) << shift).clamp(0, 255) as u8;
+                sums[c] = sums[c] - rem[c] + add[c];
             }
         }
     }
@@ -533,20 +575,46 @@ fn native_stretch_background(
             }) as i64 as i32,
     ];
     let step = [(ix * 65536.0) as i32, (iy * 65536.0) as i32];
+    let sw = source.width as i32;
+    let sh = source.height as i32;
+    let sw_u = source.width as usize;
+    let sw_m1 = (sw - 1).max(0) as u32;
+    let sh_m1 = (sh - 1).max(0) as u32;
+    let can_interior = sw > 1 && sh > 1;
+    let ow = size[0] as usize;
+    let src_rgba = &source.rgba;
     for y in 0..size[1] {
+        let sy = start[1].wrapping_add(step[1].wrapping_mul(y as i32));
+        let py = sy >> 16;
+        let fy = ((sy as u32 >> 9) & 127) as i32;
+        let wy = 128 - fy;
+        let dst_row = &mut image.rgba[y as usize * ow * 4..(y as usize + 1) * ow * 4];
+        let y_interior = can_interior && (py as u32) < sh_m1;
+        let row0_off = if y_interior { py as usize * sw_u * 4 } else { 0 };
+        let row1_off = row0_off + sw_u * 4;
         for x in 0..size[0] {
             let sx = start[0].wrapping_add(step[0].wrapping_mul(x as i32));
-            let sy = start[1].wrapping_add(step[1].wrapping_mul(y as i32));
-            let p = sample_background_pixel(
-                source,
-                sx >> 16,
-                sy >> 16,
-                ((sx as u32 >> 9) & 127) as i32,
-                ((sy as u32 >> 9) & 127) as i32,
-                128,
-            );
-            let dst = (y as usize * size[0] as usize + x as usize) * 4;
-            image.rgba[dst..dst + 4].copy_from_slice(&p);
+            let px = sx >> 16;
+            let fx = ((sx as u32 >> 9) & 127) as i32;
+            let di = x as usize * 4;
+            if y_interior && (px as u32) < sw_m1 {
+                let wx = 128 - fx;
+                let s0 = row0_off + px as usize * 4;
+                let s1 = row1_off + px as usize * 4;
+                for c in 0..4 {
+                    let pa = i32::from(src_rgba[s0 + c]);
+                    let pb = i32::from(src_rgba[s0 + 4 + c]);
+                    let pc = i32::from(src_rgba[s1 + c]);
+                    let pd = i32::from(src_rgba[s1 + 4 + c]);
+                    let top = pb + (((pa - pb) * wx) >> 7);
+                    let bottom = pd + (((pc - pd) * wx) >> 7);
+                    dst_row[di + c] =
+                        (bottom + (((top - bottom) * wy) >> 7)).clamp(0, 255) as u8;
+                }
+            } else {
+                let p = sample_background_pixel(source, px, py, fx, fy, 128);
+                dst_row[di..di + 4].copy_from_slice(&p);
+            }
         }
     }
     image
@@ -562,12 +630,18 @@ pub(super) fn sample_background_pixel(
     denominator: i32,
 ) -> [u8; 4] {
     let (width, height) = (source.width as i32, source.height as i32);
+    let sw_u = source.width as usize;
     let pixel = |x: i32, y: i32| -> [u8; 4] {
-        if x < 0 || y < 0 || x >= width || y >= height {
+        if (x as u32) >= (width as u32) || (y as u32) >= (height as u32) {
             return [0; 4];
         }
-        let i = (y as usize * source.width as usize + x as usize) * 4;
-        source.rgba[i..i + 4].try_into().unwrap()
+        let i = (y as usize * sw_u + x as usize) * 4;
+        [
+            source.rgba[i],
+            source.rgba[i + 1],
+            source.rgba[i + 2],
+            source.rgba[i + 3],
+        ]
     };
     // With no fraction both lerps return the top-left tap exactly
     // (`b + ((a - b) * d >> log2 d) == a`), whatever its neighbours hold.
@@ -585,13 +659,30 @@ pub(super) fn sample_background_pixel(
         (pixel(x, y), pixel(x + 1, y), pixel(x, y + 1), pixel(x + 1, y + 1))
     };
     let shift = denominator.trailing_zeros();
-    std::array::from_fn(|i| {
-        let top =
-            i32::from(b[i]) + ((i32::from(a[i]) - i32::from(b[i])) * (denominator - fx) >> shift);
-        let bottom =
-            i32::from(d[i]) + ((i32::from(c[i]) - i32::from(d[i])) * (denominator - fx) >> shift);
-        (bottom + ((top - bottom) * (denominator - fy) >> shift)).clamp(0, 255) as u8
-    })
+    let wx = denominator - fx;
+    let wy = denominator - fy;
+    [
+        {
+            let top = i32::from(b[0]) + ((i32::from(a[0]) - i32::from(b[0])) * wx >> shift);
+            let bottom = i32::from(d[0]) + ((i32::from(c[0]) - i32::from(d[0])) * wx >> shift);
+            (bottom + ((top - bottom) * wy >> shift)).clamp(0, 255) as u8
+        },
+        {
+            let top = i32::from(b[1]) + ((i32::from(a[1]) - i32::from(b[1])) * wx >> shift);
+            let bottom = i32::from(d[1]) + ((i32::from(c[1]) - i32::from(d[1])) * wx >> shift);
+            (bottom + ((top - bottom) * wy >> shift)).clamp(0, 255) as u8
+        },
+        {
+            let top = i32::from(b[2]) + ((i32::from(a[2]) - i32::from(b[2])) * wx >> shift);
+            let bottom = i32::from(d[2]) + ((i32::from(c[2]) - i32::from(d[2])) * wx >> shift);
+            (bottom + ((top - bottom) * wy >> shift)).clamp(0, 255) as u8
+        },
+        {
+            let top = i32::from(b[3]) + ((i32::from(a[3]) - i32::from(b[3])) * wx >> shift);
+            let bottom = i32::from(d[3]) + ((i32::from(c[3]) - i32::from(d[3])) * wx >> shift);
+            (bottom + ((top - bottom) * wy >> shift)).clamp(0, 255) as u8
+        },
+    ]
 }
 
 #[cfg(test)]

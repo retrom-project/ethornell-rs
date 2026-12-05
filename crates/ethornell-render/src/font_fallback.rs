@@ -46,6 +46,14 @@ impl FontFallback {
         })))
     }
 
+    pub fn with_fallback_font(strict: bool, fallback: Option<FontArc>) -> Self {
+        Self(Some(Arc::new(FallbackState {
+            strict,
+            find_face: Box::new(move |_| fallback.clone()),
+            resolved: Mutex::new(HashMap::new()),
+        })))
+    }
+
     #[cfg(target_os = "ios")]
     pub fn ios(gbk: bool, strict: bool) -> Self {
         let faces = Mutex::new(HashMap::new());

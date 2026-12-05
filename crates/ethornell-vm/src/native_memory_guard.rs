@@ -43,15 +43,29 @@ impl Vm {
         });
         Ok(1)
     }
+    #[inline(always)]
     pub(super) fn check_native_guarded_write<A: SysApi>(
         &self,
         api: &mut A,
         start: u32,
         size: usize,
     ) {
-        if size == 0 {
+        if size == 0
+            || !self
+                .memory_guard_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
+        self.check_native_guarded_write_slow(api, start, size);
+    }
+    #[cold]
+    fn check_native_guarded_write_slow<A: SysApi>(
+        &self,
+        api: &mut A,
+        start: u32,
+        size: usize,
+    ) {
         let warning = {
             let state = self
                 .system81_shared

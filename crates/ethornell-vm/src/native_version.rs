@@ -39,7 +39,10 @@ impl Vm {
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
         Ok(match (code, id) {
-            (0x91, 0x04) if self.native_abi_profile == NativeAbiProfile::ModernFused => {
+            (0x91, 0x04)
+                if self.native_abi_profile == NativeAbiProfile::ModernFused
+                    || self.native_abi_extensions.graph91_04 =>
+            {
                 // 1400E30B0 -> DCProcRegisterBmp -> DCProcDecodeData.
                 // PopPtr returns a guest buffer, not a filename. Argument 2
                 // is its source byte count; it is not a decode-mode selector.
@@ -193,7 +196,10 @@ impl Vm {
                     &points,
                 )?))
             }
-            (0x92, 0x94) if self.native_abi_profile.supports_text_line_height_record() => {
+            (0x92, 0x94)
+                if self.native_abi_profile.supports_text_line_height_record()
+                    || self.native_abi_extensions.graph92_94 =>
+            {
                 // BGI 1.656.3 491540 -> 43A830 also peeks when the BP output pointer is null.
                 let token = self.pop_int()?;
                 let destination = self.pop_ptr()?;

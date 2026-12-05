@@ -574,12 +574,12 @@ mod tests {
         );
         assert_eq!(report.stop_reason, VmStopReason::Completed);
         assert!(vm.stack.is_empty());
-        assert_eq!(api.graph_force_present, 1);
-        api.graph_next_present_ms = u32::MAX - 1;
-        let before = api.graph_next_present_ms;
+        assert_eq!(api.graph_presentation.force_present(), 1);
+        api.graph_presentation.set_next_ms(u32::MAX - 1);
+        let before = api.graph_presentation.next_ms();
         assert!(api.take_present_due());
-        assert_eq!(api.graph_next_present_ms, before);
-        api.graph_force_present = 0;
+        assert_eq!(api.graph_presentation.next_ms(), before);
+        api.graph_presentation.set_force_present(0);
         assert!(!api.take_present_due());
     }
 

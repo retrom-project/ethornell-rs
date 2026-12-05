@@ -569,13 +569,18 @@ fn truncate_shift_jis(text: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
     }
+    let mut bytes = 0usize;
     let mut output = String::new();
     for ch in text.chars() {
-        let mut candidate = output.clone();
-        candidate.push(ch);
-        if encoding_rs::SHIFT_JIS.encode(&candidate).0.len() > max_bytes {
+        let width = if ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+            1
+        } else {
+            2
+        };
+        if bytes + width > max_bytes {
             break;
         }
+        bytes += width;
         output.push(ch);
     }
     output

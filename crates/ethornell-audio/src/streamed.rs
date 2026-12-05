@@ -4,6 +4,7 @@
 use crate::resample::{LinearResampler, output_index, output_len};
 use kira::dsp::Frame;
 use kira::sound::FromFileError;
+#[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::Decoder;
 use std::io::Cursor;
 use symphonia::core::audio::{AudioBuffer, AudioBufferRef, Signal};
@@ -261,20 +262,16 @@ impl StreamedDecoder {
     pub(crate) fn body_output_index(&self, source_index: usize) -> usize {
         output_index(source_index, self.body.sample_rate, self.sample_rate)
     }
-}
 
-impl Decoder for StreamedDecoder {
-    type Error = FromFileError;
-
-    fn sample_rate(&self) -> u32 {
+    pub(crate) fn output_sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    fn num_frames(&self) -> usize {
+    pub(crate) fn total_frames(&self) -> usize {
         self.body_start() + self.body.output_frames
     }
 
-    fn decode(&mut self) -> Result<Vec<Frame>, Self::Error> {
+    pub(crate) fn decode_chunk(&mut self) -> Result<Vec<Frame>, FromFileError> {
         let mut frames = match self.intro.as_mut().filter(|_| !self.in_body) {
             Some(intro) => intro.decode()?,
             None => Vec::new(),
@@ -297,7 +294,7 @@ impl Decoder for StreamedDecoder {
         Ok(frames)
     }
 
-    fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
+    pub(crate) fn seek_frame(&mut self, index: usize) -> Result<usize, FromFileError> {
         let body_start = self.body_start();
         match self.intro.as_mut() {
             Some(intro) if index < body_start => {
@@ -309,6 +306,27 @@ impl Decoder for StreamedDecoder {
                 Ok(body_start + self.body.seek(index - body_start)?)
             }
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Decoder for StreamedDecoder {
+    type Error = FromFileError;
+
+    fn sample_rate(&self) -> u32 {
+        self.output_sample_rate()
+    }
+
+    fn num_frames(&self) -> usize {
+        self.total_frames()
+    }
+
+    fn decode(&mut self) -> Result<Vec<Frame>, Self::Error> {
+        self.decode_chunk()
+    }
+
+    fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
+        self.seek_frame(index)
     }
 }
 

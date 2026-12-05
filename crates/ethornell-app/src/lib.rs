@@ -25,27 +25,28 @@ mod debug_trace;
 mod display_tree;
 mod effects;
 mod file_policy;
+mod frame_presenter;
 mod native_profile;
+mod presentation;
 mod script_api_profile;
 mod version_graph;
-mod frame_presenter;
-mod presentation;
 /// File roots for hosts without directory descriptors (web, consoles).
 #[cfg(hosted_files)]
 pub use file_policy::hosted as hosted_files;
 mod dc_cache;
 mod dialog_protocol;
+mod font_transform;
+mod game_font;
+mod glyph_images;
 mod graph;
 mod graph_bitmap_nodes;
 mod graph_color;
 mod graph_config;
-mod font_transform;
-mod game_font;
 mod graph_defaults;
 mod graph_effect;
-#[cfg(not(any(target_os = "vita", target_os = "horizon")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon")))]
 mod graph_flash;
-#[cfg(any(target_os = "vita", target_os = "horizon"))]
+#[cfg(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon"))]
 #[path = "graph_flash_console.rs"]
 mod graph_flash;
 mod graph_group;
@@ -53,12 +54,14 @@ mod graph_input;
 mod graph_knob;
 mod graph_links;
 mod graph_movie;
+mod graph_presentation;
 mod graph_sprite_targets;
 mod headless;
 mod host_dialog;
 mod host_installer;
 pub mod host_runtime;
 mod input_state;
+mod installed_folders;
 mod mp4_movie;
 mod native_background;
 mod native_background_effect;
@@ -81,8 +84,8 @@ mod native_selection;
 mod native_sound;
 mod native_sprite_aux_mode5;
 mod native_sprite_filters;
-mod native_sprite_mask;
 mod native_sprite_link;
+mod native_sprite_mask;
 mod native_sprite_perspective;
 mod native_system;
 mod native_user;
@@ -246,10 +249,12 @@ fn configured_game_id(manager: &ResourceManager) -> (String, &'static str) {
 #[derive(Clone, Copy)]
 struct NativeRuntimeProfile {
     abi: ethornell_vm::NativeAbiProfile,
+    abi_extensions: ethornell_vm::NativeAbiExtensions,
     se_channels: usize,
     modern_gradient_blur: bool,
     modern_pointer_tags: bool,
-    display_modes: Option<[(i32,i32);16]>,
+    unicode_glyph_bridge: bool,
+    display_modes: Option<[(i32, i32); 16]>,
     main_code_bytes: u32,
     main_data_bytes: u32,
 }
@@ -258,9 +263,11 @@ impl Default for NativeRuntimeProfile {
     fn default() -> Self {
         Self {
             abi: ethornell_vm::NativeAbiProfile::Tayutama,
+            abi_extensions: ethornell_vm::NativeAbiExtensions::default(),
             se_channels: 64,
             modern_gradient_blur: false,
             modern_pointer_tags: false,
+            unicode_glyph_bridge: false,
             display_modes: None,
             main_code_bytes: 0x80000,
             main_data_bytes: 0x40000,
@@ -317,8 +324,14 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
         }
         // Animal Panic 48A5E0 -> 498990 -> 464000: the resource-mode
         // selector matches, without importing unrelated later text signatures.
-        (7664, 0x8ba4d6240ac73523) => Some((26064, 0xec4630efb73656f1,
-            NativeRuntimeProfile { abi: ethornell_vm::NativeAbiProfile::Anipani, ..NativeRuntimeProfile::default() })),
+        (7664, 0x8ba4d6240ac73523) => Some((
+            26064,
+            0xec4630efb73656f1,
+            NativeRuntimeProfile {
+                abi: ethornell_vm::NativeAbiProfile::Anipani,
+                ..NativeRuntimeProfile::default()
+            },
+        )),
         // Japanese retail release, system.arc dated 2019-12-10.
         (7536, 0xaa1f17da017b7c27) => Some((24368, 0xe221d8b4be4f097a, amachoco)),
         // Houkago Cinderella FD's validator sub_4A6C30 accepts SE 0..128.
@@ -360,7 +373,8 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
         // lovepical: original pointer resolver uses code/data tags 1/2 <<28;
         // native startup still allocates 8 MiB code / 4 MiB data, 128 SE slots.
         (14320, 0xce17f41f47bd9ebd) => Some((
-            13200, 0xe03d3384de352602,
+            13200,
+            0xe03d3384de352602,
             NativeRuntimeProfile {
                 se_channels: 128,
                 abi: ethornell_vm::NativeAbiProfile::Modern,
@@ -374,7 +388,8 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
         // dokai: original pointer resolver uses code/data tags 1/2 <<28;
         // native startup still allocates 8 MiB code / 4 MiB data, 128 SE slots.
         (14320, 0xc2ea2dbd2a040102) => Some((
-            13200, 0x23b31f6761fd962c,
+            13200,
+            0x23b31f6761fd962c,
             NativeRuntimeProfile {
                 se_channels: 128,
                 abi: ethornell_vm::NativeAbiProfile::Modern,
@@ -449,7 +464,12 @@ pub fn run(config: AppConfig) -> Result<()> {
     let encoding = GameEncodings::read(config.game_root.path())?
         .with_desktop_override(config.text_encoding)?;
     let manager = encoding.open_game(config.game_root.path())?;
-    let manager = if config.script.is_none() { manager.for_native_bootstrap(None)? } else { manager };
+    let manager = if config.script.is_none() {
+        manager.for_native_bootstrap(None)?
+    } else {
+        manager
+    };
+    let encoding = encoding.resolve_auto(&manager);
     tracing::info!(
         archives = manager.archives().archives.len(),
         resources = manager.resource_count(),
@@ -477,9 +497,11 @@ pub fn run(config: AppConfig) -> Result<()> {
     tracing::info!(script = startup_script, "selected runtime bootstrap script");
     // A title bitmap cannot substitute for a running interpreter: it has no
     // native button objects, input handlers or title script state.
-    let bytes = startup_bytes.map_err(|error| EthornellError::Other(format!(
-        "native bootstrap {startup_script} could not be loaded: {error}"
-    )))?;
+    let bytes = startup_bytes.map_err(|error| {
+        EthornellError::Other(format!(
+            "native bootstrap {startup_script} could not be loaded: {error}"
+        ))
+    })?;
     let runtime = Some(RuntimeEngine::new(
         startup_script,
         &bytes,
@@ -490,6 +512,9 @@ pub fn run(config: AppConfig) -> Result<()> {
         !headless,
         encoding,
     )?);
+    let _glyph_session = runtime
+        .as_ref()
+        .map(|runtime| runtime.api.glyph_images.enter_session());
     let image: Option<DecodedImage> = None;
     if config.trace
         && let Some(image) = image.as_ref()
@@ -1118,6 +1143,8 @@ struct RuntimeTraceApi {
     graph_image_auxiliary_pairs: BTreeMap<String, [i32; 2]>,
     graph_image_revisions: BTreeMap<String, u64>,
     next_graph_image_revision: u64,
+    graph_image_last_used: BTreeMap<String, u64>,
+    graph_image_access_seq: u64,
     graphic_resource_keys: BTreeMap<(i32, i32), String>,
     graph_resources: BTreeMap<i32, RuntimeGraphResource>,
     graph_bindings: BTreeMap<i32, i32>,
@@ -1161,6 +1188,9 @@ struct RuntimeTraceApi {
     native_filters: BTreeMap<i32, native_map_filter::NativeFilter>,
     native_filter_cache: Option<native_map_filter::FilterCacheSignature>,
     native_filter_base: Option<native_map_filter::FilterBaseFrame>,
+    native_backml_cache: Option<native_backml::BackMlCacheSignature>,
+    native_backml_gpu_active: Option<i32>,
+    bootstrap_restarted: bool,
     backf_primary_cache: BTreeMap<i32, native_graph::BackfPrimaryCache>,
     defer_backf_refresh: bool,
     deferred_backf_objects: Vec<i32>,
@@ -1173,6 +1203,10 @@ struct RuntimeTraceApi {
     #[cfg(target_os = "vita")]
     decoded_image_lru_bytes: usize,
     native_projection_mips: BTreeMap<i32, native_projected_source::ProjectionMipCache>,
+    native_projection_mip_revision: u64,
+    frame_pixel_work: u64,
+    frame_load_pacing_enabled: bool,
+    load_pacing_yielded: bool,
     native_mode6_rasters: BTreeMap<i32, native_sprite_perspective::Mode6Raster>,
     native_vm_effect_bindings: BTreeMap<i32, [(i32, u64); 2]>,
     icon_input_chains: BTreeMap<i32, native_input_chain::InputChain>,
@@ -1194,6 +1228,7 @@ struct RuntimeTraceApi {
     bitmap_auxiliary_pairs: BTreeMap<i32, [i32; 2]>,
     graph_surfaces: BTreeMap<i32, RuntimeSurface>,
     /// Graph90:9E horizontal glyph strip registration state.
+    glyph_images: glyph_images::GlyphImages,
     fullwidth_glyph_bitmap: Option<i32>,
     fullwidth_glyph_count: i32,
     fullwidth_glyph_cell_width: i32,
@@ -1231,20 +1266,14 @@ struct RuntimeTraceApi {
     /// Target pixel/raster format mode and the derived component layout.
     graph_raster_format_mode: i32,
     graph_raster_layout: (i32, i32, i32),
-    /// dword_506BD4 (Graph90:01): the main loop presents only while set.
-    graph_scheduler_enabled: bool,
-    /// dword_506BCC: milliseconds between presented frames (1000 / rate).
-    graph_frame_interval_ms: u32,
-    /// dword_566758: clock value of the next presentation.
-    graph_next_present_ms: u32,
+    /// Scheduled presentation (90:01/02) and the extended forced idle path (91:00).
+    graph_presentation: graph_presentation::GraphPresentation,
     /// dword_565D50: the DCCache byte budget (0 = no cache).
     graph_memory_limit: u32,
     /// dword_565D50: the DCCache, present while Graph90:03 set a budget.
     graph_dc_cache: Option<dc_cache::DcCache>,
     /// dword_566714 / dword_506BD0: a pending redraw, Some(full).
     graph_redraw_requested: Option<bool>,
-    /// Graph91:00 / 1400B6190: force presentation even without a due redraw.
-    graph_force_present: i32,
     version_graph: version_graph::VersionGraphState,
     graph_global_offset: (f32, f32),
     /// SystemB0:08 CProcShakeScreen transient screen displacement.
@@ -1550,6 +1579,7 @@ struct RuntimeTraceApi {
     /// Portable backend for Windows-only registry/installer metadata. Native
     /// selectors remain unbound until their target parameter contracts close.
     platform_store: platform::PortablePlatformStore,
+    mounted_installations: installed_folders::MountedInstallations,
     call_coverage_enabled: bool,
     call_coverage: BTreeMap<(u8, u16), usize>,
     total_native_calls: u64,
@@ -1589,8 +1619,10 @@ impl RuntimeTraceApi {
             // dword_507650 starts at -1: link glyphs keep the surrounding colour.
             system92_text_render_override: -1,
             window_mode: 0,
-            screen_width: 1280,
-            screen_height: 720,
+            // Keep the initial canvas consistent with default display mode 2.
+            // Scripts that keep that mode need no ConfigureDisplayMode call.
+            screen_width: 800,
+            screen_height: 600,
             // dword_506B8C / dword_506BAC.
             display_mode_sizes: std::array::from_fn(|i| [
                 Some((320, 240)),
@@ -1639,6 +1671,8 @@ impl RuntimeTraceApi {
             graph_image_auxiliary_pairs: BTreeMap::new(),
             graph_image_revisions: BTreeMap::new(),
             next_graph_image_revision: 1,
+            graph_image_last_used: BTreeMap::new(),
+            graph_image_access_seq: 0,
             graphic_resource_keys: BTreeMap::new(),
             graph_resources: BTreeMap::new(),
             graph_bindings: BTreeMap::new(),
@@ -1672,6 +1706,9 @@ impl RuntimeTraceApi {
             native_filters: BTreeMap::new(),
             native_filter_cache: None,
             native_filter_base: None,
+            native_backml_cache: None,
+            native_backml_gpu_active: None,
+            bootstrap_restarted: false,
             backf_primary_cache: BTreeMap::new(),
             defer_backf_refresh: false,
             deferred_backf_objects: Vec::new(),
@@ -1684,6 +1721,10 @@ impl RuntimeTraceApi {
             #[cfg(target_os = "vita")]
             decoded_image_lru_bytes: 0,
             native_projection_mips: BTreeMap::new(),
+            native_projection_mip_revision: 0,
+            frame_pixel_work: 0,
+            frame_load_pacing_enabled: false,
+            load_pacing_yielded: false,
             native_mode6_rasters: BTreeMap::new(),
             native_vm_effect_bindings: BTreeMap::new(),
             icon_input_chains: BTreeMap::new(),
@@ -1701,6 +1742,7 @@ impl RuntimeTraceApi {
             bitmap_formats: BTreeMap::new(),
             bitmap_auxiliary_pairs: BTreeMap::new(),
             graph_surfaces: BTreeMap::new(),
+            glyph_images: glyph_images::GlyphImages::default(),
             fullwidth_glyph_bitmap: None,
             fullwidth_glyph_count: 0,
             fullwidth_glyph_cell_width: 0,
@@ -1721,13 +1763,10 @@ impl RuntimeTraceApi {
             graph_bitmap_unblend_color: 0,
             graph_raster_format_mode: 0,
             graph_raster_layout: (0, 0, 1),
-            graph_scheduler_enabled: true,
-            graph_frame_interval_ms: 16,
-            graph_next_present_ms: 0,
+            graph_presentation: graph_presentation::GraphPresentation::default(),
             graph_memory_limit: 0,
             graph_dc_cache: None,
             graph_redraw_requested: None,
-            graph_force_present: 0,
             version_graph: Default::default(),
             graph_global_offset: (0.0, 0.0),
             screen_shake_offset: (0.0, 0.0),
@@ -1958,6 +1997,7 @@ impl RuntimeTraceApi {
             native_user: native_user::NativeUserState::default(),
             native_effect: native_effect::NativeEffectState::default(),
             platform_store: platform::PortablePlatformStore::from_environment(),
+            mounted_installations: installed_folders::MountedInstallations::from_resources(),
             call_coverage_enabled: std::env::var_os("ETHORNELL_CALL_COVERAGE").is_some(),
             call_coverage: BTreeMap::new(),
             total_native_calls: 0,
@@ -2000,16 +2040,40 @@ impl RuntimeTraceApi {
             .insert(bitmap, RuntimeGraphResource { key, ..resource });
     }
 
+    fn touch_graph_image(&mut self, key: &str) {
+        self.graph_image_access_seq = self.graph_image_access_seq.wrapping_add(1).max(1);
+        self.graph_image_last_used
+            .insert(key.to_string(), self.graph_image_access_seq);
+    }
+
     /// Decoded archive images stay cached after their bitmap slot is released
     /// or reloaded; on consoles that alone exhausts memory within minutes.
-    /// Every 60 frames, remove unreferenced `archive:resource` images from the
-    /// active set. Vita can retain eligible images in the decoded-image LRU.
+    /// Every 60 frames, trim unreferenced `archive:resource` images: consoles
+    /// drop all unreferenced entries immediately (Vita retains eligible images
+    /// in its decoded-image LRU), while desktop/web retains an LRU byte budget
+    /// so composite sprite parts, preloads, and recent CGs/UI stay warm without
+    /// repeated archive reads or CBG decodes. Generated `runtime:` images are
+    /// never dropped.
     fn sweep_unreferenced_archive_images(&mut self) {
         if self.image_sweep_countdown > 0 {
             self.image_sweep_countdown -= 1;
             return;
         }
         self.image_sweep_countdown = 59;
+        #[cfg(not(feature = "console"))]
+        const UNREFERENCED_ARCHIVE_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+        #[cfg(not(feature = "console"))]
+        {
+            let total_archive_bytes: usize = self
+                .graph_images
+                .iter()
+                .filter(|(key, _)| !key.starts_with("runtime:") && key.contains(':'))
+                .map(|(_, image)| image.rgba.len())
+                .sum();
+            if total_archive_bytes <= UNREFERENCED_ARCHIVE_IMAGE_CACHE_BYTES {
+                return;
+            }
+        }
         let mut referenced: BTreeSet<String> = self
             .graph_resources
             .values()
@@ -2025,7 +2089,8 @@ impl RuntimeTraceApi {
         // The message-window frames are read by key, not through a slot.
         referenced
             .extend([text::MESSAGE_WINDOW_KEY, text::MESSAGE_NAME_WINDOW_KEY].map(String::from));
-        let unreferenced = self
+        #[cfg(feature = "console")]
+        let to_evict = self
             .graph_images
             .keys()
             .filter(|key| {
@@ -2033,13 +2098,46 @@ impl RuntimeTraceApi {
             })
             .cloned()
             .collect::<Vec<_>>();
+        #[cfg(not(feature = "console"))]
+        let to_evict = {
+            for key in &referenced {
+                if self.graph_images.contains_key(key) {
+                    self.touch_graph_image(key);
+                }
+            }
+            let mut unreferenced = Vec::new();
+            let mut unreferenced_bytes = 0usize;
+            for (key, image) in &self.graph_images {
+                if !key.starts_with("runtime:") && key.contains(':') && !referenced.contains(key) {
+                    let bytes = image.rgba.len();
+                    let last_used = self.graph_image_last_used.get(key).copied().unwrap_or(0);
+                    unreferenced_bytes = unreferenced_bytes.saturating_add(bytes);
+                    unreferenced.push((last_used, bytes, key.clone()));
+                }
+            }
+            if unreferenced_bytes <= UNREFERENCED_ARCHIVE_IMAGE_CACHE_BYTES {
+                Vec::new()
+            } else {
+                unreferenced.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                let mut evict = Vec::new();
+                for (_, bytes, key) in unreferenced {
+                    if unreferenced_bytes <= UNREFERENCED_ARCHIVE_IMAGE_CACHE_BYTES {
+                        break;
+                    }
+                    unreferenced_bytes = unreferenced_bytes.saturating_sub(bytes);
+                    evict.push(key);
+                }
+                evict
+            }
+        };
         let mut freed = 0usize;
-        for key in &unreferenced {
+        for key in &to_evict {
             freed += self.release_graph_image_pixels(key);
             self.graph_image_revisions.remove(key);
+            self.graph_image_last_used.remove(key);
         }
         tracing::debug!(
-            evicted = unreferenced.len(),
+            evicted = to_evict.len(),
             freed,
             images = self.graph_images.len(),
             image_bytes = self
@@ -2306,7 +2404,8 @@ impl RuntimeTraceApi {
             self.remove_from_decoded_image_lru(&key);
         }
         self.graph_images.insert(key.clone(), image);
-        self.graph_image_revisions.insert(key, revision);
+        self.graph_image_revisions.insert(key.clone(), revision);
+        self.touch_graph_image(&key);
     }
 
     /// Reset target bitmap-registry DWORDs +0x28/+0x2C to the state produced
@@ -2509,6 +2608,9 @@ impl RuntimeTraceApi {
         self.refresh_native_sprite_filters();
         self.refresh_native_filters();
         let captured = snapshot::compose_runtime_frame_through_priority(self, true, priority);
+        self.frame_pixel_work = self
+            .frame_pixel_work
+            .saturating_add(u64::from(width) * u64::from(height));
         self.clear_bitmap_text(bitmap);
         self.effects.remove_bitmap(bitmap);
         self.graph_resources.remove(&bitmap);
@@ -2623,19 +2725,44 @@ impl RuntimeTraceApi {
             .is_some_and(|dimensions| *dimensions == screen_dimensions)
     }
 
+    fn has_graph_bitmap_image(&self, bitmap: i32) -> bool {
+        if self.resource_image_region(bitmap).is_some() {
+            return true;
+        }
+        if self.is_primary_framebuffer(bitmap) {
+            return true;
+        }
+        self.bitmap_dimensions
+            .get(&bitmap)
+            .copied()
+            .or_else(|| {
+                self.graph_surfaces.get(&bitmap).map(|surface| {
+                    (
+                        surface.width.max(1.0) as u32,
+                        surface.height.max(1.0) as u32,
+                    )
+                })
+            })
+            .is_some_and(|(width, height)| width > 0 && height > 0)
+    }
+
     /// Like `graph_bitmap_image`, but borrows a resource that covers its
     /// whole stored image instead of copying it.
     fn graph_bitmap_image_cow(&self, bitmap: i32) -> Option<std::borrow::Cow<'_, DecodedImage>> {
         if let Some((key, region)) = self.resource_image_region(bitmap)
             && let Some(image) = self.graph_images.get(key)
-            && region.x == 0.0
-            && region.y == 0.0
-            && region.width == image.width as f32
-            && region.height == image.height as f32
         {
-            return Some(std::borrow::Cow::Borrowed(image));
+            if region.x == 0.0
+                && region.y == 0.0
+                && region.width as u32 == image.width
+                && region.height as u32 == image.height
+            {
+                return Some(std::borrow::Cow::Borrowed(image));
+            }
+            return Some(std::borrow::Cow::Owned(crop_decoded_image(image, region)));
         }
-        self.graph_bitmap_image(bitmap).map(std::borrow::Cow::Owned)
+        self.graph_bitmap_image(bitmap)
+            .map(std::borrow::Cow::Owned)
     }
 
     fn graph_bitmap_image(&self, bitmap: i32) -> Option<DecodedImage> {
@@ -2687,7 +2814,7 @@ impl RuntimeTraceApi {
     }
 
     fn graph_bitmap_pixel_stats(&self, bitmap: i32) -> Option<(usize, u8, [u8; 3], [u8; 3])> {
-        let image = self.graph_bitmap_image(bitmap)?;
+        let image = self.graph_bitmap_image_cow(bitmap)?;
         let mut nonzero_alpha = 0usize;
         let mut max_alpha = 0u8;
         let mut rgb_min = [u8::MAX; 3];
@@ -2714,6 +2841,7 @@ impl RuntimeTraceApi {
     /// the portable handle is an atlas subregion, copy the modified region
     /// back into that backing image rather than replacing the atlas.
     fn replace_graph_bitmap_pixels(&mut self, bitmap: i32, image: DecodedImage) -> bool {
+        self.snapshot_projected_mips_before_write(bitmap);
         if let Some(resource) = self.resolve_graph_resource(bitmap).cloned() {
             if let Some(rect) = resource.source_rect {
                 self.ensure_graph_image_materialized(&resource.key);
@@ -2766,6 +2894,32 @@ impl RuntimeTraceApi {
                     .unwrap_or_default();
                 (width, height, format)
             });
+        // Fast path: decode directly into the destination bitmap's owned
+        // runtime buffer without cloning a full 1280x720+ RGBA image per frame.
+        if let Some(resource) = self.resolve_graph_resource(destination).cloned()
+            && resource.source_rect.is_none()
+            && resource.key.starts_with("runtime:")
+            && self.graph_images.contains_key(&resource.key)
+        {
+            self.snapshot_projected_mips_before_write(destination);
+            let mut image = self.graph_images.remove(&resource.key).unwrap();
+            let status = self.graph_buriko_movies.decode_frame(
+                destination_info,
+                Some(&mut image),
+                source,
+                frame_index,
+            );
+            if status == 0 {
+                self.frame_pixel_work = self
+                    .frame_pixel_work
+                    .saturating_add(u64::from(image.width) * u64::from(image.height));
+                self.store_graph_image(resource.key, image);
+                self.refresh_bitmap_nodes(destination);
+            } else {
+                self.graph_images.insert(resource.key, image);
+            }
+            return status;
+        }
         let mut pixels = self.graph_bitmap_image(destination);
         let status = self.graph_buriko_movies.decode_frame(
             destination_info,
@@ -3130,9 +3284,11 @@ impl RuntimeTraceApi {
             if !self.load_graph_image_resource_target(None, archive_name, &element.name) {
                 return false;
             }
-            let element_key = format!("{archive_name}:{}", element.name);
-            let Some(image) = self.graph_images.get(&element_key).cloned() else {
-                return false;
+            let requested_element_key = format!("{archive_name}:{}", element.name);
+            let element_key = if self.graph_images.contains_key(&requested_element_key) {
+                requested_element_key
+            } else {
+                self.canonical_graph_image_key(archive_name, &element.name)
             };
             let format = self
                 .graph_image_formats
@@ -3140,8 +3296,16 @@ impl RuntimeTraceApi {
                 .copied()
                 .unwrap_or(2);
             match result.as_mut() {
-                None => result = Some((image, format)),
+                None => {
+                    let Some(image) = self.graph_images.get(&element_key).cloned() else {
+                        return false;
+                    };
+                    result = Some((image, format));
+                }
                 Some((base, base_format)) => {
+                    let Some(image) = self.graph_images.get(&element_key) else {
+                        return false;
+                    };
                     let (x, y) = element
                         .position
                         .or_else(|| {
@@ -3153,7 +3317,7 @@ impl RuntimeTraceApi {
                     bitmap_blend::blit_mode_with_options(
                         base,
                         *base_format,
-                        &image,
+                        image,
                         format,
                         x,
                         y,
@@ -3189,66 +3353,128 @@ impl RuntimeTraceApi {
         archive_name: &str,
         resource_name: &str,
     ) -> bool {
+        self.load_graph_image_resource_with_raw(target_id, archive_name, resource_name, None)
+    }
+
+    pub(crate) fn canonical_graph_image_key(
+        &self,
+        archive_name: &str,
+        resource_name: &str,
+    ) -> String {
+        if !resource_name.contains('/')
+            && let Some(entry) = find_runtime_resource(&self.manager, archive_name, resource_name)
+        {
+            let archive_label = entry
+                .archive_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(archive_name);
+            return format!("{archive_label}:{}", entry.entry_name);
+        }
+        format!("{archive_name}:{resource_name}")
+    }
+
+    fn bind_cached_graph_image(&mut self, target_id: Option<i32>, key: &str) -> bool {
+        let Some(dimensions) = self.graph_image_dimensions(key) else {
+            return false;
+        };
+        if target_id.is_none() && !self.graph_images.contains_key(key) {
+            return self.ensure_graph_image_materialized(key);
+        }
+        self.touch_graph_image(key);
+        if let Some(target_id) = target_id {
+            let prev = self
+                .graph_resources
+                .insert(target_id, RuntimeGraphResource::whole(key.to_string()));
+            if let Some(old) = prev
+                && old.key != key
+            {
+                self.evict_graph_image_if_unreferenced(&old.key);
+            }
+            self.remove_bitmap_derived_images(target_id);
+            self.bitmap_dimensions.insert(target_id, dimensions);
+            self.bitmap_formats.insert(
+                target_id,
+                self.graph_image_formats.get(key).copied().unwrap_or(2),
+            );
+            self.apply_resource_bitmap_auxiliary_pair(target_id, key);
+            let mut surface =
+                RuntimeSurface::bitmap(target_id, dimensions.0 as f32, dimensions.1 as f32);
+            surface.resource_id = Some(target_id);
+            self.graph_surfaces.insert(target_id, surface);
+        }
+        trace_graph!(self, "load image #{target_id:?} {key} (cached)");
+        true
+    }
+
+    fn load_graph_image_resource_with_raw(
+        &mut self,
+        target_id: Option<i32>,
+        archive_name: &str,
+        resource_name: &str,
+        preloaded_raw: Option<&[u8]>,
+    ) -> bool {
         let key = format!("{archive_name}:{resource_name}");
         if resource_name.contains('/') && !self.graph_images.contains_key(&key) {
             if !self.synthesize_graph_image(archive_name, resource_name, &key) {
                 return false;
             }
         }
-        if let Some(dimensions) = self.graph_image_dimensions(&key) {
-            if target_id.is_none() && !self.graph_images.contains_key(&key) {
-                return self.ensure_graph_image_materialized(&key);
-            }
-            if let Some(target_id) = target_id {
-                let prev = self
-                    .graph_resources
-                    .insert(target_id, RuntimeGraphResource::whole(key.clone()));
-                if let Some(old) = prev {
-                    if old.key != key {
-                        self.evict_graph_image_if_unreferenced(&old.key);
-                    }
-                }
-                self.remove_bitmap_derived_images(target_id);
-                self.bitmap_dimensions.insert(target_id, dimensions);
-                self.bitmap_formats.insert(
-                    target_id,
-                    self.graph_image_formats.get(&key).copied().unwrap_or(2),
-                );
-                self.apply_resource_bitmap_auxiliary_pair(target_id, &key);
-                let mut surface =
-                    RuntimeSurface::bitmap(target_id, dimensions.0 as f32, dimensions.1 as f32);
-                surface.resource_id = Some(target_id);
-                self.graph_surfaces.insert(target_id, surface);
-            }
-            trace_graph!(self, "load image #{target_id:?} {key} (cached)");
-            return true;
+        if self.graph_image_dimensions(&key).is_some() {
+            return self.bind_cached_graph_image(target_id, &key);
         }
+        let resolved_entry = if resource_name.contains('/') {
+            None
+        } else {
+            find_runtime_resource(&self.manager, archive_name, resource_name)
+        };
+        let store_key = if let Some(entry) = resolved_entry.as_ref() {
+            let archive_label = entry
+                .archive_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(archive_name);
+            let canonical_key = format!("{archive_label}:{}", entry.entry_name);
+            if self.graph_image_dimensions(&canonical_key).is_some() {
+                return self.bind_cached_graph_image(target_id, &canonical_key);
+            }
+            if !archive_name.eq_ignore_ascii_case(archive_label)
+                || resource_name != entry.entry_name
+            {
+                canonical_key
+            } else {
+                key
+            }
+        } else {
+            key
+        };
         #[cfg(target_os = "vita")]
         if self.graph_bitmap_unblend_color == 0 && !resource_name.contains('/') {
             if let Some((image, native_bitmap_format, auxiliary_pair)) =
-                self.take_from_decoded_image_lru(&key)
+                self.take_from_decoded_image_lru(&store_key)
             {
                 let dimensions = (image.width, image.height);
                 self.graph_image_formats
-                    .insert(key.clone(), native_bitmap_format);
+                    .insert(store_key.clone(), native_bitmap_format);
                 if let Some(pair) = auxiliary_pair {
-                    self.graph_image_auxiliary_pairs.insert(key.clone(), pair);
+                    self.graph_image_auxiliary_pairs
+                        .insert(store_key.clone(), pair);
                 } else {
-                    self.graph_image_auxiliary_pairs.remove(&key);
+                    self.graph_image_auxiliary_pairs.remove(&store_key);
                 }
                 if let Some(target_id) = target_id {
                     let prev = self
                         .graph_resources
-                        .insert(target_id, RuntimeGraphResource::whole(key.clone()));
-                    if let Some(old) = prev {
-                        if old.key != key {
-                            self.evict_graph_image_if_unreferenced(&old.key);
-                        }
+                        .insert(target_id, RuntimeGraphResource::whole(store_key.clone()));
+                    if let Some(old) = prev
+                        && old.key != store_key
+                    {
+                        self.evict_graph_image_if_unreferenced(&old.key);
                     }
                     self.remove_bitmap_derived_images(target_id);
                     self.bitmap_dimensions.insert(target_id, dimensions);
                     self.bitmap_formats.insert(target_id, native_bitmap_format);
-                    self.apply_resource_bitmap_auxiliary_pair(target_id, &key);
+                    self.apply_resource_bitmap_auxiliary_pair(target_id, &store_key);
                     let mut surface = RuntimeSurface::bitmap(
                         target_id,
                         dimensions.0 as f32,
@@ -3257,13 +3483,37 @@ impl RuntimeTraceApi {
                     surface.resource_id = Some(target_id);
                     self.graph_surfaces.insert(target_id, surface);
                 }
-                self.store_graph_image(key.clone(), image);
-                self.immutable_archive_image_keys.insert(key);
+                self.store_graph_image(store_key.clone(), image);
+                self.immutable_archive_image_keys.insert(store_key);
                 trace_graph!(self, "load image #{target_id:?} (decoded LRU hit)");
                 return true;
             }
         }
-        let Some(entry) = find_runtime_resource(&self.manager, archive_name, resource_name) else {
+        if let Some(raw) = preloaded_raw {
+            if raw.starts_with(b"DSC FORMAT 1.00") {
+                let Ok(decoded) = ethornell_archive::decode_payload(resource_name, raw) else {
+                    return false;
+                };
+                return self.decode_and_store_graph_image_bytes(
+                    target_id,
+                    archive_name,
+                    resource_name,
+                    store_key,
+                    &decoded,
+                );
+            } else if raw.starts_with(b"BSE 1.") {
+                return false;
+            } else {
+                return self.decode_and_store_graph_image_bytes(
+                    target_id,
+                    archive_name,
+                    resource_name,
+                    store_key,
+                    raw,
+                );
+            }
+        }
+        let Some(entry) = resolved_entry else {
             return false;
         };
         if cfg!(target_os = "vita")
@@ -3272,38 +3522,40 @@ impl RuntimeTraceApi {
             if let Ok((prefix, total_len)) = self.manager.read_by_entry_decoded_prefix(&entry, 32) {
                 if let Some(header) = ethornell_image::probe_raw_bgi_header(&prefix, total_len) {
                     self.graph_image_formats
-                        .insert(key.clone(), header.native_bitmap_format);
+                        .insert(store_key.clone(), header.native_bitmap_format);
                     if let Some(pair) = header.embedded_point {
-                        self.graph_image_auxiliary_pairs.insert(key.clone(), pair);
+                        self.graph_image_auxiliary_pairs
+                            .insert(store_key.clone(), pair);
                     } else {
-                        self.graph_image_auxiliary_pairs.remove(&key);
+                        self.graph_image_auxiliary_pairs.remove(&store_key);
                     }
                     let revision = self.next_graph_image_revision;
                     self.next_graph_image_revision =
                         self.next_graph_image_revision.wrapping_add(1).max(1);
                     self.lazy_graph_images.insert(
-                        key.clone(),
+                        store_key.clone(),
                         LazyGraphImage::Archive {
                             entry,
                             width: header.width,
                             height: header.height,
                         },
                     );
-                    self.graph_image_revisions.insert(key.clone(), revision);
+                    self.graph_image_revisions
+                        .insert(store_key.clone(), revision);
                     let prev = self
                         .graph_resources
-                        .insert(target_id, RuntimeGraphResource::whole(key.clone()));
-                    if let Some(old) = prev {
-                        if old.key != key {
-                            self.evict_graph_image_if_unreferenced(&old.key);
-                        }
+                        .insert(target_id, RuntimeGraphResource::whole(store_key.clone()));
+                    if let Some(old) = prev
+                        && old.key != store_key
+                    {
+                        self.evict_graph_image_if_unreferenced(&old.key);
                     }
                     self.remove_bitmap_derived_images(target_id);
                     self.bitmap_dimensions
                         .insert(target_id, (header.width, header.height));
                     self.bitmap_formats
                         .insert(target_id, header.native_bitmap_format);
-                    self.apply_resource_bitmap_auxiliary_pair(target_id, &key);
+                    self.apply_resource_bitmap_auxiliary_pair(target_id, &store_key);
                     let mut surface = RuntimeSurface::bitmap(
                         target_id,
                         header.width as f32,
@@ -3313,7 +3565,7 @@ impl RuntimeTraceApi {
                     self.graph_surfaces.insert(target_id, surface);
                     trace_graph!(
                         self,
-                        "load image #{target_id} {key} -> {}x{} format={} (lazy raw-bgi)",
+                        "load image #{target_id} {store_key} -> {}x{} format={} (lazy raw-bgi)",
                         header.width,
                         header.height,
                         header.native_bitmap_format
@@ -3326,8 +3578,6 @@ impl RuntimeTraceApi {
         if bytes.capacity() > IMAGE_DECODE_BUFFER_MAX_CAPACITY {
             bytes = Vec::new();
         }
-        #[cfg(target_os = "vita")]
-        let read_start = Instant::now();
         if self
             .manager
             .read_by_entry_decoded_into(&entry, &mut bytes)
@@ -3340,13 +3590,35 @@ impl RuntimeTraceApi {
             };
             return false;
         }
+        let ok = self.decode_and_store_graph_image_bytes(
+            target_id,
+            archive_name,
+            resource_name,
+            store_key,
+            &bytes,
+        );
+        self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
+            bytes
+        } else {
+            Vec::new()
+        };
+        ok
+    }
 
+    fn decode_and_store_graph_image_bytes(
+        &mut self,
+        target_id: Option<i32>,
+        archive_name: &str,
+        resource_name: &str,
+        key: String,
+        bytes: &[u8],
+    ) -> bool {
         // Target sub_469EE0 copies CBG +0x10..+0x1F into the internal image
         // header. sub_401EF0 accepts embedded-point flags 0/1 and, for flag 1,
         // copies +0x1C/+0x1E into bitmap-registry DWORDs +0x28/+0x2C.
         let (native_bitmap_format, auxiliary_pair, cbg_format_trace) =
-            if ethornell_image::is_cbg_header(&bytes) {
-                let Ok(metadata) = parse_cbg_metadata(&bytes) else {
+            if ethornell_image::is_cbg_header(bytes) {
+                let Ok(metadata) = parse_cbg_metadata(bytes) else {
                     return false;
                 };
                 if metadata.embedded_point_flag > 1 {
@@ -3379,12 +3651,12 @@ impl RuntimeTraceApi {
                     Some((metadata.bpp, metadata.image_subtype)),
                 )
             } else if bytes.starts_with(b"BM") {
-                let Ok(native_format) = ethornell_image::bmp_native_bitmap_format(&bytes) else {
+                let Ok(native_format) = ethornell_image::bmp_native_bitmap_format(bytes) else {
                     return false;
                 };
                 (native_format, None, None)
-            } else if let Some(native_format) = raw_bgi_native_bitmap_format(&bytes) {
-                (native_format, raw_bgi_embedded_point(&bytes), None)
+            } else if let Some(native_format) = raw_bgi_native_bitmap_format(bytes) {
+                (native_format, raw_bgi_embedded_point(bytes), None)
             } else {
                 // Portable PNG/JPEG compatibility resources have no
                 // target CBG subtype to recover. Keep the historical RGBA
@@ -3392,9 +3664,7 @@ impl RuntimeTraceApi {
                 (2, None, None)
             };
 
-        #[cfg(target_os = "vita")]
-        let decode_start = Instant::now();
-        let image = match decode_image(&bytes) {
+        let image = match decode_image(bytes) {
             Ok(image) => image,
             Err(err) => {
                 #[cfg(target_os = "vita")]
@@ -3407,21 +3677,6 @@ impl RuntimeTraceApi {
                 );
                 return false;
             }
-        };
-        #[cfg(target_os = "vita")]
-        if read_start.elapsed() >= Duration::from_millis(250) {
-            self.host.log_diagnostic(format!(
-                "slow_image {key} {}x{} read_ms={} decode_ms={}",
-                image.width,
-                image.height,
-                decode_start.duration_since(read_start).as_millis(),
-                decode_start.elapsed().as_millis(),
-            ));
-        }
-        self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
-            bytes
-        } else {
-            Vec::new()
         };
         self.graph_image_formats
             .insert(key.clone(), native_bitmap_format);
@@ -3467,6 +3722,22 @@ impl RuntimeTraceApi {
             surface.resource_id = Some(target_id);
             self.graph_surfaces.insert(target_id, surface);
         }
+        let pixels = u64::from(image.width) * u64::from(image.height);
+        let work = if cbg_format_trace.is_some_and(|(bpp, _)| bpp <= 8) {
+            pixels / 4
+        } else {
+            pixels
+        };
+        self.frame_pixel_work = self.frame_pixel_work.saturating_add(work);
+        if self.frame_load_pacing_enabled
+            && self.engine_time_ms > 0
+            && !self.graph_layers.is_empty()
+            && work >= 200_000
+            && self.frame_pixel_work >= 900_000
+        {
+            self.frame_yield_requested = true;
+            self.load_pacing_yielded = true;
+        }
         #[cfg(target_os = "vita")]
         let cacheable_archive = self.graph_bitmap_unblend_color == 0
             && !resource_name.contains('/')
@@ -3482,6 +3753,7 @@ impl RuntimeTraceApi {
 
     fn load_graph_image_key(&mut self, key: &str) -> bool {
         if self.graph_images.contains_key(key) {
+            self.touch_graph_image(key);
             return true;
         }
         if self.lazy_graph_images.contains_key(key) {
@@ -4513,19 +4785,17 @@ impl RuntimeTraceApi {
     /// The portable compositor re-derives every frame from the display tree,
     /// so a redraw counts as requested on every pass.
     pub(crate) fn take_present_due(&mut self) -> bool {
-        if !self.graph_scheduler_enabled {
-            return false;
-        }
         let now = self.clock_base_ms.wrapping_add(self.engine_time_ms as u32);
-        if self.graph_next_present_ms > now {
-            return self.graph_force_present != 0;
+        match self.graph_presentation.take_due(now) {
+            graph_presentation::Presentation::Scheduled => {
+                self.graph_redraw_requested = None;
+                true
+            }
+            // Native 46BF10's forced idle path neither consumes a pending
+            // redraw nor advances the deadline of the next scheduled frame.
+            graph_presentation::Presentation::Forced => true,
+            graph_presentation::Presentation::None => false,
         }
-        let interval = self.graph_frame_interval_ms.max(1);
-        self.graph_redraw_requested = None;
-        self.graph_next_present_ms = self
-            .graph_next_present_ms
-            .wrapping_add(interval.wrapping_mul((now - self.graph_next_present_ms) / interval + 1));
-        true
     }
 
     /// BGI 1.652 Sys81:0E (0x494B70 -> 0x467430) reads the initialized
@@ -4712,7 +4982,7 @@ impl RuntimeTraceApi {
         removed |= self.graph_input_objects.remove(&object).is_some();
         removed |= self.graph_object_properties.remove(&object).is_some();
         removed |= self.graph_mode5_render_states.remove(&object).is_some();
-        removed |= self.native_projection_mips.remove(&object).is_some();
+        removed |= self.clear_projected_mips_for_object(object);
         removed |= self.native_mode6_rasters.remove(&object).is_some();
         removed |= self.native_sprite_filtered_draws.remove(&object).is_some();
         self.discard_aux_masked_mode5_draw(object);
@@ -5058,25 +5328,27 @@ impl RuntimeTraceApi {
         source: i32,
         direction: i32,
     ) -> std::result::Result<(), u32> {
-        let Some(source_image) = self.graph_bitmap_image(source) else {
+        let Some(source_image) = self.graph_bitmap_image_cow(source) else {
             return Err(0x8000_000A);
         };
         if destination == source {
             return Err(0x8000_0009);
         }
+        let src_width = source_image.width;
+        let src_height = source_image.height;
         if !matches!(direction, 0 | 1) {
+            drop(source_image);
             let format = self.bitmap_formats.get(&source).copied().unwrap_or(2);
-            self.recreate_native_bitmap(
-                destination,
-                source_image.width,
-                source_image.height,
-                format,
-            );
+            self.recreate_native_bitmap(destination, src_width, src_height, format);
             return Err(0x8000_0016);
         }
-        let mut output = source_image.clone();
-        let width = source_image.width as usize;
-        let height = source_image.height as usize;
+        let width = src_width as usize;
+        let height = src_height as usize;
+        let mut output = DecodedImage {
+            width: src_width,
+            height: src_height,
+            rgba: vec![0; width * height * 4],
+        };
         for y in 0..height {
             for x in 0..width {
                 let source_x = if direction == 0 { width - 1 - x } else { x };
@@ -5086,6 +5358,7 @@ impl RuntimeTraceApi {
                 output.rgba[dst..dst + 4].copy_from_slice(&source_image.rgba[src..src + 4]);
             }
         }
+        drop(source_image);
         let format = self.bitmap_formats.get(&source).copied().unwrap_or(2);
         self.store_runtime_bitmap(destination, output, format);
         Ok(())
@@ -5097,7 +5370,7 @@ impl RuntimeTraceApi {
         destination: i32,
         source: i32,
     ) -> std::result::Result<(), u32> {
-        let Some(source_image) = self.graph_bitmap_image(source) else {
+        let Some(source_image) = self.graph_bitmap_image_cow(source) else {
             return Err(0x8000_000A);
         };
         if source_image.width < 2 || source_image.height < 2 {
@@ -5136,13 +5409,14 @@ impl RuntimeTraceApi {
                 }
             }
         }
+        drop(source_image);
         let format = self.bitmap_formats.get(&source).copied().unwrap_or(2);
         self.store_runtime_bitmap(destination, output, format);
         Ok(())
     }
 
     fn aspect_fit_graph_bitmap(&mut self, destination: i32, source: i32) -> bool {
-        let Some(source_image) = self.graph_bitmap_image(source) else {
+        let Some(source_image) = self.graph_bitmap_image_cow(source) else {
             return false;
         };
         let Some((destination_width, destination_height)) =
@@ -5164,6 +5438,7 @@ impl RuntimeTraceApi {
         let Some(scaled) = scale_decoded_image_fixed(&source_image, scale, scale) else {
             return false;
         };
+        drop(source_image);
         let mut output = DecodedImage {
             width: destination_width,
             height: destination_height,
@@ -5556,14 +5831,15 @@ impl RuntimeTraceApi {
             .graph_images
             .get(&source_key)
             .map(|image| crop_decoded_image(image, source_region));
-        let mask = self.graph_bitmap_image(mask_bitmap);
+        let mask = self.graph_bitmap_image_cow(mask_bitmap);
         let Some(masked) = source
             .as_ref()
-            .zip(mask.as_ref())
+            .zip(mask.as_deref())
             .and_then(|(source, mask)| apply_alpha_mask(source, mask))
         else {
             return;
         };
+        drop(mask);
         let width = masked.width as f32;
         let height = masked.height as f32;
         let key = format!("runtime:masked-node:{node}");
@@ -5801,7 +6077,10 @@ impl RuntimeTraceApi {
         // returned 0.
         self.clear_bitmap_text(surface);
         // So does its caret (child sprite 0).
-        if self.message_caret.is_some_and(|caret| caret.window == surface) {
+        if self
+            .message_caret
+            .is_some_and(|caret| caret.window == surface)
+        {
             self.message_caret = None;
         }
         self.graph_object_layers.remove(&surface);
@@ -7971,6 +8250,9 @@ impl RuntimeTraceApi {
             image = fit_decoded_image_canvas(&image, width, height);
         }
         let dimensions = (image.width, image.height);
+        self.frame_pixel_work = self
+            .frame_pixel_work
+            .saturating_add(u64::from(dimensions.0) * u64::from(dimensions.1) / 4);
         let key = format!("runtime:bitmap:{destination}");
         self.store_graph_image(key.clone(), image);
         self.graph_resources
@@ -8376,6 +8658,7 @@ impl RuntimeTraceApi {
         if !self.graph_images.contains_key(&source_key) {
             return None;
         }
+        self.snapshot_projected_mips_before_write(destination);
         let composite_key = format!("runtime:bitmap:{destination}");
         let destination_binding = self
             .resource_image_region(destination)
@@ -8421,8 +8704,10 @@ impl RuntimeTraceApi {
             let source_ref = self.graph_images.get(&source_key)?;
             let rx = source_region.x.max(0.0) as u32;
             let ry = source_region.y.max(0.0) as u32;
-            let src_w = (source_region.width.max(0.0) as u32).min(source_ref.width.saturating_sub(rx));
-            let src_h = (source_region.height.max(0.0) as u32).min(source_ref.height.saturating_sub(ry));
+            let src_w =
+                (source_region.width.max(0.0) as u32).min(source_ref.width.saturating_sub(rx));
+            let src_h =
+                (source_region.height.max(0.0) as u32).min(source_ref.height.saturating_sub(ry));
             let width = (x.max(0) as u32).saturating_add(src_w).max(1);
             let height = (y.max(0) as u32).saturating_add(src_h).max(1);
             DecodedImage {
@@ -8432,12 +8717,13 @@ impl RuntimeTraceApi {
             }
         };
         let source_ref = self.graph_images.get(&source_key)?;
-        let source_image: std::borrow::Cow<'_, DecodedImage> = if covers_whole(source_ref, source_region) {
-            std::borrow::Cow::Borrowed(source_ref)
-        } else {
-            std::borrow::Cow::Owned(crop_decoded_image(source_ref, source_region))
-        };
-
+        let source_image: std::borrow::Cow<'_, DecodedImage> =
+            if covers_whole(source_ref, source_region) {
+                std::borrow::Cow::Borrowed(source_ref)
+            } else {
+                std::borrow::Cow::Owned(crop_decoded_image(source_ref, source_region))
+            };
+        let src_pixels = u64::from(source_image.width) * u64::from(source_image.height);
         // sub_40A9E0: integer kernels of the target bitmap library. The
         // jump table maps 0x20 to mode 1 and 0xC0 to mode 5, and runs
         // 0x21..0x27 as modes 2..4 / 6..9 with `256 - p`. A format pair a
@@ -8447,7 +8733,7 @@ impl RuntimeTraceApi {
             (Some(sf), Some(df)) => Some(bitmap_blend::blit_mode_with_options(
                 &mut destination_image,
                 df,
-                &source_image,
+                source_image.as_ref(),
                 sf,
                 x,
                 y,
@@ -8470,13 +8756,13 @@ impl RuntimeTraceApi {
                 // Mode 128 copies the pixels in every native kernel
                 // (blit_copy); compositing it over the destination stacked
                 // the coverage of half-transparent bitmaps.
-                blit_decoded_image_raw_copy(&mut destination_image, &source_image, x, y);
+                blit_decoded_image_raw_copy(&mut destination_image, source_image.as_ref(), x, y);
             } else if alpha_parameter == 0 {
-                blit_decoded_image(&mut destination_image, &source_image, x, y, mode);
+                blit_decoded_image(&mut destination_image, source_image.as_ref(), x, y, mode);
             } else {
                 blit_decoded_image_parameter(
                     &mut destination_image,
-                    &source_image,
+                    source_image.as_ref(),
                     x,
                     y,
                     mode,
@@ -8484,6 +8770,8 @@ impl RuntimeTraceApi {
                 );
             }
         }
+        drop(source_image);
+        self.frame_pixel_work = self.frame_pixel_work.saturating_add(src_pixels / 4);
         self.store_graph_image(composite_key.clone(), destination_image);
         // sub_40A9E0 writes the existing bitmap's pixels; it does not allocate
         // another descriptor. Keep the binding generation, just as 90:15
@@ -9056,8 +9344,13 @@ impl RuntimeTraceApi {
 
     fn graph_draw_items_with_link_masks(&self, include_masks: bool) -> Vec<RuntimeGraphDrawItem> {
         let mask_owners = if include_masks {
-            self.graph91_sprite_relations.values().copied().collect::<BTreeSet<_>>()
-        } else { BTreeSet::new() };
+            self.graph91_sprite_relations
+                .values()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
         let mut items = Vec::new();
         // Compatibility-only title items are added only when the target graph
         // scripts have loaded resources but have not yet materialized matching
@@ -9107,6 +9400,15 @@ impl RuntimeTraceApi {
                         hit_id: layer.hit_id,
                     });
                 }
+                continue;
+            }
+            if self.native_backml_gpu_active == Some(*layer_id)
+                && self.graph90_background_class(*layer_id) == Some(NativeBackgroundClass::BackMl)
+                && self.graph91_multilayer_background.active
+            {
+                let (_, _, z) = self.layer_world_transform(*layer_id, layer);
+                let order_serial = self.display_order_serial(*layer_id, layer.owner_object);
+                self.push_backml_gpu_draw_items(*layer_id, z, order_serial, layer.hit_id, &mut items);
                 continue;
             }
             let backb_secondary = *layer_id == BACK_B_SECONDARY_LAYER_ID
@@ -9247,22 +9549,30 @@ impl RuntimeTraceApi {
             if opacity <= 0.001 && !is_link_mask {
                 continue;
             }
-            if !is_link_mask && layer.target_surface.is_some_and(|surface| {
-                self.graph_surfaces
-                    .get(&surface)
-                    .is_some_and(|record| !self.surface_display_chain_visible(surface, record))
-            }) {
+            if !is_link_mask
+                && layer.target_surface.is_some_and(|surface| {
+                    self.graph_surfaces
+                        .get(&surface)
+                        .is_some_and(|record| !self.surface_display_chain_visible(surface, record))
+                })
+            {
                 continue;
             }
             // A bitmap mutation may move an archive-backed slot to a runtime
             // image without reconfiguring its sprites (e.g. Graph90:13).
             // Resolve raw primary bindings live; retain generated mode rasters.
-            let raw_sprite = self.display_tree.kind(layer.owner_object.unwrap_or(*layer_id))
+            let raw_sprite = self
+                .display_tree
+                .kind(layer.owner_object.unwrap_or(*layer_id))
                 == Some(NativeDisplayKind::Sprite)
                 && (!layer.key.starts_with("runtime:") || layer.key.starts_with("runtime:bitmap:"));
-            let primary = node_properties.or(owner_properties).and_then(|p| p.format_resource);
+            let primary = node_properties
+                .or(owner_properties)
+                .and_then(|p| p.format_resource);
             let primary_key = primary.and_then(|bitmap| self.resolve_resource_key(bitmap));
-            if raw_sprite && primary.is_some() && primary_key.is_none() { continue; }
+            if raw_sprite && primary.is_some() && primary_key.is_none() {
+                continue;
+            }
             let draw_key = self
                 .aux_masked_sprites
                 .get(layer_id)
@@ -10511,6 +10821,7 @@ struct RuntimeFrameReport {
 /// Scheduler passes a frame may add for threads that yielded: about the
 /// iterations the target's main loop runs in one 60 Hz frame period.
 const MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME: usize = 15;
+const MAX_EXTRA_PASS_PIXEL_WORK: u64 = 800_000;
 
 #[derive(Clone)]
 struct CachedGraphTexture {
@@ -10539,7 +10850,9 @@ impl RuntimeEngine {
             4096,
         );
         vm.set_native_abi_profile(profile.abi);
+        vm.set_native_abi_extensions(profile.abi_extensions);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
+        vm.set_unicode_glyph_bridge(profile.unicode_glyph_bridge);
         encoding.configure_vm(&mut vm);
         vm.start(&program);
         Ok(Self {
@@ -10566,30 +10879,64 @@ impl RuntimeEngine {
         })
     }
 
-    /// Sys80:6B status 5: sub_48D480 leaves its main loop and initializes the
-    /// engine again from the selected bootstrap. A fresh engine over the new
-    /// root replaces this one; on failure the old (halted) engine stays.
+    /// Sys80:6B status 5 / hosted Sys80:E1 self-restart: sub_48D480 leaves its
+    /// main loop and initializes the engine again from the selected bootstrap.
+    /// A fresh engine over the new root replaces this one; on failure the old
+    /// (halted) engine stays.
     fn take_restart(&mut self) -> Option<Self> {
         let (root, archive, file) = self.api.native_system.bootstrap_request.take()?;
-        let native_root = match root {
-            Some(root) => {
-                let path =
-                    runtime_file_path_from_root(&self.api.manager, &self.api.native_root, &root)?;
-                if !path.is_dir() {
-                    tracing::warn!(root, "bootstrap root does not exist");
+        let (native_root, manager) = if root.is_none()
+            && let Some(policy) = file_policy::active()
+        {
+            // Hosted web/mobile sessions run over a virtual/policy-backed root
+            // rather than a direct filesystem path. Reopen via the active
+            // FilePolicy with archive language cleared so ipl._bp picks up
+            // freshly persisted user settings (e.g. language in BGI.gdb).
+            let manager = match self
+                .api
+                .manager
+                .for_native_bootstrap(None)
+                .or_else(|_| {
+                    policy
+                        .open_manager_with_encoding(self.encoding.system())
+                        .and_then(|manager| manager.for_native_bootstrap(None))
+                })
+            {
+                Ok(manager) => manager,
+                Err(err) => {
+                    tracing::warn!(%err, "hosted bootstrap policy manager unusable");
                     return None;
                 }
-                path
-            }
-            None => self.api.native_root.clone(),
-        };
-        let manager = match self.encoding.open_game(&native_root).and_then(|manager|
-            manager.for_native_bootstrap(self.api.manager.archive_language())) {
-            Ok(manager) => manager,
-            Err(err) => {
-                tracing::warn!(%err, root = %native_root.display(), "bootstrap root unusable");
-                return None;
-            }
+            };
+            (self.api.native_root.clone(), manager)
+        } else {
+            let native_root = match root {
+                Some(root) => {
+                    let path = runtime_file_path_from_root(
+                        &self.api.manager,
+                        &self.api.native_root,
+                        &root,
+                    )?;
+                    if !path.is_dir() {
+                        tracing::warn!(root, "bootstrap root does not exist");
+                        return None;
+                    }
+                    path
+                }
+                None => self.api.native_root.clone(),
+            };
+            let manager = match self
+                .encoding
+                .open_game(&native_root)
+                .and_then(|manager| manager.for_native_bootstrap(self.api.manager.archive_language()))
+            {
+                Ok(manager) => manager,
+                Err(err) => {
+                    tracing::warn!(%err, root = %native_root.display(), "bootstrap root unusable");
+                    return None;
+                }
+            };
+            (native_root, manager)
         };
         let bytes = match manager.read_decoded_from_archive(&archive, &file) {
             Ok(bytes) => bytes,
@@ -10607,10 +10954,26 @@ impl RuntimeEngine {
             self.options.fail_on_stub,
             self.api.native_dialog_presentation,
             self.encoding,
-        ).map_err(|error| tracing::warn!(%error, "bootstrap native profile rejected")).ok()?;
+        )
+        .map_err(|error| tracing::warn!(%error, "bootstrap native profile rejected"))
+        .ok()?;
         if self.api.host_realtime_clock {
             engine.use_host_clock();
         }
+        // Preserve host-session policies across in-process restarts.
+        engine.api.desktop_display_size = self.api.desktop_display_size;
+        engine.api.host.enabled = self.api.host.enabled;
+        engine.api.host.input_trace = self.api.host.input_trace;
+        engine.api.native_dialog_presentation = self.api.native_dialog_presentation;
+        engine.api.debug_graph = self.api.debug_graph;
+        engine.api.trace_render_tree = self.api.trace_render_tree;
+        engine.api.auto_title_click = self.api.auto_title_click;
+        engine.api.auto_user_click = self.api.auto_user_click;
+        engine.api.title_compatibility_render_fallback =
+            self.api.title_compatibility_render_fallback;
+        engine.api.legacy_scenario_mode_input = self.api.legacy_scenario_mode_input;
+        engine.api.call_coverage_enabled = self.api.call_coverage_enabled;
+        engine.api.bootstrap_restarted = true;
         tracing::info!(
             archive,
             file,
@@ -10750,14 +11113,23 @@ impl RuntimeEngine {
         // engine pause/jump filtering. Modal-host waits do not add records.
         self.api.native_system.frame_history.push_front(audio_elapsed_ms as u32 as i32);
         self.api.native_system.frame_history.truncate(600);
+        self.api.frame_pixel_work = 0;
+        self.api.load_pacing_yielded = false;
+        self.api.frame_load_pacing_enabled = true;
         let prev_defer_backf = self.api.defer_backf_refresh;
         let prev_defer_mode5 = self.api.defer_mode5_resync;
         self.api.defer_backf_refresh = true;
         self.api.defer_mode5_resync = true;
         let mut changes = self.api.display_changes;
         let mut report = self.run_native_pass(pacing, elapsed_ms);
+        self.api.frame_load_pacing_enabled = false;
         // Input edges are visible for one cooperative main-loop pass.
         self.api.finish_native_tick_input();
+        if self.api.load_pacing_yielded {
+            self.api.defer_backf_refresh = prev_defer_backf;
+            self.api.defer_mode5_resync = prev_defer_mode5;
+            return report;
+        }
         // The target's main loop (sub_48C990) runs a sub_48CD70
         // scheduler pass per iteration and waits only about a millisecond
         // between iterations (sub_493AE0 -> sub_4527C0), while a frame is
@@ -10773,9 +11145,14 @@ impl RuntimeEngine {
         // runs another pass at its time only while the last one created or
         // released a display object and a thread yielded: what such a thread
         // does next is on screen with the frame, as in the target.
+        // Cap extra passes once heavy image/pixel work (e.g. a full-screen CG
+        // decode during rapid clicks or Ctrl-skip) has already filled the frame
+        // budget, so lightweight UI rebuilds remain flicker-free while heavy
+        // scene transitions yield cleanly to the browser presenter.
         let mut extra_passes = 0;
         while report.yields > 0
             && self.api.display_changes != changes
+            && self.api.frame_pixel_work < MAX_EXTRA_PASS_PIXEL_WORK
             && extra_passes < MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME
         {
             changes = self.api.display_changes;
@@ -11207,8 +11584,8 @@ mod directshow_movie_tests {
         api.set_graph_object_draw_enabled(sprite, true);
         let mut presenter = CpuPresenter::default();
         assert_eq!(pixel(presenter.frame(&mut api)), [0, 0, 200]);
-        api.graph_scheduler_enabled = false;
-        let deadline = api.graph_next_present_ms;
+        api.graph_presentation.set_enabled(false);
+        let deadline = api.graph_presentation.next_ms();
         api.replace_graph_bitmap_pixels(10, solid([0, 200, 0]));
 
         let handle = 10; // Deliberate collision with the scene bitmap slot.
@@ -11252,7 +11629,7 @@ mod directshow_movie_tests {
             retained,
             "no duplicate composition without a new sample"
         );
-        assert_eq!(api.graph_next_present_ms, deadline);
+        assert_eq!(api.graph_presentation.next_ms(), deadline);
 
         api.store_movie_frame(graph_effect::MovieFrameUpdate {
             bitmap: handle,
@@ -11288,7 +11665,7 @@ mod directshow_movie_tests {
         });
         assert_eq!(api.graph_resources[&10].generation, generation);
         assert_eq!(pixel(presenter.frame(&mut api)), [0, 0, 200]);
-        api.graph_scheduler_enabled = true;
+        api.graph_presentation.set_enabled(true);
         api.engine_time_ms += 1000;
         assert_eq!(pixel(presenter.frame(&mut api)), [200, 200, 0]);
     }
@@ -11436,14 +11813,51 @@ mod input_tests {
     #[test]
     fn unknown_native_host_calls_fail_without_acknowledgement() {
         use ethornell_vm::{NativeCallFrame, NativeOpcode, VmError};
-        let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
-        let mut call = NativeCallFrame::new(NativeOpcode { group:0x80,id:u16::MAX },vec![]);
-        assert!(matches!(ethornell_vm::SysApi::call_sys(&mut api,&mut call),Err(VmError::UnknownDispatch { group:0x80,id:u16::MAX })));
-        let mut call = NativeCallFrame::new(NativeOpcode { group:0x91,id:u16::MAX },vec![]);
-        assert!(matches!(ethornell_vm::GraphApi::call_graph(&mut api,&mut call),Err(VmError::UnknownDispatch { group:0x91,id:u16::MAX })));
-        let mut call = NativeCallFrame::new(NativeOpcode { group:0xa0,id:u16::MAX },vec![]);
-        assert!(matches!(ethornell_vm::SoundApi::call_sound(&mut api,&mut call),Err(VmError::UnknownDispatch { group:0xa0,id:u16::MAX })));
+        let mut call = NativeCallFrame::new(
+            NativeOpcode {
+                group: 0x80,
+                id: u16::MAX,
+            },
+            vec![],
+        );
+        assert!(matches!(
+            ethornell_vm::SysApi::call_sys(&mut api, &mut call),
+            Err(VmError::UnknownDispatch {
+                group: 0x80,
+                id: u16::MAX
+            })
+        ));
+        let mut call = NativeCallFrame::new(
+            NativeOpcode {
+                group: 0x91,
+                id: u16::MAX,
+            },
+            vec![],
+        );
+        assert!(matches!(
+            ethornell_vm::GraphApi::call_graph(&mut api, &mut call),
+            Err(VmError::UnknownDispatch {
+                group: 0x91,
+                id: u16::MAX
+            })
+        ));
+        let mut call = NativeCallFrame::new(
+            NativeOpcode {
+                group: 0xa0,
+                id: u16::MAX,
+            },
+            vec![],
+        );
+        assert!(matches!(
+            ethornell_vm::SoundApi::call_sound(&mut api, &mut call),
+            Err(VmError::UnknownDispatch {
+                group: 0xa0,
+                id: u16::MAX
+            })
+        ));
     }
 
     #[test]
@@ -11480,7 +11894,10 @@ mod input_tests {
         // Release, Sys80:5F, rebuild: the shape of Wonderful Everyday's
         // button bar between two lines. The rebuild belongs to the same
         // frame; a thread that only polls and yields does not get more passes.
-        let instruction = |offset: u64, name: &'static str, raw: Vec<u8>, operands: Vec<BpOperand>| BpInstruction {
+        let instruction = |offset: u64,
+                           name: &'static str,
+                           raw: Vec<u8>,
+                           operands: Vec<BpOperand>| BpInstruction {
             offset,
             opcode: BpOpcode::Known { code: raw[0], name },
             operands: operands.into_boxed_slice(),
@@ -11549,7 +11966,10 @@ mod input_tests {
         // processor again, yields, then releases it with its window). The
         // release belongs to the same frame, so the rebuilt buttons are never
         // on screen.
-        let instruction = |offset: u64, name: &'static str, raw: Vec<u8>, operands: Vec<BpOperand>| BpInstruction {
+        let instruction = |offset: u64,
+                           name: &'static str,
+                           raw: Vec<u8>,
+                           operands: Vec<BpOperand>| BpInstruction {
             offset,
             opcode: BpOpcode::Known { code: raw[0], name },
             operands: operands.into_boxed_slice(),
@@ -12824,12 +13244,16 @@ mod input_tests {
 
     #[test]
     fn native_filter_reuses_pixels_and_invalidates_on_parameter_change() {
-        let manager = ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
         api.screen_width = 8;
         api.screen_height = 8;
-        let Value::Int(filter) = call_graph(&mut api, 0x90, 0x60, &mut Vec::new()).unwrap() else { panic!() };
-        api.configure_native_filter(0x65, &[filter, 0xff0000, 128, 0]).unwrap();
+        let Value::Int(filter) = call_graph(&mut api, 0x90, 0x60, &mut Vec::new()).unwrap() else {
+            panic!()
+        };
+        api.configure_native_filter(0x65, &[filter, 0xff0000, 128, 0])
+            .unwrap();
         let key = format!("runtime:filter:{filter}");
         let first = api.graph_images[&key].clone();
         let revision = api.graph_image_revision(&key);
@@ -12844,10 +13268,17 @@ mod input_tests {
         api.refresh_native_filters();
         assert_ne!(api.graph_image_revision(&key), revision);
         assert_ne!(api.graph_images[&key], first);
-        api.store_runtime_bitmap(13, DecodedImage {
-            width: 8, height: 8, rgba: vec![0; 8 * 8 * 4],
-        }, 3);
-        api.configure_native_filter(0x66, &[filter, 0, 0xff0000, 13, 0, 128, 0]).unwrap();
+        api.store_runtime_bitmap(
+            13,
+            DecodedImage {
+                width: 8,
+                height: 8,
+                rgba: vec![0; 8 * 8 * 4],
+            },
+            3,
+        );
+        api.configure_native_filter(0x66, &[filter, 0, 0xff0000, 13, 0, 128, 0])
+            .unwrap();
         let revision = api.graph_image_revision(&key);
         let mask_key = api.graph_resources[&13].key.clone();
         let mut mask = api.graph_images[&mask_key].clone();
@@ -12911,7 +13342,11 @@ mod input_tests {
         // Wonderful Everyday's boot script sets 0x80000004: ignored.
         let mut unknown_property = vec![Value::Int(0x8000_0004_u32 as i32), Value::Int(1)];
         call_graph(&mut api, 0x91, 0x9a, &mut unknown_property).unwrap();
-        assert!(!api.graph_config.text_global_properties.contains_key(&0x8000_0004));
+        assert!(
+            !api.graph_config
+                .text_global_properties
+                .contains_key(&0x8000_0004)
+        );
 
         assert!(api.graph_surfaces[&surface].isolated_group);
         assert_eq!(api.graph_surfaces[&surface].line_spacing_percent, 50);
@@ -13355,14 +13790,13 @@ mod input_tests {
             .iter()
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
-        // The cell has no antialiased tones, but sub_40B1B0 blends it in
-        // pixel pairs: two ink pixels are copied raw (alpha byte 255
-        // included), an ink pixel paired with background takes the 7-bit
-        // weight 127 (255 -> 253) and keeps the fourth byte (0).
-        assert_eq!(
-            colors,
-            [[0, 0, 0, 0], [253, 0, 0, 0], [255, 0, 0, 255]].into()
-        );
+        // Direct bitmap text renders antialiased ink onto the format-1 bitmap
+        // so small variable-weight CJK glyphs stay legible at 10-16 px. Every
+        // pixel must remain pure red (no green/blue bleed) with both empty
+        // background and full-intensity ink present.
+        assert!(colors.contains(&[0, 0, 0, 0]));
+        assert!(colors.contains(&[255, 0, 0, 255]));
+        assert!(colors.iter().all(|c| c[1] == 0 && c[2] == 0));
         {
             // Nothing is drawn below the cell height.
             assert!((12..16).all(|row| {
@@ -13405,17 +13839,17 @@ mod input_tests {
 
         let mut scheduler = vec![Value::Int(0)];
         call_graph(&mut api, 0x90, 0x01, &mut scheduler).unwrap();
-        assert!(!api.graph_scheduler_enabled);
+        assert!(!api.graph_presentation.enabled());
 
         let mut frame_rate = vec![Value::Int(1000)];
         call_graph(&mut api, 0x90, 0x02, &mut frame_rate).unwrap();
-        assert_eq!(api.graph_frame_interval_ms, 1);
+        assert_eq!(api.graph_presentation.interval_ms(), 1);
         let mut invalid_frame_rate = vec![Value::Int(1001)];
         assert!(call_graph(&mut api, 0x90, 0x02, &mut invalid_frame_rate).is_err());
         // Wonderful Everyday's boot script passes 0: the rate stays.
         let mut zero_frame_rate = vec![Value::Int(0)];
         call_graph(&mut api, 0x90, 0x02, &mut zero_frame_rate).unwrap();
-        assert_eq!(api.graph_frame_interval_ms, 1);
+        assert_eq!(api.graph_presentation.interval_ms(), 1);
         let mut negative_frame_rate = vec![Value::Int(-1)];
         assert!(call_graph(&mut api, 0x90, 0x02, &mut negative_frame_rate).is_err());
 
@@ -13428,16 +13862,16 @@ mod input_tests {
         let bitmap = 3790;
         let mut create = vec![Value::Int(bitmap)];
         call_graph(&mut api, 0x90, 0x04, &mut create).unwrap();
-        assert_eq!(api.bitmap_dimensions[&bitmap], (1280, 720));
+        assert_eq!(api.bitmap_dimensions[&bitmap], (800, 600));
         assert_eq!(api.bitmap_formats[&bitmap], 1);
-        assert_eq!(api.graph_surfaces[&bitmap].width, 1280.0);
-        assert_eq!(api.graph_surfaces[&bitmap].height, 720.0);
+        assert_eq!(api.graph_surfaces[&bitmap].width, 800.0);
+        assert_eq!(api.graph_surfaces[&bitmap].height, 600.0);
         assert!(!api.graph_config.bitmap_priorities.contains_key(&bitmap));
 
         let prioritized = 3791;
         let mut create_prioritized = vec![Value::Int(prioritized), Value::Int(1791)];
         call_graph(&mut api, 0x90, 0x05, &mut create_prioritized).unwrap();
-        assert_eq!(api.bitmap_dimensions[&prioritized], (1280, 720));
+        assert_eq!(api.bitmap_dimensions[&prioritized], (800, 600));
         assert_eq!(api.graph_config.bitmap_priorities[&prioritized], 1791);
         let captured = &api.graph_resources[&prioritized];
         assert_eq!(
@@ -13827,18 +14261,30 @@ mod input_tests {
         // dimensions and resource identity, rather than creating screen size.
         api.recreate_native_bitmap(129, 2, 1, 1);
         let mut capture = [129, 0, 0, 71].map(Value::Int).to_vec();
-        assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut capture).unwrap(), Value::Int(0));
+        assert_eq!(
+            call_graph(&mut api, 0x91, 0x05, &mut capture).unwrap(),
+            Value::Int(0)
+        );
         let captured = api.graph_bitmap_image(129).unwrap();
         assert_eq!((captured.width, captured.height), (2, 1));
         assert_eq!(&captured.rgba[..4], &[200, 100, 50, 255]);
         let mut outside = [129, -1, 0, 71].map(Value::Int).to_vec();
         call_graph(&mut api, 0x91, 0x05, &mut outside).unwrap();
-        assert_eq!(&api.graph_bitmap_image(129).unwrap().rgba[..4], &[0, 0, 0, 255]);
+        assert_eq!(
+            &api.graph_bitmap_image(129).unwrap().rgba[..4],
+            &[0, 0, 0, 255]
+        );
         let mut missing = [130, 0, 0, 71].map(Value::Int).to_vec();
-        assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut missing).unwrap(), Value::Int(2));
+        assert_eq!(
+            call_graph(&mut api, 0x91, 0x05, &mut missing).unwrap(),
+            Value::Int(2)
+        );
         api.recreate_native_bitmap(130, 1, 1, 2);
         let mut incompatible = [130, 0, 0, 71].map(Value::Int).to_vec();
-        assert_eq!(call_graph(&mut api, 0x91, 0x05, &mut incompatible).unwrap(), Value::Int(1));
+        assert_eq!(
+            call_graph(&mut api, 0x91, 0x05, &mut incompatible).unwrap(),
+            Value::Int(1)
+        );
     }
 
     #[test]
@@ -15733,13 +16179,22 @@ mod input_tests {
         let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut vec![]).unwrap() else {
             panic!()
         };
-        assert_eq!(api.graph91_object_get_property(sprite, 0x10, 0), Ok(vec![-1]));
+        assert_eq!(
+            api.graph91_object_get_property(sprite, 0x10, 0),
+            Ok(vec![-1])
+        );
         let mut configure = [sprite, 10, 20, 501, 1, 32, 123].map(Value::Int).to_vec();
         call_graph(&mut api, 0x90, 0x56, &mut configure).unwrap();
-        assert_eq!(api.graph91_object_get_property(sprite, 0x10, 0), Ok(vec![501]));
+        assert_eq!(
+            api.graph91_object_get_property(sprite, 0x10, 0),
+            Ok(vec![501])
+        );
         let mut property = [sprite, 0x10, 502, -999].map(Value::Int).to_vec();
         call_graph(&mut api, 0x90, 0x38, &mut property).unwrap();
-        assert_eq!(api.graph91_object_get_property(sprite, 0x10, 0), Ok(vec![502]));
+        assert_eq!(
+            api.graph91_object_get_property(sprite, 0x10, 0),
+            Ok(vec![502])
+        );
         assert!(property.is_empty());
         let layer = &api.graph_layers[&sprite];
         assert_eq!(
@@ -15766,7 +16221,10 @@ mod input_tests {
                 .insert("target-object-mode".into(), mode);
             let mut ignored = [sprite, 0x10, -1, 0].map(Value::Int).to_vec();
             call_graph(&mut api, 0x90, 0x38, &mut ignored).unwrap();
-            assert_eq!(api.graph91_object_get_property(sprite, 0x10, 0), Ok(vec![502]));
+            assert_eq!(
+                api.graph91_object_get_property(sprite, 0x10, 0),
+                Ok(vec![502])
+            );
             assert_eq!(
                 api.graph_object_properties[&sprite].format_resource,
                 Some(502)
@@ -16491,7 +16949,8 @@ mod input_tests {
                 clip: None,
             },
         );
-        api.graph_object_layers.insert(target, [target].into_iter().collect());
+        api.graph_object_layers
+            .insert(target, [target].into_iter().collect());
         let mut create = vec![Value::Int(target)];
         let handle = match call_graph(&mut api, 0x90, 0xd0, &mut create).unwrap() {
             Value::Int(handle) => handle,
@@ -16509,9 +16968,11 @@ mod input_tests {
         // Like sub_46CBC0 -> sub_477650, a higher input scope blocks the
         // wrapper even when its rectangle contains the pointer.
         let scope = api.graph90_native_sort_key(handle).unwrap_or_default();
-        api.registered_pointer_input_scopes.register((scope + 1) as i32);
+        api.registered_pointer_input_scopes
+            .register((scope + 1) as i32);
         assert_eq!(api.graph_knob_at_point((110.0, 210.0)), None);
-        api.registered_pointer_input_scopes.unregister_one((scope + 1) as i32);
+        api.registered_pointer_input_scopes
+            .unregister_one((scope + 1) as i32);
         let mut disable_wheel = vec![Value::Int(0)];
         assert_eq!(
             call_graph(&mut api, 0x90, 0xdd, &mut disable_wheel).unwrap(),
@@ -18252,7 +18713,11 @@ mod input_tests {
         api.start_native_message(" part two.".into(), Some(window));
         // The page keeps the window's whole width: the first part doesn't
         // reflow.
-        assert!(api.text_runtime.current_visible_text().starts_with(&first_layout));
+        assert!(
+            api.text_runtime
+                .current_visible_text()
+                .starts_with(&first_layout)
+        );
         assert_eq!(
             api.window_text_state(Some(window)).width,
             1128.0 - api.surface_text_states[&window].cursor_x as f32
@@ -18452,11 +18917,12 @@ mod input_tests {
 
         // Graph92:8E clears both.
         call_graph(&mut api, 0x92, 0x8e, &mut vec![Value::Int(window)]).unwrap();
-        assert!(api
-            .text_nodes
-            .values()
-            .filter(|node| node.target_surface == Some(window))
-            .all(|node| node.text.is_empty()));
+        assert!(
+            api.text_nodes
+                .values()
+                .filter(|node| node.target_surface == Some(window))
+                .all(|node| node.text.is_empty())
+        );
         assert_eq!(api.surface_text_states[&window].cursor_x, home.cursor_x);
         assert_eq!(api.surface_text_states[&window].cursor_y, home.cursor_y);
     }
@@ -18470,8 +18936,11 @@ mod input_tests {
         api.graph_surfaces
             .insert(window, RuntimeSurface::display(window, 1128.0, 400.0));
         api.reset_window_text_cursor(window);
-        let without_spaces =
-            |text: &str| text.chars().filter(|ch| !ch.is_whitespace()).collect::<String>();
+        let without_spaces = |text: &str| {
+            text.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
 
         // A skipped line extended in parts: the second part starts where
         // the first one ends, near the right edge, goes on to the edge and
@@ -18860,7 +19329,8 @@ mod input_tests {
             Value::Int(0x00FF_FFFF),
         ];
 
-        let _ = call_graph(&mut api, 0x91, 0x9c, &mut args).unwrap();
+        let result = call_graph(&mut api, 0x91, 0x9c, &mut args).unwrap();
+        assert_eq!(result, Value::Int(1));
 
         assert!(args.is_empty());
         assert!(
@@ -19297,7 +19767,10 @@ mod input_tests {
         // logwnd._bp calls 92:1B(B, X, 1) once per entry; through the VM the
         // call must receive all three arguments (it was a stub without an
         // arity, which got none).
-        let instruction = |offset: u64, name: &'static str, raw: Vec<u8>, operands: Vec<BpOperand>| BpInstruction {
+        let instruction = |offset: u64,
+                           name: &'static str,
+                           raw: Vec<u8>,
+                           operands: Vec<BpOperand>| BpInstruction {
             offset,
             opcode: BpOpcode::Known { code: raw[0], name },
             operands: operands.into_boxed_slice(),
@@ -19410,7 +19883,13 @@ mod input_tests {
         assert_eq!(copied.rgba, image.rgba);
         let mut composed = glyph;
         assert!(crate::bitmap_blend::blit_alpha_over_parameter(
-            &mut composed, 2, &copied, 2, -8, -8, 64
+            &mut composed,
+            2,
+            &copied,
+            2,
+            -8,
+            -8,
+            64
         ));
         let at = |x: usize, y: usize| composed.rgba[(y * 5 + x) * 4..][..4].to_vec();
         assert_eq!(at(2, 2), [0, 0, 0, 255]);
@@ -21479,9 +21958,18 @@ mod input_tests {
         assert!(api.pending_input_consumed);
         assert_eq!(api.pending_click, None);
         assert!(!api.mouse_pressed);
-        assert!(!api.input_physically_held.contains(&super::INPUT_DESCRIPTOR_MOUSE_LEFT));
-        assert!(!api.input_down_descriptors.contains(&super::INPUT_DESCRIPTOR_MOUSE_LEFT));
-        assert_eq!(SysApi::read_input_state(&mut api, super::INPUT_DESCRIPTOR_MOUSE_LEFT), 0);
+        assert!(
+            !api.input_physically_held
+                .contains(&super::INPUT_DESCRIPTOR_MOUSE_LEFT)
+        );
+        assert!(
+            !api.input_down_descriptors
+                .contains(&super::INPUT_DESCRIPTOR_MOUSE_LEFT)
+        );
+        assert_eq!(
+            SysApi::read_input_state(&mut api, super::INPUT_DESCRIPTOR_MOUSE_LEFT),
+            0
+        );
 
         api.finish_native_tick_input();
         super::apply_runtime_input_event(
@@ -23205,7 +23693,7 @@ impl RuntimeTraceApi {
             }
             let (Some(base), Some(mask)) = (
                 self.graph_images.get(&base_key),
-                self.graph_bitmap_image(aux),
+                self.graph_bitmap_image_cow(aux),
             ) else {
                 continue;
             };
@@ -23245,6 +23733,7 @@ impl RuntimeTraceApi {
                     };
                 }
             }
+            drop(mask);
             self.store_graph_image(key.clone(), out);
             next.insert(sprite, (key, signature));
         }
@@ -23572,11 +24061,19 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                     }
                     return Ok(Some(self.host.request_retry(text(2), file)));
                 }
-                if (g == 0x80 && matches!(id, 0x3B | 0x3F | 0xE1 | 0xF0..=0xFC))
+                if g == 0x80
+                    && id == 0xE1
+                    && let Some(Value::Str(command)) = args.get(1)
+                    && self.is_self_restart_command(command)
+                {
+                    return Ok(None);
+                }
+                if (g == 0x80 && matches!(id, 0x3B | 0x3F | 0xE1 | 0xF0..=0xF7 | 0xF9..=0xFC))
                     || (g == 0x81 && matches!(id, 0x20 | 0x22..=0x26 | 0x38 | 0x3A | 0x3B))
                     || (g == 0xB0 && id == 0xF0)
                 {
                     self.last_native_call = Some(*opcode);
+                    self.host.unsupported("filesystem/platform/installer");
                     return Err(VmError::Runtime(
                         "unsupported filesystem/platform/installer host capability".into(),
                     ));
@@ -23596,6 +24093,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                     )
                 } else if g == 0xB0 && matches!(id, 0x84..=0x8F) {
                     self.last_native_call = Some(*opcode);
+                    self.host.unsupported("host dialog/input/media retry");
                     return Err(VmError::Runtime(
                         "unsupported host dialog/input/media retry capability".into(),
                     ));
@@ -23746,13 +24244,64 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         bytes
     }
 
+    fn load_file_bytes_range(
+        &mut self,
+        archive: &str,
+        file: &str,
+        offset: usize,
+        length: usize,
+    ) -> Option<(Vec<u8>, usize)> {
+        if file.eq_ignore_ascii_case("main") {
+            let bytes = self.load_file_bytes(archive, file)?;
+            let total = bytes.len();
+            if offset >= total || length == 0 {
+                return Some((Vec::new(), total));
+            }
+            return Some((
+                bytes[offset..offset.saturating_add(length).min(total)].to_vec(),
+                total,
+            ));
+        }
+        // Reuse bytes already resident in a BGM slot (e.g. Sys81:30 reading
+        // the 64-byte BW header right after SoundLoadBgm loaded the same track).
+        if user_files::named_archive(archive)
+            && file_policy::active().is_none_or(|_| user_files::authorized_archive_arg(archive))
+            && let Some(entry) = find_runtime_resource(&self.manager, archive, file)
+        {
+            let resolved_archive = entry
+                .archive_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(archive);
+            if let Some(existing) = self
+                .bgm_slots
+                .values()
+                .flat_map(|slot| std::iter::once(&slot.asset).chain(slot.loop_asset.iter()))
+                .find(|asset| {
+                    asset.archive.eq_ignore_ascii_case(resolved_archive)
+                        && (asset.file.eq_ignore_ascii_case(&entry.entry_name)
+                            || asset.file.eq_ignore_ascii_case(file))
+                })
+            {
+                let total = existing.bytes.len();
+                let slice = if offset >= total || length == 0 {
+                    Vec::new()
+                } else {
+                    existing.bytes[offset..offset.saturating_add(length).min(total)].to_vec()
+                };
+                return Some((slice, total));
+            }
+        }
+        user_files::read_runtime_bytes_range(&self.manager, archive, file, offset, length)
+    }
+
     fn file_exists(&mut self, archive: &str, file: &str) -> bool {
         self.cached_file_exists(archive, file)
     }
 
     fn read_disk_file(&mut self, path: &str) -> Option<Vec<u8>> {
         if let Some(policy) = file_policy::active() {
-            return policy.read_loose(&file_policy::user_data_alias(path)).ok();
+            return policy.read_loose(&policy.resolve_user_alias(path)).ok();
         }
         let host = find_runtime_file_from_root(&self.manager, &self.native_root, "", path)?;
         host.is_file().then(|| std::fs::read(&host).ok()).flatten()
@@ -23760,7 +24309,9 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
 
     fn disk_file_exists(&mut self, path: &str) -> bool {
         if let Some(policy) = file_policy::active() {
-            return policy.user_metadata(path).is_some_and(|meta| !meta.is_dir());
+            return policy
+                .user_metadata(path)
+                .is_some_and(|meta| !meta.is_dir());
         }
         find_runtime_file_from_root(&self.manager, &self.native_root, "", path)
             .is_some_and(|host| host.is_file())
@@ -23993,28 +24544,46 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                 ArchiveLanguage::Korean => 0x0412,
             };
         }
-        let locale = std::env::var("LC_ALL").or_else(|_| std::env::var("LC_MESSAGES"))
-            .or_else(|_| std::env::var("LANG")).unwrap_or_default().to_ascii_lowercase();
-        if locale.starts_with("ja") { 0x0411 }
-        else if locale.starts_with("zh_tw") || locale.starts_with("zh_hk") { 0x0404 }
-        else if locale.starts_with("zh") { 0x0804 }
-        else if locale.starts_with("ko") { 0x0412 }
-        else { 0x0409 }
+        let locale = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LC_MESSAGES"))
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if locale.starts_with("ja") {
+            0x0411
+        } else if locale.starts_with("zh_tw") || locale.starts_with("zh_hk") {
+            0x0404
+        } else if locale.starts_with("zh") {
+            0x0804
+        } else if locale.starts_with("ko") {
+            0x0412
+        } else {
+            0x0409
+        }
     }
 
-    fn register_installation(&mut self, company: &str, product: &str, folder: &str) -> ethornell_vm::VmResult<()> {
+    fn register_installation(
+        &mut self,
+        company: &str,
+        product: &str,
+        folder: &str,
+    ) -> ethornell_vm::VmResult<()> {
         // BP 0x73 / FD sub_486710: a persistent company/product folder record.
         // Keep this in the host-owned user capability instead of HKLM.
         const PATH: &str = "bgi-user/installations.json";
         let mut records: BTreeMap<String, String> = match self.read_user_file_bytes(PATH) {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| ethornell_vm::VmError::Runtime(format!("installation metadata: {error}")))?,
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                ethornell_vm::VmError::Runtime(format!("installation metadata: {error}"))
+            })?,
             None => BTreeMap::new(),
         };
         let key = serde_json::to_string(&(company, product)).expect("strings serialize");
         records.insert(key, format!("\"{folder}\""));
         let bytes = serde_json::to_vec(&records).expect("string records serialize");
         if !self.write_file_bytes(PATH, &bytes) {
-            return Err(ethornell_vm::VmError::Runtime("cannot persist installation metadata".into()));
+            return Err(ethornell_vm::VmError::Runtime(
+                "cannot persist installation metadata".into(),
+            ));
         }
         Ok(())
     }
@@ -24028,7 +24597,11 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             caption.to_string()
         };
         if !self.native_dialog_presentation {
-            tracing::warn!(caption, message = text, "native message (offscreen; dialog suppressed)");
+            tracing::warn!(
+                caption,
+                message = text,
+                "native message (offscreen; dialog suppressed)"
+            );
             return;
         }
         host_dialog::show_message(
@@ -24095,6 +24668,18 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         ok
     }
 
+    fn write_error_log(&mut self, path: &str, bytes: &[u8]) {
+        if file_policy::active().is_some() {
+            tracing::warn!(
+                path,
+                size = bytes.len(),
+                "skipping BGIError.txt write under hosted file policy"
+            );
+            return;
+        }
+        let _ = self.write_file_bytes(path, bytes);
+    }
+
     fn read_user_file_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
         if let Some(policy) = file_policy::active() {
             let result = policy.read_user(path);
@@ -24132,7 +24717,12 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     ) -> Vec<String> {
         if let Some(policy) = file_policy::active() {
             return policy
-                .enumerate_user(&user_files::native_enumeration_pattern(pattern), recursive, max_count, false)
+                .enumerate_user(
+                    &user_files::native_enumeration_pattern(pattern),
+                    recursive,
+                    max_count,
+                    false,
+                )
                 .unwrap_or_default();
         }
         let normalized = pattern.replace('\\', "/");
@@ -24720,6 +25310,26 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         error_message: Option<&str>,
     ) {
         if file_policy::restricted() {
+            let stripped = if !working_directory.is_empty() {
+                command_line
+                    .strip_prefix(working_directory)
+                    .map(|rest| rest.trim_start_matches(['\\', '/']))
+                    .unwrap_or(command_line)
+            } else {
+                command_line
+            };
+            if self.is_self_restart_command(stripped)
+                || self.is_self_restart_command(command_line)
+            {
+                self.native_system.bootstrap_request =
+                    Some((None, "system.arc".into(), "ipl._bp".into()));
+                tracing::info!(
+                    working_directory,
+                    command_line,
+                    "translated hosted Sys80:E1 self-restart into in-process bootstrap restart"
+                );
+                return;
+            }
             self.host.unsupported("process restart");
             return;
         }
@@ -25181,8 +25791,14 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
 
     fn read_installed_folder(&mut self, vendor: &str, product: &str) -> Option<String> {
         if file_policy::restricted() {
-            self.host.unsupported("installer metadata");
-            return None;
+            // Sys80:F8 has a normal not-found result. An optional installation
+            // lookup must not turn the absence of metadata into a fatal error.
+            // A package's own installation snapshot relocates to this mount;
+            // no native registry or historical external path is ever read.
+            return self
+                .mounted_installations
+                .contains(vendor, product)
+                .then(|| "bgi-resource\\".into());
         }
         if let Some(path) = host_installer::read_installed_folder(vendor, product) {
             return Some(path);
@@ -25635,6 +26251,10 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
 
     fn take_frame_yield(&mut self) -> bool {
         std::mem::take(&mut self.frame_yield_requested)
+    }
+
+    fn should_pause_for_load_pacing(&self) -> bool {
+        self.load_pacing_yielded
     }
 
     fn native_frame_history(&self, count: usize) -> Option<Vec<i32>> {
@@ -26661,23 +27281,42 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
         Some([x, y])
     }
 
-    fn register_named_font_transform(&mut self, name: &str, values: [i32; 5]) -> ethornell_vm::VmResult<()> {
+    fn register_named_font_transform(
+        &mut self,
+        name: &str,
+        values: [i32; 5],
+    ) -> ethornell_vm::VmResult<()> {
         self.register_native_named_font_transform(name, values)
     }
     fn set_named_font_tracking(&mut self, name: &str, tracking: i32) -> ethornell_vm::VmResult<()> {
         if !(-65536..=65536).contains(&tracking) {
-            return Err(ethornell_vm::VmError::Runtime(format!("無効な値 [ {} ] が指定されました", tracking as f32 / 65536.0)));
+            return Err(ethornell_vm::VmError::Runtime(format!(
+                "無効な値 [ {} ] が指定されました",
+                tracking as f32 / 65536.0
+            )));
         }
-        let transform = self.graph91_font_transforms.get_mut(&name.to_ascii_lowercase())
-            .ok_or_else(|| ethornell_vm::VmError::Runtime(format!("未登録のフォント名 [ {name} ] が指定されました")))?;
+        let transform = self
+            .graph91_font_transforms
+            .get_mut(&name.to_ascii_lowercase())
+            .ok_or_else(|| {
+                ethornell_vm::VmError::Runtime(format!(
+                    "未登録のフォント名 [ {name} ] が指定されました"
+                ))
+            })?;
         transform.tracking = tracking;
         Ok(())
     }
 
     fn window_last_text_extent(&self, window: i32) -> Option<i32> {
-        if self.display_tree.kind(window) != Some(crate::display_tree::NativeDisplayKind::Window) { return None; }
+        if self.display_tree.kind(window) != Some(crate::display_tree::NativeDisplayKind::Window) {
+            return None;
+        }
         self.graph_surfaces.get(&window)?;
-        Some(self.surface_text_states.get(&window).map_or(0, |state| state.last_text_extent))
+        Some(
+            self.surface_text_states
+                .get(&window)
+                .map_or(0, |state| state.last_text_extent),
+        )
     }
 
     fn native_font_registered(&self, font: i32) -> bool {
@@ -27445,7 +28084,9 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
         &mut self,
         call: &mut ethornell_vm::NativeCallFrame,
     ) -> ethornell_vm::VmResult<ethornell_vm::Value> {
-        if let Some(result) = self.call_version_graph(call) { return result; }
+        if let Some(result) = self.call_version_graph(call) {
+            return result;
+        }
         if let Some(result) = self.dispatch_native_graph(call) {
             return result;
         }
@@ -27534,7 +28175,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         "指定されたウィンドウは必要なリソースが確保されていません".into(),
                     ));
                 }
-                if source_bitmap != -1 && self.graph_bitmap_image(source_bitmap).is_none() {
+                if source_bitmap != -1 && !self.has_graph_bitmap_image(source_bitmap) {
                     return Err(ethornell_vm::VmError::Runtime(format!(
                         "指定されたビットマップのうち、いずれかは登録されていません\n\nDecoration [ {decoration_error_context} ] , Frame [ {frame_error_context} ] , Back [ {source_bitmap} ]"
                     )));
@@ -27776,7 +28417,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
             (0x90, 0x01) => {
                 // sub_479ED0 -> sub_462260: dword_506BD4.
                 let enabled = pop_int_value(stack).unwrap_or_default() != 0;
-                self.graph_scheduler_enabled = enabled;
+                self.graph_presentation.set_enabled(enabled);
                 tracing::debug!(enabled, "GraphSetSchedulerEnabled");
                 trace_graph!(self, "graph scheduler enabled={enabled}");
             }
@@ -27794,8 +28435,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                             frame_rate as i32
                         )));
                     }
-                    self.graph_frame_interval_ms = (1000 / frame_rate).max(1);
-                    self.graph_next_present_ms = 0;
+                    self.graph_presentation.set_rate(frame_rate);
                 }
             }
             (0x90, 0x03) => {
@@ -28221,30 +28861,38 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let preloaded = match self.graph_blob_cache.remove(&preload_key) {
                     Some(bytes) => {
                         if let Some(cache) = self.graph_dc_cache.as_mut() {
-                            cache.store(Some(&archive_name), Some(&resource_name), &bytes, now);
+                            cache.store_owned(Some(&archive_name), Some(&resource_name), bytes, now);
                         }
                         true
                     }
                     None => self.graph_dc_cache.as_mut().is_some_and(|cache| {
                         cache
-                            .lookup(Some(&archive_name), Some(&resource_name), now)
+                            .touch(Some(&archive_name), Some(&resource_name), now)
                             .is_some()
                     }),
                 };
                 let synchronous =
                     preloaded || (!resource_name.contains('/') && self.graph_sync_load_active());
-                if synchronous
+                let preloaded_raw = if synchronous
                     && !preloaded
                     && self.graph_dc_cache.is_some()
                     && let Some(entry) =
                         find_runtime_resource(&self.manager, &archive_name, &resource_name)
                     && let Ok(bytes) = self.manager.read_by_entry_raw(&entry)
-                    && let Some(cache) = self.graph_dc_cache.as_mut()
                 {
-                    cache.store(Some(&archive_name), Some(&resource_name), &bytes, now);
-                }
-                let loaded =
-                    self.load_graph_image_resource(target_id, &archive_name, &resource_name);
+                    if let Some(cache) = self.graph_dc_cache.as_mut() {
+                        cache.store(Some(&archive_name), Some(&resource_name), &bytes, now);
+                    }
+                    Some(bytes)
+                } else {
+                    None
+                };
+                let loaded = self.load_graph_image_resource_with_raw(
+                    Some(target_id),
+                    &archive_name,
+                    &resource_name,
+                    preloaded_raw.as_deref(),
+                );
                 if !loaded {
                     // Both the synchronous error path and CProcLoad's -1
                     // tick (+400 is 0) end the engine.
@@ -28397,7 +29045,8 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         binding.key = key;
                         binding.source_rect = None;
                     } else {
-                        self.graph_resources.insert(bitmap_id, RuntimeGraphResource::whole(key));
+                        self.graph_resources
+                            .insert(bitmap_id, RuntimeGraphResource::whole(key));
                     }
                     if let Some(surface) = self.graph_surfaces.get_mut(&bitmap_id) {
                         surface.resource_id = Some(bitmap_id);
@@ -28490,7 +29139,9 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         }));
                     }
                     let log_info = tracing::enabled!(tracing::Level::INFO);
-                    let source_key = self.resolve_resource_key(source).map(str::to_owned);
+                    let source_key = (log_info || self.debug_graph)
+                        .then(|| self.resolve_resource_key(source).map(str::to_owned))
+                        .flatten();
                     let source_format = self.bitmap_formats.get(&source).copied();
                     let destination_format = self.bitmap_formats.get(&destination).copied();
                     let source_stats = log_info
@@ -30045,10 +30696,10 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     p.try_into().unwrap_or([0; 8]);
                 let (Some(mut out), Some(source_image)) = (
                     self.graph_bitmap_image(destination),
-                    self.graph_bitmap_image(source),
+                    self.graph_bitmap_image_cow(source).map(std::borrow::Cow::into_owned),
                 ) else {
                     return Err(ethornell_vm::VmError::Runtime(
-                        if self.graph_bitmap_image(destination).is_none() {
+                        if !self.has_graph_bitmap_image(destination) {
                             format!("指定された転送先ビットマップ [ {destination} ] は無効です")
                         } else {
                             format!("指定された転送元ビットマップ [ {source} ] は無効です")
@@ -30847,6 +31498,20 @@ impl ethornell_vm::SoundApi for RuntimeTraceApi {
         // Enumerate only the stock faces, independently of registry changes.
         (0..2)
             .filter_map(|id| self.native_user.font_face(id).map(str::to_owned))
+            .collect()
+    }
+
+    fn user_font_catalog(&self) -> Vec<ethornell_vm::FontFamily> {
+        // These existing logical faces resolve to the bundled CJK fallback,
+        // which renders Latin, Japanese, Simplified and Traditional Chinese.
+        // Arbitrary interned names are not an installed-font inventory.
+        ethornell_vm::SoundApi::user_font_families(self)
+            .into_iter()
+            .map(|name| ethornell_vm::FontFamily {
+                name,
+                charsets: vec![0, 128, 134, 136],
+                pitch_and_family: 2,
+            })
             .collect()
     }
 

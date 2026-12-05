@@ -183,7 +183,7 @@ impl RuntimeTraceApi {
         self.graph_transition_nodes.remove(&object);
         self.native_sprite_masks.remove(&object);
         self.native_mode6_rasters.remove(&object);
-        self.native_projection_mips.remove(&object);
+        self.clear_projected_mips_for_object(object);
         if matches!(mode,5|6) {
             let p=self.graph_object_properties.entry(object).or_default();
             p.properties.retain(|key,_|!matches!(*key,0x40|0x41|0x42|0x43|0x80|0x81|0x82|0x83|0x8f));
@@ -1737,7 +1737,7 @@ impl RuntimeTraceApi {
         // Persist before reprojecting: geometry queries and later moves use
         // the same primary and cleared secondary as the native sprite.
         self.graph90_record_call(object, selector, &args);
-        self.native_projection_mips.remove(&object);
+        self.clear_projected_mips_for_object(object);
         if mode==6 {self.native_mode6_rasters.remove(&object);}
         let rebuilt = match mode {
             2 => self.graph90_sync_mode2_primary_layer(&args),
@@ -2137,11 +2137,6 @@ impl RuntimeTraceApi {
             })
             .unwrap_or_else(|| args.get(6).copied().unwrap_or_default());
 
-        // CDspObjSprite mode 5 does not draw `primary_bitmap` directly when
-        // an optional secondary bitmap exists. sub_428E70 resolves both
-        // descriptors and sub_40C0F0 builds the cache at sprite+0x220; the
-        // case-5 draw path consumes that cache. Materialize the same logical
-        // image before binding the renderer layer.
         if secondary != -1 {
             let primary_format = self.bitmap_formats.get(&mode5.resource_id).copied();
             let secondary_format = self.bitmap_formats.get(&secondary).copied();
@@ -2156,8 +2151,12 @@ impl RuntimeTraceApi {
                 );
                 return false;
             }
-            let p_dims = self.resource_image_region(mode5.resource_id).map(|(_, r)| (r.width as u32, r.height as u32));
-            let s_dims = self.resource_image_region(secondary).map(|(_, r)| (r.width as u32, r.height as u32));
+            let p_dims = self
+                .resource_image_region(mode5.resource_id)
+                .map(|(_, r)| (r.width.round().max(0.0) as u32, r.height.round().max(0.0) as u32));
+            let s_dims = self
+                .resource_image_region(secondary)
+                .map(|(_, r)| (r.width.round().max(0.0) as u32, r.height.round().max(0.0) as u32));
             if p_dims.is_none() || p_dims != s_dims {
                 tracing::warn!(
                     sprite = mode5.node_id,
@@ -2171,8 +2170,16 @@ impl RuntimeTraceApi {
             }
         }
 
-        let [anchor_x,anchor_y,angle,scale_x,scale_y]=mode5.mode5_transform_parameters(dynamic);
-        let Some(mut prepared)=self.prepare_projected_source(mode5.node_id,mode5.resource_id,secondary,transition_value,scale_x as u32,true) else {
+        let [anchor_x, anchor_y, angle, scale_x, scale_y] =
+            mode5.mode5_transform_parameters(dynamic);
+        let Some(prepared) = self.prepare_projected_source(
+            mode5.node_id,
+            mode5.resource_id,
+            secondary,
+            transition_value,
+            scale_x as u32,
+            true,
+        ) else {
             self.graph_layers.remove(&mode5.node_id);
             return false;
         };
@@ -2181,103 +2188,101 @@ impl RuntimeTraceApi {
             && !prepared.deformed
             && !self.debug_graph
             && (transition_value == 0 || transition_value == 256);
-        let needs_level0_cache = secondary != -1
-            && !direct_level0_endpoint
-            && ((prepared.level == 0 && !prepared.deformed) || self.debug_graph);
-        let mode5_cache = if needs_level0_cache {
-            let primary_format = self.bitmap_formats.get(&mode5.resource_id).copied().unwrap_or_default();
-            if let Some((pk, _)) = self.resource_image_region(mode5.resource_id).map(|(k, r)| (k.to_string(), r)) {
-                self.ensure_graph_image_materialized(&pk);
-            }
-            if let Some((sk, _)) = self.resource_image_region(secondary).map(|(k, r)| (k.to_string(), r)) {
-                self.ensure_graph_image_materialized(&sk);
-            }
-            let cache_key = format!("runtime:sprite-mode5:{}:cache", mode5.node_id);
-            let mut cache_image = self.graph_images.remove(&cache_key).unwrap_or(DecodedImage {
-                width: 0,
-                height: 0,
-                rgba: Vec::new(),
-            });
-            let blended = {
-                let Some(primary_image) = self.graph_bitmap_pixels(mode5.resource_id) else {
-                    return false;
-                };
-                let Some(secondary_image) = self.graph_bitmap_pixels(secondary) else {
-                    return false;
-                };
-                crate::bitmap_blend::crossfade_cache_into(
-                    &mut cache_image,
-                    &primary_image,
-                    &secondary_image,
-                    primary_format,
-                    transition_value,
-                )
-            };
-            if !blended {
+        let mut mode5_cache = None;
+        let rasterized = if prepared.deformed {
+            let width = geometry.width as u32;
+            let height = geometry.height as u32;
+            if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 16 * 1024 * 1024
+            {
                 return false;
             }
-            if self.debug_graph {
-                let mut nonzero_alpha = 0usize;
-                let mut max_alpha = 0u8;
-                for pixel in cache_image.rgba.as_chunks::<4>().0 {
-                    if pixel[3] != 0 {
-                        nonzero_alpha += 1;
-                        max_alpha = max_alpha.max(pixel[3]);
-                    }
+            let mut ax = (anchor_x >> prepared.level).wrapping_add(prepared.anchor_shift);
+            let mut ay = anchor_y >> prepared.level;
+            let sx = scale_x.wrapping_shl(prepared.level);
+            let sy = scale_y.wrapping_shl(prepared.level);
+            let mut temp = sx as u32;
+            let mut n = 1;
+            while temp < 65536 && temp != 0 && n < 32 {
+                let delta = if temp >= 32768 {
+                    (65536 - temp) >> n
+                } else {
+                    32768 >> n
+                };
+                ax = ax.wrapping_add(delta as i32);
+                ay = ay.wrapping_add(delta as i32);
+                temp = temp.wrapping_mul(2);
+                n += 1;
+            }
+            let project = |p: i32| {
+                if mode5.project_position {
+                    ((i64::from(p) * i64::from(mode5.perspective_scale_fixed())) >> 16) as i32
+                } else {
+                    p
                 }
-                let properties = self
-                    .graph_object_properties
-                    .entry(mode5.node_id)
-                    .or_default();
-                properties.named_properties.insert(
-                    "mode5-cache-nonzero-alpha".to_string(),
-                    nonzero_alpha.min(i32::MAX as usize) as i32,
-                );
-                properties
-                    .named_properties
-                    .insert("mode5-cache-max-alpha".to_string(), i32::from(max_alpha));
-            }
-            self.store_graph_image(cache_key.clone(), cache_image);
-            Some(cache_key)
-        } else {
-            None
-        };
-        let vita_gpu_mip = if cfg!(target_os = "vita") && prepared.level > 0 && !prepared.deformed {
-            prepared.image.take().map(|image| {
-                let dims = (image.width, image.height);
-                let cache_key = format!("runtime:sprite-mode5:{}:cache", mode5.node_id);
-                self.store_graph_image(cache_key.clone(), image);
-                (cache_key, dims)
-            })
-        } else {
-            None
-        };
-        let rasterized=if vita_gpu_mip.is_none() && (prepared.level>0 || prepared.deformed) {
-            let width=geometry.width as u32;
-            let height=geometry.height as u32;
-            if width==0 || height==0 || u64::from(width)*u64::from(height)>16*1024*1024 {return false;}
-            let mut ax=(anchor_x >> prepared.level).wrapping_add(prepared.anchor_shift);
-            let mut ay=anchor_y >> prepared.level;
-            let sx=scale_x.wrapping_shl(prepared.level);
-            let sy=scale_y.wrapping_shl(prepared.level);
-            let mut temp=sx as u32;
-            let mut n=1;
-            while temp<65536 && temp!=0 && n<32 {
-                let delta=if temp>=32768 {(65536-temp)>>n} else {32768>>n};
-                ax=ax.wrapping_add(delta as i32);ay=ay.wrapping_add(delta as i32);
-                temp=temp.wrapping_mul(2);n+=1;
-            }
-            let project=|p:i32| if mode5.project_position {((i64::from(p)*i64::from(mode5.perspective_scale_fixed()))>>16) as i32} else {p};
-            let destination=[
-                (geometry.origin_offset_x as i32).wrapping_shl(16).wrapping_add(project(mode5.position_x)&65535),
-                (geometry.origin_offset_y as i32).wrapping_shl(16).wrapping_add(project(mode5.position_y)&65535),
+            };
+            let destination = [
+                (geometry.origin_offset_x as i32)
+                    .wrapping_shl(16)
+                    .wrapping_add(project(mode5.position_x) & 65535),
+                (geometry.origin_offset_y as i32)
+                    .wrapping_shl(16)
+                    .wrapping_add(project(mode5.position_y) & 65535),
             ];
-            let Some(image) = prepared.image.as_ref() else { return false; };
-            let raster=crate::native_effector::native_inverse_affine(image,[width,height],destination,[ax,ay,angle,sx,sy],mode5.interpolation);
-            let key=format!("runtime:sprite-mode5-raster:{}",mode5.node_id);
-            self.store_graph_image(key.clone(),raster);
+            let Some(image) = prepared.image.as_ref() else {
+                return false;
+            };
+            self.frame_pixel_work = self
+                .frame_pixel_work
+                .saturating_add(u64::from(width) * u64::from(height));
+            let raster = crate::native_effector::native_inverse_affine(
+                image,
+                [width, height],
+                destination,
+                [ax, ay, angle, sx, sy],
+                mode5.interpolation,
+            );
+            let key = format!("runtime:sprite-mode5-raster:{}", mode5.node_id);
+            self.store_graph_image(key.clone(), raster);
             Some(key)
-        }else{None};
+        } else {
+            if secondary != -1 && !direct_level0_endpoint {
+                // Single crossfade computed at the active mip level (avoiding
+                // double crossfade + CPU rasterization).
+                let Some(cache_image) = prepared.image else {
+                    return false;
+                };
+                if self.debug_graph {
+                    let mut nonzero_alpha_count = 0usize;
+                    let mut max_alpha_val = 0u8;
+                    for pixel in cache_image.rgba.as_chunks::<4>().0 {
+                        let a = pixel[3];
+                        if a != 0 {
+                            nonzero_alpha_count += 1;
+                            if a > max_alpha_val {
+                                max_alpha_val = a;
+                            }
+                        }
+                    }
+                    let properties = self
+                        .graph_object_properties
+                        .entry(mode5.node_id)
+                        .or_default();
+                    properties.named_properties.insert(
+                        "mode5-cache-nonzero-alpha".to_string(),
+                        nonzero_alpha_count.min(i32::MAX as usize) as i32,
+                    );
+                    properties.named_properties.insert(
+                        "mode5-cache-max-alpha".to_string(),
+                        i32::from(max_alpha_val),
+                    );
+                }
+                let dims = (cache_image.width, cache_image.height);
+                let cache_key = format!("runtime:sprite-mode5:{}:cache", mode5.node_id);
+                self.store_graph_image(cache_key.clone(), cache_image);
+                mode5_cache = Some((cache_key, dims.0, dims.1));
+            }
+            None
+        };
 
         let display_resource = if direct_level0_endpoint && transition_value == 256 {
             secondary
@@ -2298,31 +2303,35 @@ impl RuntimeTraceApi {
                 },
             );
             if let Some(layer) = self.graph_layers.get_mut(&mode5.node_id) {
-                if let Some((cache_key, (mw, mh))) = vita_gpu_mip {
+                layer.scale_x = geometry.width / source.width.max(1.0);
+                layer.scale_y = geometry.height / source.height.max(1.0);
+                layer.rotation_degrees = geometry.rotation_degrees;
+                if let Some((cache_key, cw, ch)) = mode5_cache {
                     layer.key = cache_key;
+                    layer.src_x = 0.0;
+                    layer.src_y = 0.0;
+                    layer.width = cw as f32;
+                    layer.height = ch as f32;
+                    layer.scale_x = geometry.width / (cw.max(1) as f32);
+                    layer.scale_y = geometry.height / (ch.max(1) as f32);
+                } else if let Some((mip_key, mw, mh)) = prepared.mip_key {
+                    layer.key = mip_key;
                     layer.src_x = 0.0;
                     layer.src_y = 0.0;
                     layer.width = mw as f32;
                     layer.height = mh as f32;
                     layer.scale_x = geometry.width / (mw.max(1) as f32);
                     layer.scale_y = geometry.height / (mh.max(1) as f32);
-                } else {
-                    if let Some(cache_key) = mode5_cache {
-                        layer.key = cache_key;
-                        layer.src_x = 0.0;
-                        layer.src_y = 0.0;
-                    }
-                    layer.scale_x = geometry.width / source.width.max(1.0);
-                    layer.scale_y = geometry.height / source.height.max(1.0);
                 }
-                layer.rotation_degrees = geometry.rotation_degrees;
-                if let Some(key)=rasterized {
-                    layer.key=key;
-                    layer.width=geometry.width;
-                    layer.height=geometry.height;
-                    layer.src_x=0.;layer.src_y=0.;
-                    layer.scale_x=1.;layer.scale_y=1.;
-                    layer.rotation_degrees=0.;
+                if let Some(key) = rasterized {
+                    layer.key = key;
+                    layer.width = geometry.width;
+                    layer.height = geometry.height;
+                    layer.src_x = 0.;
+                    layer.src_y = 0.;
+                    layer.scale_x = 1.;
+                    layer.scale_y = 1.;
+                    layer.rotation_degrees = 0.;
                 }
                 // Graph91:37/36 (+0x5C..+0x64 / +0x6C..+0x74) were
                 // consumed by sub_41B4C0 before projection. Graph90:37/36 are
@@ -4507,25 +4516,79 @@ impl RuntimeTraceApi {
                         "指定されたファイル [ {archive} : {file} ] は存在しません"
                     ))));
                 };
-                let is_bg = self.manager.read_by_entry_raw(&entry).is_ok_and(|bytes| {
-                    ethornell_image::is_cbg_header(&bytes) || bytes.starts_with(b"BM")
-                });
-                if !is_bg || !self.load_graph_image_resource(target, &archive, &file) {
-                    return Some(Err(ethornell_vm::VmError::Runtime(format!(
+                let prefix = self
+                    .manager
+                    .read_by_entry_raw_prefix(&entry, 0x40)
+                    .unwrap_or_default();
+                let invalid_bg = || {
+                    ethornell_vm::VmError::Runtime(format!(
                         "指定されたファイル [ {archive} : {file} ] はBG形式ではありません"
-                    ))));
-                }
-                if let Some(&(width, height)) = self.bitmap_dimensions.get(&target) {
-                    let format = self.bitmap_formats.get(&target).copied().unwrap_or(2);
+                    ))
+                };
+                if ethornell_image::is_cbg_header(&prefix) {
+                    let Ok(metadata) = parse_cbg_metadata(&prefix) else {
+                        return Some(Err(invalid_bg()));
+                    };
+                    let version = metadata.version.unwrap_or(0);
+                    let supported_bpp = matches!(
+                        (version, metadata.bpp),
+                        (1, 8 | 16 | 24 | 32) | (2, 8 | 24 | 32)
+                    );
+                    let Some(format) = metadata.native_bitmap_format() else {
+                        return Some(Err(invalid_bg()));
+                    };
+                    if !supported_bpp
+                        || metadata.embedded_point_flag > 1
+                        || metadata.width == 0
+                        || metadata.height == 0
+                    {
+                        return Some(Err(invalid_bg()));
+                    }
+                    let (width, height) = (metadata.width, metadata.height);
                     let pixel = if format == 2 { [0, 0, 0, 0] } else { [0, 0, 0, 255] };
                     let key = format!("runtime:bitmap:{target}");
                     self.store_graph_image(
                         key.clone(),
-                        DecodedImage { width, height, rgba: pixel.repeat(width as usize * height as usize) },
+                        DecodedImage {
+                            width,
+                            height,
+                            rgba: pixel.repeat(width as usize * height as usize),
+                        },
                     );
-                    if let Some(resource) = self.graph_resources.get_mut(&target) {
-                        resource.key = key;
+                    self.graph_resources
+                        .insert(target, RuntimeGraphResource::whole(key));
+                    self.bitmap_dimensions.insert(target, (width, height));
+                    self.bitmap_formats.insert(target, format);
+                    self.reset_bitmap_auxiliary_pair(target);
+                    if let Some(pair) = metadata.embedded_point() {
+                        self.bitmap_auxiliary_pairs.insert(target, pair);
                     }
+                    let mut surface =
+                        RuntimeSurface::bitmap(target, width as f32, height as f32);
+                    surface.resource_id = Some(target);
+                    self.graph_surfaces.insert(target, surface);
+                } else if prefix.starts_with(b"BM") {
+                    if !self.load_graph_image_resource(target, &archive, &file) {
+                        return Some(Err(invalid_bg()));
+                    }
+                    if let Some(&(width, height)) = self.bitmap_dimensions.get(&target) {
+                        let format = self.bitmap_formats.get(&target).copied().unwrap_or(2);
+                        let pixel = if format == 2 { [0, 0, 0, 0] } else { [0, 0, 0, 255] };
+                        let key = format!("runtime:bitmap:{target}");
+                        self.store_graph_image(
+                            key.clone(),
+                            DecodedImage {
+                                width,
+                                height,
+                                rgba: pixel.repeat(width as usize * height as usize),
+                            },
+                        );
+                        if let Some(resource) = self.graph_resources.get_mut(&target) {
+                            resource.key = key;
+                        }
+                    }
+                } else {
+                    return Some(Err(invalid_bg()));
                 }
                 ethornell_vm::Value::None
             }

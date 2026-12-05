@@ -27,7 +27,8 @@ impl Vm {
     pub(crate) fn set_newest_async_thread_regions(&mut self, code: u32, data: u32, slots: u32) {
         if let Some(task) = self.async_tasks.last_mut() {
             task.vm.thread.set_region_sizes(code, data, slots);
-            task.vm.sync_region_reservations(task.vm.active_code_used_end());
+            task.vm
+                .sync_region_reservations(task.vm.active_code_used_end());
         }
     }
 
@@ -87,11 +88,14 @@ impl Vm {
         // an idle thread must not keep another 1 MiB snapshot of it.
         let mut vm = Vm::with_buffers(Vec::new(), Vec::new());
         vm.native_abi_profile = self.native_abi_profile;
+        vm.native_abi_extensions = self.native_abi_extensions;
         vm.modern_pointer_tags = self.modern_pointer_tags;
+        vm.unicode_glyph_bridge = self.unicode_glyph_bridge;
         vm.graph_text_encoding = self.graph_text_encoding;
         vm.game_encodings = self.game_encodings;
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
+        vm.memory_guard_enabled = Arc::clone(&self.memory_guard_enabled);
         vm.heap_ptr = self.heap_ptr;
         // The record tables move with process memory as threads run.
         vm.next_record_table_handle = self.next_record_table_handle;
@@ -392,7 +396,10 @@ impl Vm {
         let mut scheduler_hops = 0usize;
         const MAX_SCHEDULER_HOPS_PER_PASS: usize = 4096;
 
-        while cursor < self.async_tasks.len() && scheduler_hops < MAX_SCHEDULER_HOPS_PER_PASS {
+        while cursor < self.async_tasks.len()
+            && scheduler_hops < MAX_SCHEDULER_HOPS_PER_PASS
+            && !api.should_pause_for_load_pacing()
+        {
             if self.async_tasks[cursor].completed || !self.async_tasks[cursor].runnable {
                 cursor += 1;
                 continue;
@@ -574,9 +581,16 @@ impl Vm {
     pub(crate) fn value_program(&self, value: Value) -> Option<BpProgram> {
         match value {
             Value::Program(program) => Some((*program).clone()),
-            Value::Ptr(ptr) => self
+            Value::Ptr(ptr) => self.mem_values.get(&self.value_key(ptr)).and_then(|value| {
+                if let Value::Program(program) = value {
+                    Some((**program).clone())
+                } else {
+                    None
+                }
+            }),
+            Value::Int(ptr) => self
                 .mem_values
-                .get(&self.value_key(ptr))
+                .get(&self.value_key(ptr as u32))
                 .and_then(|value| {
                     if let Value::Program(program) = value {
                         Some((**program).clone())
@@ -584,17 +598,6 @@ impl Vm {
                         None
                     }
                 }),
-            Value::Int(ptr) => {
-                self.mem_values
-                    .get(&self.value_key(ptr as u32))
-                    .and_then(|value| {
-                        if let Value::Program(program) = value {
-                            Some((**program).clone())
-                        } else {
-                            None
-                        }
-                    })
-            }
             Value::Str(_) | Value::Func { .. } | Value::None => None,
         }
     }
@@ -914,6 +917,7 @@ mod tests {
         let mut root=Vm::new();let mut child=Vm::new();
         for vm in [&mut root,&mut child] {vm.set_native_abi_profile(crate::NativeAbiProfile::ModernFused);}
         child.system81_shared=Arc::clone(&root.system81_shared);
+        child.memory_guard_enabled=Arc::clone(&root.memory_guard_enabled);
         root.stack=vec![Value::Ptr(128),Value::Str("shared".into())];
         assert_eq!(root.execute_buffer_extension(0x88).unwrap(),0);
         let buffer=root.read_int(128,2).unwrap();
@@ -956,8 +960,14 @@ mod tests {
             Value::Str("root".into())
         );
         // Locals stay with each thread; heap values travel with the memory.
-        assert_eq!(root.mem_values[&LOCAL_MEMORY_BASE], Value::Str("root".into()));
-        assert_eq!(task.mem_values[&LOCAL_MEMORY_BASE], Value::Str("task".into()));
+        assert_eq!(
+            root.mem_values[&LOCAL_MEMORY_BASE],
+            Value::Str("root".into())
+        );
+        assert_eq!(
+            task.mem_values[&LOCAL_MEMORY_BASE],
+            Value::Str("task".into())
+        );
         let heap = HEAP_MEMORY_BASE as u32;
         assert_eq!(task.mem_values[&heap], Value::Str("root".into()));
         assert!(!root.mem_values.contains_key(&heap));
@@ -967,7 +977,10 @@ mod tests {
             Value::Str("root".into())
         );
         assert_eq!(root.mem_values[&heap], Value::Str("root".into()));
-        assert_eq!(root.mem_values[&LOCAL_MEMORY_BASE], Value::Str("root".into()));
+        assert_eq!(
+            root.mem_values[&LOCAL_MEMORY_BASE],
+            Value::Str("root".into())
+        );
     }
 
     #[test]
@@ -985,7 +998,10 @@ mod tests {
 
         transfer_async_shared_state(&mut root, &mut task);
         assert_eq!(task.read_c_string(ptr).unwrap(), "root");
-        assert_eq!(task.read_value(ptr + 16, 2).unwrap(), Value::Str("value".into()));
+        assert_eq!(
+            task.read_value(ptr + 16, 2).unwrap(),
+            Value::Str("value".into())
+        );
         assert_eq!((local_byte(&task, local), local_byte(&root, local)), (2, 1));
         // The idle root keeps only its local region, not a heap copy.
         assert!(root.memory.is_empty());

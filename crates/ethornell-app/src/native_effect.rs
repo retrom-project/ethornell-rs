@@ -32,6 +32,7 @@ struct NativeParticleScreen {
     emitter_configuration: Vec<i32>,
     world: native_particle::ParticleWorld,
     layers: Vec<i32>,
+    had_visible_particles: bool,
 }
 
 const PARTICLE_SCREEN_HANDLE: &str = "無効なパーティクルスクリーンハンドルが指定されました";
@@ -60,6 +61,7 @@ impl NativeParticleScreen {
                 world
             },
             layers: Vec::new(),
+            had_visible_particles: false,
         }
     }
 
@@ -735,21 +737,41 @@ impl RuntimeTraceApi {
         if let Some(p) = self.graph_object_properties.get(&handle) {
             screen.display[2] = p.native.priority as i32;
         }
-        let images = screen.world.raster(
+        let plane_count = screen.frame_tables[0].len();
+        let mut planes = Vec::with_capacity(plane_count);
+        for index in 0..plane_count {
+            let key = format!("runtime:particle:{handle}:{index}");
+            if let Some(existing) = self.graph_images.remove(&key) {
+                planes.push(existing);
+            } else {
+                planes.push(DecodedImage {
+                    width: screen.width as u32,
+                    height: screen.height as u32,
+                    rgba: vec![0; screen.width as usize * screen.height as usize * 4],
+                });
+            }
+        }
+        let drew_any = screen.world.raster_into(
             screen.width as u32,
             screen.height as u32,
             &screen.frame_tables[0],
             &state.particle_banks,
             self.native_additive_coverage,
+            &mut planes,
         );
-        while screen.layers.len() > images.len() {
+        let pixels_changed = drew_any || screen.had_visible_particles || screen.layers.len() != planes.len();
+        screen.had_visible_particles = drew_any;
+        while screen.layers.len() > planes.len() {
+            let removed_index = screen.layers.len() - 1;
             let layer = screen.layers.pop().unwrap();
             self.graph_layers.remove(&layer);
+            self.graph_images
+                .remove(&format!("runtime:particle:{handle}:{removed_index}"));
             if let Some(layers) = self.graph_object_layers.get_mut(&handle) {
                 layers.remove(&layer);
             }
         }
-        for (index, image) in images.into_iter().enumerate() {
+        for (index, image) in planes.into_iter().enumerate() {
             let layer = if let Some(layer) = screen.layers.get(index) {
                 *layer
             } else {
@@ -759,7 +781,11 @@ impl RuntimeTraceApi {
             };
             let key = format!("runtime:particle:{handle}:{index}");
             let (width, height) = (image.width as f32, image.height as f32);
-            self.store_graph_image(key.clone(), image);
+            if pixels_changed || !self.graph_image_revisions.contains_key(&key) {
+                self.store_graph_image(key.clone(), image);
+            } else {
+                self.graph_images.insert(key.clone(), image);
+            }
             let priority = screen.display[2]
                 .wrapping_add(screen.frame_tables[1].get(index).copied().unwrap_or(0));
             self.graph_layers.insert(
