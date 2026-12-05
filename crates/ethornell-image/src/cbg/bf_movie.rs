@@ -157,7 +157,7 @@ fn decode_into(
         tree2,
         dct,
     };
-    let colors = ColorTables::new();
+    let colors = ColorTables::global();
     for (strip, pixels) in rgba.chunks_exact_mut(stride * 8).enumerate() {
         let start = offsets[strip];
         let end = offsets.get(strip + 1).copied().unwrap_or(frame.len());
@@ -312,6 +312,11 @@ struct ColorTables {
 }
 
 impl ColorTables {
+    fn global() -> &'static Self {
+        static TABLES: std::sync::OnceLock<ColorTables> = std::sync::OnceLock::new();
+        TABLES.get_or_init(Self::new)
+    }
+
     fn new() -> Self {
         let mut tables = Self {
             red_cr: [0.0; 256],

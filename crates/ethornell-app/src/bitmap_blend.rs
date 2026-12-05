@@ -70,17 +70,18 @@ fn for_each_pixel(
     let Some(c) = clip(destination, source, x, y) else {
         return;
     };
+    let row_bytes = c.width * 4;
+    let src_stride = source.width as usize * 4;
+    let dst_stride = destination.width as usize * 4;
     for row in 0..c.height {
-        let s_base = ((c.src_y + row) * source.width as usize + c.src_x) * 4;
-        let d_base = ((c.dst_y + row) * destination.width as usize + c.dst_x) * 4;
-        for col in 0..c.width {
-            let s: [u8; 4] = source.rgba[s_base + col * 4..s_base + col * 4 + 4]
-                .try_into()
-                .unwrap();
-            let d: &mut [u8; 4] = (&mut destination.rgba[d_base + col * 4..d_base + col * 4 + 4])
-                .try_into()
-                .unwrap();
-            kernel(&s, d);
+        let s_base = (c.src_y + row) * src_stride + c.src_x * 4;
+        let d_base = (c.dst_y + row) * dst_stride + c.dst_x * 4;
+        let s_chunks = source.rgba[s_base..s_base + row_bytes].as_chunks::<4>().0;
+        let d_chunks = destination.rgba[d_base..d_base + row_bytes]
+            .as_chunks_mut::<4>()
+            .0;
+        for (s, d) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+            kernel(s, d);
         }
     }
 }
@@ -98,18 +99,28 @@ fn for_each_pair(
     let Some(c) = clip(destination, source, x, y) else {
         return;
     };
+    let pair_bytes = (c.width & !1) * 4;
+    let src_stride = source.width as usize * 4;
+    let dst_stride = destination.width as usize * 4;
     for row in 0..c.height {
-        let s_base = ((c.src_y + row) * source.width as usize + c.src_x) * 4;
-        let d_base = ((c.dst_y + row) * destination.width as usize + c.dst_x) * 4;
-        for col in (0..c.width & !1).step_by(2) {
-            let at = |base: usize| base + col * 4..base + col * 4 + 8;
-            let s: [u8; 8] = source.rgba[at(s_base)].try_into().unwrap();
-            pair(&s, (&mut destination.rgba[at(d_base)]).try_into().unwrap());
+        let s_base = (c.src_y + row) * src_stride + c.src_x * 4;
+        let d_base = (c.dst_y + row) * dst_stride + c.dst_x * 4;
+        let s_pairs = source.rgba[s_base..s_base + pair_bytes].as_chunks::<8>().0;
+        let d_pairs = destination.rgba[d_base..d_base + pair_bytes]
+            .as_chunks_mut::<8>()
+            .0;
+        for (s, d) in s_pairs.iter().zip(d_pairs.iter_mut()) {
+            pair(s, d);
         }
         if c.width & 1 != 0 {
-            let at = |base: usize| base + (c.width - 1) * 4..base + c.width * 4;
-            let s: [u8; 4] = source.rgba[at(s_base)].try_into().unwrap();
-            tail(&s, (&mut destination.rgba[at(d_base)]).try_into().unwrap());
+            let s_tail: &[u8; 4] = (&source.rgba[s_base + pair_bytes..s_base + pair_bytes + 4])
+                .try_into()
+                .unwrap();
+            let d_tail: &mut [u8; 4] = (&mut destination.rgba
+                [d_base + pair_bytes..d_base + pair_bytes + 4])
+                .try_into()
+                .unwrap();
+            tail(s_tail, d_tail);
         }
     }
 }
@@ -1045,17 +1056,71 @@ pub(crate) fn crossfade_cache(
     }
     let width = primary.width.min(secondary.width);
     let height = primary.height.min(secondary.height);
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let p = primary.rgba[(y * primary.width as usize + x) * 4..][..4]
-                .try_into()
-                .unwrap();
-            let s = secondary.rgba[(y * secondary.width as usize + x) * 4..][..4]
-                .try_into()
-                .unwrap();
-            rgba[(y * width as usize + x) * 4..][..4]
-                .copy_from_slice(&crossfade_pixel(p, s, format, transition));
+    let w = width as usize;
+    let h = height as usize;
+    let pw = primary.width as usize;
+    let sw = secondary.width as usize;
+    if format == 1 {
+        let t_scaled = i32::from((transition << 4) as i16);
+        if t_scaled == 0 && pw == w && primary.height == height {
+            return Some(primary.clone());
+        }
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let p_row = &primary.rgba[y * pw * 4..y * pw * 4 + w * 4];
+            let s_row = &secondary.rgba[y * sw * 4..y * sw * 4 + w * 4];
+            let d_row = &mut rgba[y * w * 4..y * w * 4 + w * 4];
+            for i in 0..w * 4 {
+                let p = i32::from(p_row[i]);
+                let s = i32::from(s_row[i]);
+                let delta = ((s - p) << 4) as i16;
+                let product = (i32::from(delta) * t_scaled) >> 16;
+                d_row[i] = (p + product).clamp(0, 255) as u8;
+            }
+        }
+        return Some(DecodedImage {
+            width,
+            height,
+            rgba,
+        });
+    }
+    let mut rgba = vec![0u8; w * h * 4];
+    let inv_t = 256 - transition;
+    let same_alpha_weight = if transition >= 0 && transition <= 256 {
+        Some((inv_t >> 1).clamp(0, 128))
+    } else {
+        None
+    };
+    for y in 0..h {
+        let p_row = &primary.rgba[y * pw * 4..y * pw * 4 + w * 4];
+        let s_row = &secondary.rgba[y * sw * 4..y * sw * 4 + w * 4];
+        let d_row = &mut rgba[y * w * 4..y * w * 4 + w * 4];
+        for x in 0..w {
+            let off = x * 4;
+            let pa = p_row[off + 3];
+            let sa = s_row[off + 3];
+            if pa == 0 && sa == 0 {
+                continue;
+            }
+            let weighted_primary = inv_t * i32::from(pa);
+            let total = (weighted_primary + transition * i32::from(sa)) as u32;
+            if total == 0 {
+                continue;
+            }
+            let weight = if pa == sa
+                && let Some(w_same) = same_alpha_weight
+            {
+                w_same
+            } else {
+                ((weighted_primary << 7) as u32 / total) as i32
+            };
+            for lane in 0..3 {
+                let delta = i32::from(p_row[off + lane]) - i32::from(s_row[off + lane]);
+                d_row[off + lane] = (((delta * weight) as i16 >> 7) as i32
+                    + i32::from(s_row[off + lane]))
+                .clamp(0, 255) as u8;
+            }
+            d_row[off + 3] = (total >> 8).min(255) as u8;
         }
     }
     Some(DecodedImage {

@@ -16,17 +16,17 @@ before(async () => {
 });
 after(async () => {await browser?.close();});
 
-async function resultFor(script, resources = [], colors = []) {
+async function resultFor(script, resources = [], colors = [], extraSteps = 0) {
   const page = await browser.newPage();
   try {
-    const result = await execute(page, inputs, script, resources, colors);
+    const result = await execute(page, inputs, script, resources, colors, extraSteps);
     assert.match(result.diagnostics, /steps=[1-9]/, "fixture must actually execute the VM");
     return result;
   } finally {await page.close();}
 }
 
-async function run(script, resources = []) {
-  const result = await resultFor(script, resources);
+async function run(script, resources = [], extraSteps = 0) {
+  const result = await resultFor(script, resources, [], extraSteps);
   assert.equal(result.error, null, result.error ?? result.diagnostics);
   return result;
 }
@@ -351,3 +351,139 @@ for (const [name, data] of [
     assert.deepEqual(writes.find(row => row.path === "found.bin")?.bytes, [0, 0, 0, 0]);
   });
 }
+
+test("hosted Sys80:E1 with a VM buffer pointer targeting the game executable reboots in-process and rejects external commands", async () => {
+  // First boot: bgi-user/marker.bin absent -> write marker.bin and invoke Sys80:E1 via
+  // VM memory pointers (matching real title._bp sprintf buffers). On reboot, marker.bin
+  // exists -> write rebooted.bin and return.
+  const script = new Script();
+  guestBytes(script, 4096, Buffer.from("bgi-resource\0"));
+  guestBytes(script, 4200, Buffer.from('game.exe "bgi-resource" "Do not use mutex."\0'));
+  guestBytes(script, 4300, Buffer.from("OK\0"));
+  script.integer(0).string("bgi-user/marker.bin").emit(0x80, 0x34);
+  const branchPos = script.code.length;
+  script.emit(0x06, 0, 0, 0x15, 0x00); // jc kind=0: jump if non-zero (already rebooted)
+  script.write("bgi-user/marker.bin", 4300, 2);
+  script.integer(4096).integer(4200).integer(0).emit(0x80, 0xe1);
+  const rebootTarget = script.code.length;
+  const rel = rebootTarget - branchPos;
+  script.code[branchPos + 1] = rel & 255;
+  script.code[branchPos + 2] = (rel >> 8) & 255;
+  script.write("bgi-user/rebooted.bin", 4300, 2);
+  const {writes} = await run(script, [["game.exe", Buffer.from("MZ").toString("base64")]], 2);
+  assert.deepEqual(writes.find(row => row.path === "rebooted.bin")?.bytes, [0x4f, 0x4b]);
+
+  // External binary in a VM memory buffer remains denied.
+  const denied = new Script();
+  guestBytes(denied, 4096, Buffer.from("bgi-resource\0"));
+  guestBytes(denied, 4200, Buffer.from("cmd.exe /c echo nope\0"));
+  denied.integer(4096).integer(4200).integer(0).emit(0x80, 0xe1);
+  const deniedResult = await resultFor(denied, [["game.exe", Buffer.from("MZ").toString("base64")]]);
+  assert.match(deniedResult.error ?? "", /filesystem\/platform\/installer/);
+});
+
+test("hosted overlayRoots isolates original launch, activates loose/arc patch layering, custom save dir, and GBK save-slot label", async () => {
+  // Base script writes "JP" to marker.bin.
+  const baseScript = new Script();
+  guestBytes(baseScript, 4096, Buffer.from("JP"));
+  baseScript.write("bgi-user/marker.bin", 4096, 2);
+
+  // Overlay script:
+  // 1. Creates custom save dir bgi-resource\Data_CHS (redirects to bgi-user/Data_CHS).
+  // 2. Writes "ZH" to bgi-resource\Data_CHS\marker.bin.
+  // 3. Sets validated file root to bgi-resource\Data_CHS and saves a GBK label in slot 1 via Sys80:78.
+  const gbkLabel = Buffer.from([0xd6, 0xd5, 0xd3, 0xd0, 0xd2, 0xbb, 0xc8, 0xd5]); // GBK "终有一日"
+  const overlayScript = new Script();
+  guestBytes(overlayScript, 4096, Buffer.from("ZH"));
+  guestBytes(overlayScript, 4200, Buffer.concat([gbkLabel, Buffer.from([0])]));
+  overlayScript
+    .string("bgi-resource\\Data_CHS").emit(0x80, 0x28) // create_directory
+    .string("bgi-resource\\Data_CHS").emit(0x80, 0x39) // set validated_file_root
+    .write("bgi-resource\\Data_CHS\\marker.bin", 4096, 2)
+    .integer(0).emit(0x80, 0x70) // allocate_global_config(0)
+    .integer(1).integer(4200).emit(0x80, 0x78); // save_config_slot(slot=1, label=gbkLabel)
+
+  const overlayResources = [
+    [".retrom/patches/chs/system.arc", overlayScript.archive()],
+    [".retrom/launches/chs.json", Buffer.from('{"kind":"BGI_RESOURCE_PATCH","version":1}').toString("base64")],
+  ];
+
+  // Original launch (overlayRoots = []) runs base script and never sees patch.
+  const origPage = await browser.newPage();
+  let origResult;
+  try {
+    origResult = await execute(origPage, inputs, baseScript, overlayResources, [], 0, {overlayRoots: []});
+  } finally {
+    await origPage.close();
+  }
+  assert.equal(origResult.error, null, origResult.error ?? origResult.diagnostics);
+  assert.deepEqual(origResult.writes.find(w => w.path === "marker.bin")?.bytes, [0x4a, 0x50]);
+  assert.equal(origResult.writes.find(w => w.path.includes("Data_CHS")), undefined);
+
+  // Patched launch (overlayRoots = [".retrom/patches/chs"], textEncoding = "gbk") runs overlay script.
+  const chsPage = await browser.newPage();
+  let chsResult;
+  try {
+    chsResult = await execute(chsPage, inputs, baseScript, overlayResources, [], 0, {
+      overlayRoots: [".retrom/patches/chs"],
+      textEncoding: "gbk",
+    });
+  } finally {
+    await chsPage.close();
+  }
+  assert.equal(chsResult.error, null, chsResult.error ?? chsResult.diagnostics);
+  assert.deepEqual(chsResult.writes.find(w => w.path === "Data_CHS/marker.bin")?.bytes, [0x5a, 0x48]);
+  const cad = chsResult.writes.find(w => w.path === "Data_CHS/BGI0001.cad");
+  assert.ok(cad && cad.length >= 64, "expected Data_CHS/BGI0001.cad save write");
+  assert.deepEqual(cad.prefix.slice(16, 16 + gbkLabel.length), [...gbkLabel]);
+});
+
+test("hosted ephemeral choice-back scratch pairs stay in-memory without persisting while real saves persist", async () => {
+  // Mimic scrdrv._bp startup purge of an absent consecutive scratch pair (before UserData/ exists),
+  // scrsys._bp choice-back staging (write 151 -> read -> copy 151->150 -> delete 151),
+  // and genuine manual/quick saves (slots 000, 100, 152).
+  const scratchBytes = Buffer.from("SCRATCH!");
+  const saveBytes = Buffer.alloc(128, 0x5a);
+  const script = new Script();
+  guestBytes(script, 4096, scratchBytes);
+  guestBytes(script, 4200, saveBytes);
+  script
+    // 1. scrdrv._bp purges absent consecutive pair 150 & 151 via Sys80:33 before UserData exists.
+    .integer(0).string("UserData\\Game150.sud").emit(0x80, 0x33)
+    .integer(0).string("UserData\\Game151.sud").emit(0x80, 0x33)
+    // 2. Choice menu stages snapshot into 151, reads it back in-session, copies 151 -> 150, deletes 151.
+    .write("UserData\\Game151.sud", 4096, scratchBytes.length)
+    .integer(5000).integer(0).string("UserData\\Game151.sud").integer(0).integer(scratchBytes.length).emit(0x80, 0x31)
+    .write("UserData\\Game150.sud", 5000, scratchBytes.length)
+    .integer(0).string("UserData\\Game151.sud").emit(0x80, 0x33)
+    // 3. Verify in-session visibility: 150 exists (1), 151 deleted (0), and 150 bytes equal "SCRATCH!".
+    .integer(0).string("UserData\\Game150.sud").emit(0x80, 0x34).integer(5100).emit(0x0a, 2)
+    .integer(0).string("UserData\\Game151.sud").emit(0x80, 0x34).integer(5104).emit(0x0a, 2)
+    .integer(5108).integer(0).string("UserData\\Game150.sud").integer(0).integer(scratchBytes.length).emit(0x80, 0x31)
+    .write("bgi-user/check.bin", 5100, 16)
+    // 4. Genuine manual/quick saves (including slot 100!) must still persist.
+    .write("UserData\\Game000.sud", 4200, saveBytes.length)
+    .write("UserData\\Game100.sud", 4200, saveBytes.length)
+    .write("UserData\\Game152.sud", 4200, saveBytes.length);
+
+  const {writes, removals} = await run(script);
+  assert.deepEqual(
+    writes.filter(w => /Game15[01]\.sud$/i.test(w.path)),
+    [],
+    "ephemeral scratch pair 150/151 must not persist to UserStore",
+  );
+  assert.deepEqual(
+    removals.filter(p => /Game15[01]\.sud$/i.test(p)),
+    [],
+    "ephemeral scratch pair 150/151 deletions must not persist to UserStore",
+  );
+  const check = writes.find(w => w.path === "check.bin")?.bytes;
+  assert.deepEqual(check?.slice(0, 8), [1, 0, 0, 0, 0, 0, 0, 0], "150 exists and 151 removed in-session");
+  assert.deepEqual(check?.slice(8, 16), [...scratchBytes], "in-session choice-back snapshot round-trips");
+  for (const expected of ["UserData/Game000.sud", "UserData/Game100.sud", "UserData/Game152.sud"]) {
+    assert.ok(
+      writes.some(w => w.path === expected && w.length === saveBytes.length),
+      `expected genuine save ${expected} to persist`,
+    );
+  }
+});

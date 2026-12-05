@@ -149,7 +149,7 @@ impl RuntimeTraceApi {
         else {
             return 1;
         };
-        let Some(source_image) = self.graph_bitmap_image(source) else {
+        let Some(source_image) = self.graph_bitmap_image_cow(source) else {
             return 2;
         };
         let mut rgba = Vec::new();

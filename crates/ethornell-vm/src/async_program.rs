@@ -88,11 +88,13 @@ impl Vm {
         // an idle thread must not keep another 1 MiB snapshot of it.
         let mut vm = Vm::with_buffers(Vec::new(), Vec::new());
         vm.native_abi_profile = self.native_abi_profile;
+        vm.native_abi_extensions = self.native_abi_extensions;
         vm.modern_pointer_tags = self.modern_pointer_tags;
         vm.unicode_glyph_bridge = self.unicode_glyph_bridge;
         vm.graph_text_encoding = self.graph_text_encoding;
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
+        vm.memory_guard_enabled = Arc::clone(&self.memory_guard_enabled);
         vm.heap_ptr = self.heap_ptr;
         vm.record_tables = self.record_tables.clone();
         vm.next_record_table_handle = self.next_record_table_handle;
@@ -394,7 +396,10 @@ impl Vm {
         let mut scheduler_hops = 0usize;
         const MAX_SCHEDULER_HOPS_PER_PASS: usize = 4096;
 
-        while cursor < self.async_tasks.len() && scheduler_hops < MAX_SCHEDULER_HOPS_PER_PASS {
+        while cursor < self.async_tasks.len()
+            && scheduler_hops < MAX_SCHEDULER_HOPS_PER_PASS
+            && !api.should_pause_for_load_pacing()
+        {
             if self.async_tasks[cursor].completed || !self.async_tasks[cursor].runnable {
                 cursor += 1;
                 continue;
@@ -906,6 +911,7 @@ mod tests {
         let mut root=Vm::new();let mut child=Vm::new();
         for vm in [&mut root,&mut child] {vm.set_native_abi_profile(crate::NativeAbiProfile::ModernFused);}
         child.system81_shared=Arc::clone(&root.system81_shared);
+        child.memory_guard_enabled=Arc::clone(&root.memory_guard_enabled);
         root.stack=vec![Value::Ptr(128),Value::Str("shared".into())];
         assert_eq!(root.execute_buffer_extension(0x88).unwrap(),0);
         let buffer=root.read_int(128,2).unwrap();

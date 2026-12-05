@@ -99,15 +99,16 @@ impl RuntimeTraceApi {
                 let file = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
                 // sub_487BB0: volume, channel, then sub_4946F0's 12/14.
-                if let Err(error) = target_checks::volume(volume)
+                let asset = match target_checks::volume(volume)
                     .and_then(|()| target_checks::bgm_channel(channel))
-                    .and_then(|()| self.native_bgm_asset_check(&[("", &file)], &file))
+                    .and_then(|()| self.load_validated_bgm_asset("", &file, &file))
                 {
-                    return Some(Err(error));
-                }
-                let loaded = self.load_native_bgm_slot(channel, "", &file, false);
+                    Ok(asset) => asset,
+                    Err(error) => return Some(Err(error)),
+                };
+                self.install_native_bgm_slot(channel, asset, None, false, 0.5);
                 self.set_native_bgm_play_volume(channel, volume);
-                tracing::debug!(channel, file, volume, loaded, "SoundLoadNativeChannel");
+                tracing::debug!(channel, file, volume, loaded = true, "SoundLoadNativeChannel");
                 ethornell_vm::Value::None
             }
             // sub_487180 -> sub_493DB0 installs an archive-aware BGM buffer.
@@ -119,24 +120,32 @@ impl RuntimeTraceApi {
                 let archive = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
                 // sub_487C80: pan, volume, channel, then 12/14.
-                if let Err(error) = target_checks::pan(pan)
+                let label = format!("{archive} : {file}");
+                let asset = match target_checks::pan(pan)
                     .and_then(|()| target_checks::volume(volume))
                     .and_then(|()| target_checks::bgm_channel(channel))
-                    .and_then(|()| {
-                        self.native_bgm_asset_check(
-                            &[(&archive, &file)],
-                            &format!("{archive} : {file}"),
-                        )
-                    })
+                    .and_then(|()| self.load_validated_bgm_asset(&archive, &file, &label))
                 {
-                    return Some(Err(error));
-                }
-                let loaded = self.load_native_bgm_slot(channel, &archive, &file, true);
+                    Ok(asset) => asset,
+                    Err(error) => return Some(Err(error)),
+                };
+                self.install_native_bgm_slot(
+                    channel,
+                    asset,
+                    None,
+                    true,
+                    native_audio_panning(pan),
+                );
                 self.set_native_bgm_play_volume(channel, volume);
-                if let Some(slot) = self.bgm_slots.get_mut(&channel) {
-                    slot.panning = native_audio_panning(pan);
-                }
-                tracing::info!(channel, archive, file, volume, pan, loaded, "SoundLoadBgm");
+                tracing::info!(
+                    channel,
+                    archive,
+                    file,
+                    volume,
+                    pan,
+                    loaded = true,
+                    "SoundLoadBgm"
+                );
                 ethornell_vm::Value::None
             }
             // sub_487280 -> sub_4940D0 -> sub_4A3810 loads the native
@@ -158,23 +167,26 @@ impl RuntimeTraceApi {
                 } else {
                     &loop_file
                 };
-                if let Err(error) = target_checks::pan(pan)
+                let (intro, loop_asset) = match target_checks::pan(pan)
                     .and_then(|()| target_checks::volume(volume))
                     .and_then(|()| target_checks::bgm_channel(channel))
                     .and_then(|()| {
-                        self.native_bgm_asset_check(
-                            &[(&archive, &intro_file), (&archive, loop_name)],
-                            &label,
-                        )
+                        let intro = self.load_validated_bgm_asset(&archive, &intro_file, &label)?;
+                        let loop_asset = if loop_name.eq_ignore_ascii_case(&intro_file) {
+                            None
+                        } else {
+                            Some(self.load_validated_bgm_asset(&archive, loop_name, &label)?)
+                        };
+                        Ok((intro, loop_asset))
                     })
                 {
-                    return Some(Err(error));
-                }
-                let loaded = self.load_native_bgm_pair(
+                    Ok(pair) => pair,
+                    Err(error) => return Some(Err(error)),
+                };
+                self.install_native_bgm_slot(
                     channel,
-                    &archive,
-                    &intro_file,
-                    &loop_file,
+                    intro,
+                    loop_asset,
                     looped,
                     native_audio_panning(pan),
                 );
@@ -187,7 +199,7 @@ impl RuntimeTraceApi {
                     looped,
                     volume,
                     pan,
-                    loaded,
+                    loaded = true,
                     "SoundLoadBgmPair"
                 );
                 ethornell_vm::Value::None
@@ -326,14 +338,16 @@ impl RuntimeTraceApi {
                 let archive = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
                 // sub_4984C0, then CProcLoadSound's BW and mono checks.
-                if let Err(error) =
-                    target_checks::se_channel(channel, self.sound_primary_volumes.len())
-                        .and_then(|()| self.native_se_asset_check(&archive, &file))
+                let asset = match target_checks::se_channel(channel, self.sound_primary_volumes.len())
+                    .and_then(|()| self.load_validated_se_asset(&archive, &file))
                 {
-                    return Some(Err(error));
+                    Ok(asset) => asset,
+                    Err(error) => return Some(Err(error)),
+                };
+                let loaded = asset.is_some();
+                if let Some(asset) = asset {
+                    self.install_native_sound_slot(channel, asset, 1.0, 1.0, 0);
                 }
-                let loaded =
-                    self.load_native_sound_slot_from_archive(channel, &archive, &file, 1.0, 1.0, 0);
                 call.complete_procedure(
                     ethornell_vm::native_call::NativeProcedureClass::LoadSound,
                     i32::from(!loaded),
@@ -347,20 +361,22 @@ impl RuntimeTraceApi {
                 let archive = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
                 // sub_4984C0, then CProcLoadSound's BW and mono checks.
-                if let Err(error) =
-                    target_checks::se_channel(channel, self.sound_primary_volumes.len())
-                        .and_then(|()| self.native_se_asset_check(&archive, &file))
+                let asset = match target_checks::se_channel(channel, self.sound_primary_volumes.len())
+                    .and_then(|()| self.load_validated_se_asset(&archive, &file))
                 {
-                    return Some(Err(error));
+                    Ok(asset) => asset,
+                    Err(error) => return Some(Err(error)),
+                };
+                let loaded = asset.is_some();
+                if let Some(asset) = asset {
+                    self.install_native_sound_slot(
+                        channel,
+                        asset,
+                        decode_gain,
+                        1.0,
+                        native_start_parameter,
+                    );
                 }
-                let loaded = self.load_native_sound_slot_from_archive(
-                    channel,
-                    &archive,
-                    &file,
-                    decode_gain,
-                    1.0,
-                    native_start_parameter,
-                );
                 tracing::info!(
                     channel,
                     archive,
@@ -390,20 +406,22 @@ impl RuntimeTraceApi {
                 let archive = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
                 // sub_4984C0, then CProcLoadSound's BW and mono checks.
-                if let Err(error) =
-                    target_checks::se_channel(channel, self.sound_primary_volumes.len())
-                        .and_then(|()| self.native_se_asset_check(&archive, &file))
+                let asset = match target_checks::se_channel(channel, self.sound_primary_volumes.len())
+                    .and_then(|()| self.load_validated_se_asset(&archive, &file))
                 {
-                    return Some(Err(error));
+                    Ok(asset) => asset,
+                    Err(error) => return Some(Err(error)),
+                };
+                let loaded = asset.is_some();
+                if let Some(asset) = asset {
+                    self.install_native_sound_slot(
+                        channel,
+                        asset,
+                        decode_gain,
+                        2.0,
+                        native_start_parameter,
+                    );
                 }
-                let loaded = self.load_native_sound_slot_from_archive(
-                    channel,
-                    &archive,
-                    &file,
-                    decode_gain,
-                    2.0,
-                    native_start_parameter,
-                );
                 call.complete_procedure(
                     ethornell_vm::native_call::NativeProcedureClass::LoadSound,
                     i32::from(!loaded),
@@ -458,20 +476,22 @@ impl RuntimeTraceApi {
                 let archive = pop_string_value(stack).unwrap_or_default();
                 let channel = pop_int_value(stack).unwrap_or_default();
                 // sub_4984C0, then CProcLoadSound's BW and mono checks.
-                if let Err(error) =
-                    target_checks::se_channel(channel, self.sound_primary_volumes.len())
-                        .and_then(|()| self.native_se_asset_check(&archive, &file))
+                let asset = match target_checks::se_channel(channel, self.sound_primary_volumes.len())
+                    .and_then(|()| self.load_validated_se_asset(&archive, &file))
                 {
-                    return Some(Err(error));
+                    Ok(asset) => asset,
+                    Err(error) => return Some(Err(error)),
+                };
+                let loaded = asset.is_some();
+                if let Some(asset) = asset {
+                    self.install_native_sound_slot(
+                        channel,
+                        asset,
+                        decode_gain,
+                        playback_rate,
+                        native_start_parameter,
+                    );
                 }
-                let loaded = self.load_native_sound_slot_from_archive(
-                    channel,
-                    &archive,
-                    &file,
-                    decode_gain,
-                    playback_rate,
-                    native_start_parameter,
-                );
                 call.complete_procedure(
                     ethornell_vm::native_call::NativeProcedureClass::LoadSound,
                     i32::from(!loaded),
@@ -689,59 +709,6 @@ impl RuntimeTraceApi {
         true
     }
 
-    fn load_native_bgm_slot(
-        &mut self,
-        channel: i32,
-        archive: &str,
-        file: &str,
-        looped: bool,
-    ) -> bool {
-        let entry = if archive.is_empty() {
-            self.manager.find(file)
-        } else {
-            find_runtime_resource(&self.manager, archive, file)
-        };
-        let Some(entry) = entry else {
-            return false;
-        };
-        let Ok(bytes) = self.manager.read_by_entry_decoded(&entry) else {
-            return false;
-        };
-        let resolved_archive = entry
-            .archive_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(archive)
-            .to_string();
-        if self.is_music_room_bgm_channel(channel) {
-            self.stop_music_room_other_channels(channel);
-        }
-        self.bgm_slots.insert(
-            channel,
-            SoundSlot {
-                asset: AudioAsset {
-                    archive: resolved_archive,
-                    file: file.to_string(),
-                    bytes,
-                },
-                loop_asset: None,
-                looped,
-                decode_gain: 1.0,
-                playback_rate: 1.0,
-                panning: 0.5,
-                native_start_parameter: 0,
-                needs_restart: true,
-            },
-        );
-        self.audio_requests.push_back(AudioCommand::Stop {
-            channel,
-            fade_ms: 0,
-        });
-        set_bgm_channel_active(&mut self.bgm_channel_active, channel, false);
-        self.set_native_bgm_fade_volume(channel, 128);
-        true
-    }
-
     fn is_music_room_bgm_channel(&self, channel: i32) -> bool {
         (0..=1).contains(&channel) && self.title_child_program.as_deref() == Some("omake._bp")
     }
@@ -772,31 +739,14 @@ impl RuntimeTraceApi {
         }
     }
 
-    fn load_native_bgm_pair(
+    fn install_native_bgm_slot(
         &mut self,
         channel: i32,
-        archive: &str,
-        intro_file: &str,
-        loop_file: &str,
+        intro: AudioAsset,
+        loop_asset: Option<AudioAsset>,
         looped: bool,
         panning: f64,
-    ) -> bool {
-        let Some(intro) = self.load_native_audio_asset(archive, intro_file) else {
-            return false;
-        };
-        let loop_file = if loop_file.is_empty() {
-            intro_file
-        } else {
-            loop_file
-        };
-        let loop_asset = if loop_file.eq_ignore_ascii_case(intro_file) {
-            None
-        } else {
-            let Some(asset) = self.load_native_audio_asset(archive, loop_file) else {
-                return false;
-            };
-            Some(asset)
-        };
+    ) {
         if self.is_music_room_bgm_channel(channel) {
             self.stop_music_room_other_channels(channel);
         }
@@ -819,44 +769,46 @@ impl RuntimeTraceApi {
         });
         set_bgm_channel_active(&mut self.bgm_channel_active, channel, false);
         self.set_native_bgm_fade_volume(channel, 128);
-        true
     }
 
     /// sub_4A4B00 / sub_4A40E0: a missing file throws 12 ("BWファイル ..
     /// は存在しません"); data no decoder takes throws 14 ("BWファイルではない").
     /// Ogg and RIFF payloads without a BW header stay accepted.
-    fn native_bgm_asset_check(
+    fn load_validated_bgm_asset(
         &self,
-        files: &[(&str, &str)],
+        archive: &str,
+        file: &str,
         label: &str,
-    ) -> ethornell_vm::VmResult<()> {
-        for &(archive, file) in files {
-            let Some(asset) = self.load_native_audio_asset(archive, file) else {
-                return Err(ethornell_vm::VmError::Runtime(format!(
-                    "指定されたBWファイル [ {label} ] は存在しません"
-                )));
-            };
-            if asset.bytes.len() < 0x40
-                && !matches!(
-                    ethornell_audio::probe_audio(&asset.bytes).kind,
-                    ethornell_audio::AudioKind::Ogg | ethornell_audio::AudioKind::RiffWave
-                )
-                || ethornell_audio::probe_audio(&asset.bytes).kind
-                    == ethornell_audio::AudioKind::Unknown
-            {
-                return Err(ethornell_vm::VmError::Runtime(format!(
-                    "指定されたファイル [ {label} ] はBWファイルではないようです"
-                )));
-            }
+    ) -> ethornell_vm::VmResult<AudioAsset> {
+        let Some(asset) = self.load_native_audio_asset(archive, file) else {
+            return Err(ethornell_vm::VmError::Runtime(format!(
+                "指定されたBWファイル [ {label} ] は存在しません"
+            )));
+        };
+        let kind = ethornell_audio::probe_audio(&asset.bytes).kind;
+        if (asset.bytes.len() < 0x40
+            && !matches!(
+                kind,
+                ethornell_audio::AudioKind::Ogg | ethornell_audio::AudioKind::RiffWave
+            ))
+            || kind == ethornell_audio::AudioKind::Unknown
+        {
+            return Err(ethornell_vm::VmError::Runtime(format!(
+                "指定されたファイル [ {label} ] はBWファイルではないようです"
+            )));
         }
-        Ok(())
+        Ok(asset)
     }
 
     /// CProcLoadSound (sub_43A3C0): data that is not a BW wave is a script
     /// error. A missing file is the load procedure's own failure.
-    fn native_se_asset_check(&self, archive: &str, file: &str) -> ethornell_vm::VmResult<()> {
-        let Some(asset) = self.load_native_audio_asset(archive, file) else {
-            return Ok(());
+    fn load_validated_se_asset(
+        &self,
+        archive: &str,
+        file: &str,
+    ) -> ethornell_vm::VmResult<Option<AudioAsset>> {
+        let Some(mut asset) = self.load_native_audio_asset(archive, file) else {
+            return Ok(None);
         };
         let info = ethornell_audio::probe_audio(&asset.bytes);
         if info.kind == ethornell_audio::AudioKind::Unknown {
@@ -864,9 +816,38 @@ impl RuntimeTraceApi {
                 "指定されたファイル [ {archive} : {file} ] はBWファイルではないようです"
             )));
         }
+        // Preserve the caller's archive label on sound slots (matching the
+        // previous load_native_sound_slot_from_archive representation).
+        asset.archive = archive.to_string();
         // The worker's "はモノラルではない" refusal (0x80000002) is not a
         // plain channel-count test: stereo Ogg (type 3) SE play in 1.622.
-        Ok(())
+        Ok(Some(asset))
+    }
+
+    fn install_native_sound_slot(
+        &mut self,
+        channel: i32,
+        asset: AudioAsset,
+        decode_gain: f64,
+        playback_rate: f64,
+        native_start_parameter: i32,
+    ) {
+        self.sound_slots.insert(
+            channel,
+            SoundSlot {
+                asset,
+                loop_asset: None,
+                looped: false,
+                decode_gain,
+                playback_rate,
+                panning: 0.5,
+                native_start_parameter,
+                needs_restart: true,
+            },
+        );
+        self.set_native_sound_play_volume(channel, 128);
+        self.set_native_sound_fade_volume(channel, 128);
+        self.release_native_sound_playback(channel);
     }
 
     fn load_native_audio_asset(&self, archive: &str, file: &str) -> Option<AudioAsset> {
@@ -875,13 +856,29 @@ impl RuntimeTraceApi {
         } else {
             find_runtime_resource(&self.manager, archive, file)
         }?;
-        let bytes = self.manager.read_by_entry_decoded(&entry).ok()?;
         let resolved_archive = entry
             .archive_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(archive)
             .to_string();
+        if let Some(existing) = self
+            .bgm_slots
+            .values()
+            .flat_map(|slot| std::iter::once(&slot.asset).chain(slot.loop_asset.iter()))
+            .find(|asset| {
+                asset.archive.eq_ignore_ascii_case(&resolved_archive)
+                    && (asset.file.eq_ignore_ascii_case(&entry.entry_name)
+                        || asset.file.eq_ignore_ascii_case(file))
+            })
+        {
+            return Some(AudioAsset {
+                archive: resolved_archive,
+                file: file.to_string(),
+                bytes: existing.bytes.clone(),
+            });
+        }
+        let bytes = self.manager.read_by_entry_decoded(&entry).ok()?;
         Some(AudioAsset {
             archive: resolved_archive,
             file: file.to_string(),
@@ -1089,44 +1086,6 @@ impl RuntimeTraceApi {
                     archive: "<vm-memory>".to_string(),
                     file: format!("SoundA0_28_{channel}"),
                     bytes: block.to_vec(),
-                },
-                loop_asset: None,
-                looped: false,
-                decode_gain,
-                playback_rate,
-                panning: 0.5,
-                native_start_parameter,
-                needs_restart: true,
-            },
-        );
-        self.set_native_sound_play_volume(channel, 128);
-        self.set_native_sound_fade_volume(channel, 128);
-        self.release_native_sound_playback(channel);
-        true
-    }
-
-    fn load_native_sound_slot_from_archive(
-        &mut self,
-        channel: i32,
-        archive: &str,
-        file: &str,
-        decode_gain: f64,
-        playback_rate: f64,
-        native_start_parameter: i32,
-    ) -> bool {
-        let Some(entry) = find_runtime_resource(&self.manager, archive, file) else {
-            return false;
-        };
-        let Ok(bytes) = self.manager.read_by_entry_decoded(&entry) else {
-            return false;
-        };
-        self.sound_slots.insert(
-            channel,
-            SoundSlot {
-                asset: AudioAsset {
-                    archive: archive.to_string(),
-                    file: file.to_string(),
-                    bytes,
                 },
                 loop_asset: None,
                 looped: false,

@@ -3,7 +3,10 @@
 use super::{DecodedImage, RuntimeTraceApi};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 type SharedImages = Arc<RwLock<BTreeMap<u8, Option<Arc<DecodedImage>>>>>;
@@ -15,6 +18,7 @@ thread_local! {
 #[derive(Clone, Default)]
 pub(crate) struct GlyphImages {
     images: SharedImages,
+    revision: Arc<AtomicU64>,
 }
 
 pub(crate) struct GlyphSessionGuard {
@@ -69,6 +73,10 @@ pub(crate) fn handled(ch: char) -> bool {
 }
 
 impl GlyphImages {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub(crate) fn enter_session(&self) -> GlyphSessionGuard {
         GlyphSessionGuard {
             previous: SESSION.with(|session| session.replace(Some(self.images.clone()))),
@@ -91,6 +99,7 @@ impl GlyphImages {
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .insert(slot, None);
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     fn set_crop(
@@ -163,6 +172,7 @@ impl GlyphImages {
                 rgba,
             })),
         );
+        self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }

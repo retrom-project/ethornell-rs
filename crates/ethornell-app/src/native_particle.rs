@@ -2,22 +2,44 @@
 //! Raw evidence: 44DCE0,44E080..44F190,44F660..450740.
 use super::*;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(super) struct ParticleBank {
     pub frames: Vec<DecodedImage>,
     pub format: i32,
     pub speed: [i32; 2],
-    mips: Vec<Vec<Option<DecodedImage>>>,
+    mips: Vec<Vec<std::sync::OnceLock<Option<DecodedImage>>>>,
+}
+impl Clone for ParticleBank {
+    fn clone(&self) -> Self {
+        let mips = self
+            .mips
+            .iter()
+            .map(|level| {
+                level
+                    .iter()
+                    .map(|cell| {
+                        let cloned = std::sync::OnceLock::new();
+                        if let Some(value) = cell.get() {
+                            let _ = cloned.set(value.clone());
+                        }
+                        cloned
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            frames: self.frames.clone(),
+            format: self.format,
+            speed: self.speed,
+            mips,
+        }
+    }
 }
 impl ParticleBank {
     pub fn new(frames: Vec<DecodedImage>, format: i32, speed: [i32; 2]) -> Self {
+        let count = frames.len();
         let mips = (0..32)
-            .map(|shrink| {
-                frames
-                    .iter()
-                    .map(|image| scale_particle_frame(image, format, shrink))
-                    .collect()
-            })
+            .map(|_| (0..count).map(|_| std::sync::OnceLock::new()).collect())
             .collect();
         Self {
             frames,
@@ -278,25 +300,35 @@ impl ParticleWorld {
             p.f[12] = animation.frames.len() as i32;
         }
     }
-    pub fn raster(
+    pub fn raster_into(
         &mut self,
         width: u32,
         height: u32,
         first: &[i32],
         banks: &ParticleBanks,
         additive_coverage: bool,
-    ) -> Vec<DecodedImage> {
-        let mut planes = first
-            .iter()
-            .map(|_| DecodedImage {
-                width,
-                height,
-                rgba: vec![0; width as usize * height as usize * 4],
-            })
-            .collect::<Vec<_>>();
-        if self.focal <= 0 || first.is_empty() {
-            return planes;
+        planes: &mut Vec<DecodedImage>,
+    ) -> bool {
+        let byte_len = width as usize * height as usize * 4;
+        planes.resize_with(first.len(), || DecodedImage {
+            width,
+            height,
+            rgba: vec![0; byte_len],
+        });
+        for plane in planes.iter_mut() {
+            if plane.width != width || plane.height != height || plane.rgba.len() != byte_len {
+                plane.width = width;
+                plane.height = height;
+                plane.rgba.resize(byte_len, 0);
+            }
+            plane.rgba.fill(0);
         }
+        if self.focal <= 0 || first.is_empty() {
+            return false;
+        }
+        let (s0, c0) = self.rotation[0].sin_cos();
+        let (s1, c1) = self.rotation[1].sin_cos();
+        let (s2, c2) = self.rotation[2].sin_cos();
         let mut visible = Vec::new();
         for (index, p) in self
             .particles
@@ -309,21 +341,21 @@ impl ParticleWorld {
                 sub(p.f[5], self.camera[1]),
                 sub(p.f[6], self.camera[2]),
             ];
-            let (s, c) = self.rotation[0].sin_cos();
             let (y, z) = (v[1] as f64, v[2] as f64);
-            v[1] = (c * y - s * z) as i32;
-            v[2] = (c * z + s * y) as i32;
-            let (s, c) = self.rotation[1].sin_cos();
+            v[1] = (c0 * y - s0 * z) as i32;
+            v[2] = (c0 * z + s0 * y) as i32;
             let (x, z) = (v[0] as f64, v[2] as f64);
-            v[2] = (c * z - s * x) as i32;
-            v[0] = (s * z + c * x) as i32;
-            let (s, c) = self.rotation[2].sin_cos();
+            v[2] = (c1 * z - s1 * x) as i32;
+            v[0] = (s1 * z + c1 * x) as i32;
             let (x, y) = (v[0] as f64, v[1] as f64);
-            v[0] = (c * x - s * y) as i32;
-            v[1] = (s * x + c * y) as i32;
+            v[0] = (c2 * x - s2 * y) as i32;
+            v[1] = (s2 * x + c2 * y) as i32;
             if v[2] >= 0 {
                 visible.push((v, index));
             }
+        }
+        if visible.is_empty() {
+            return false;
         }
         visible.sort_by(|a, b| b.0[2].cmp(&a.0[2]));
         let mut limit = 0i32;
@@ -334,6 +366,7 @@ impl ParticleWorld {
                 limit
             })
             .collect::<Vec<_>>();
+        let mut drew_any = false;
         for (v, index) in visible {
             let Some(plane) = thresholds.iter().position(|limit| v[2] <= *limit) else {
                 continue;
@@ -370,7 +403,7 @@ impl ParticleWorld {
             crate::bitmap_blend::blit_mode_with_options(
                 &mut planes[plane],
                 2,
-                &image,
+                image.as_ref(),
                 format,
                 x,
                 y,
@@ -378,8 +411,9 @@ impl ParticleWorld {
                 transparency,
                 additive_coverage,
             );
+            drew_any = true;
         }
-        planes
+        drew_any
     }
 }
 impl Particle {
@@ -540,17 +574,24 @@ impl Particle {
         }
         true
     }
-    fn image(&self, shrink: i32, banks: &ParticleBanks) -> Option<DecodedImage> {
-        fn scaled(bank: &ParticleBank, frame: i32, shrink: i32) -> Option<DecodedImage> {
-            bank.mips
-                .get(shrink as usize)?
-                .get((frame as u32 >> 16) as usize)?
-                .clone()
+    fn image<'a>(
+        &self,
+        shrink: i32,
+        banks: &'a ParticleBanks,
+    ) -> Option<std::borrow::Cow<'a, DecodedImage>> {
+        fn scaled(bank: &ParticleBank, frame: i32, shrink: i32) -> Option<&DecodedImage> {
+            let frame_index = (frame as u32 >> 16) as usize;
+            let cell = bank.mips.get(shrink as usize)?.get(frame_index)?;
+            cell.get_or_init(|| {
+                let source = bank.frames.get(frame_index)?;
+                scale_particle_frame(source, bank.format, shrink)
+            })
+            .as_ref()
         }
         let primary = banks.primary.get(&(self.kind, self.bank))?;
         let image = scaled(primary, self.f[8], shrink)?;
         if self.kind != 1 || banks.mix.get(&self.bank).copied().unwrap_or(0) == 0 {
-            return Some(image);
+            return Some(std::borrow::Cow::Borrowed(image));
         }
         let secondary = scaled(banks.secondary.get(&self.bank)?, self.f[9], shrink)?;
         let (w, h) = (
@@ -564,7 +605,7 @@ impl Particle {
         };
         graph::blit_decoded_image_raw_copy(
             &mut out,
-            &image,
+            image,
             (w - image.width) as i32 / 2,
             (h - image.height) as i32 / 2,
         );
@@ -575,11 +616,12 @@ impl Particle {
         };
         graph::blit_decoded_image_raw_copy(
             &mut other,
-            &secondary,
+            secondary,
             (w - secondary.width) as i32 / 2,
             (h - secondary.height) as i32 / 2,
         );
         crate::bitmap_blend::crossfade_cache(&out, &other, primary.format, banks.mix[&self.bank])
+            .map(std::borrow::Cow::Owned)
     }
 }
 

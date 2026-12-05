@@ -101,7 +101,16 @@ impl Vm {
         slot: i32,
         label: &str,
     ) -> VmResult<bool> {
-        let (encoded_label, _, _) = encoding_rs::SHIFT_JIS.encode(label);
+        let encoded_label = self.encode_display_string(label).into_owned();
+        self.save_config_slot_raw_label(api, slot, &encoded_label)
+    }
+
+    pub(crate) fn save_config_slot_raw_label<A: SysApi>(
+        &mut self,
+        api: &mut A,
+        slot: i32,
+        encoded_label: &[u8],
+    ) -> VmResult<bool> {
         if encoded_label.len() >= 40 {
             return Err(VmError::Runtime(
                 "付加情報文字列が長すぎます\n\n文字列は39文字以内である必要があります".into(),
@@ -112,7 +121,7 @@ impl Vm {
         for (index, value) in crate::portable_local_system_time().into_iter().enumerate() {
             bytes[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
         }
-        bytes[16..16 + encoded_label.len()].copy_from_slice(&encoded_label);
+        bytes[16..16 + encoded_label.len()].copy_from_slice(encoded_label);
         bytes[16 + encoded_label.len()] = 0;
         bytes[64..].copy_from_slice(self.global_bytes());
         if self.save_data_integrity_enabled != 0 {
@@ -359,8 +368,12 @@ impl Vm {
     pub(super) fn restore_gdb_buffers<A: SysApi>(&mut self, api: &mut A,
         config: u32, config_size: u32, user: u32, user_size: u32, path: &str,
     ) -> VmResult<bool> {
-        let Some(encoded) = self.load_resource_bytes_with_search(api, "", path).map(|v| v.0)
-            .or_else(|| api.read_user_file_bytes(path)) else { return Ok(false); };
+        let Some(encoded) = api
+            .read_user_file_bytes(path)
+            .or_else(|| self.load_resource_bytes_with_search(api, "", path).map(|v| v.0))
+        else {
+            return Ok(false);
+        };
         let raw = if encoded.starts_with(GDB_MAGIC) { encoded }
             else { match decode_sdc(&encoded) { Ok(raw)=>raw, Err(_)=>return Ok(false) } };
         if !raw.starts_with(GDB_MAGIC) { return Ok(false); }

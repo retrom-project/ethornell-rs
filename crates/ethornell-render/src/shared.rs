@@ -23,7 +23,7 @@ pub struct TextGlow {
     pub concentration: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {
     Clear {
         color: [f32; 4],
@@ -269,9 +269,23 @@ pub(crate) fn rasterize_text(
     color: [f32; 4],
     styles: &[TextStyleSpan],
 ) -> DecodedImage {
+    rasterize_text_with_fallback(font, None, text, px_height, line_pitch, color, styles)
+}
+
+pub(crate) fn rasterize_text_with_fallback(
+    font: &FontArc,
+    fallback: Option<&FontArc>,
+    text: &str,
+    px_height: f32,
+    line_pitch: Option<f32>,
+    color: [f32; 4],
+    styles: &[TextStyleSpan],
+) -> DecodedImage {
     let lines: Vec<&str> = text.split('\n').collect();
     let scale = FontProvider::pixel_em_scale(font, px_height);
     let scaled = font.as_scaled(scale);
+    let fb_scale = fallback.map(|fb| FontProvider::pixel_em_scale(fb, px_height));
+    let fb_scaled = fallback.zip(fb_scale).map(|(fb, s)| fb.as_scaled(s));
     let cell_metrics = font.as_scaled(PxScale::from(px_height.max(1.0)));
     let line_height = (cell_metrics.ascent() - cell_metrics.descent() + cell_metrics.line_gap())
         .ceil()
@@ -281,7 +295,7 @@ pub(crate) fn rasterize_text(
         .unwrap_or(line_height as f32);
     let widths: Vec<u32> = lines
         .iter()
-        .map(|line| measure_line(font, line, px_height))
+        .map(|line| measure_line_with_fallback(font, fallback, line, px_height))
         .collect();
     let style_overhang = styles
         .iter()
@@ -322,11 +336,25 @@ pub(crate) fn rasterize_text(
                 (glyph_color[2].clamp(0.0, 1.0) * 255.0) as u8,
                 (glyph_color[3].clamp(0.0, 1.0) * 255.0) as u8,
             ];
-            let glyph_id = font.glyph_id(ch);
+            let primary_id = font.glyph_id(ch);
+            let (glyph_font, glyph_id, glyph_scale, glyph_advance) =
+                if primary_id.0 != 0 {
+                    (font, primary_id, scale, scaled.h_advance(primary_id))
+                } else if let (Some(fb), Some(fb_s), Some(fb_sc)) = (fallback, fb_scale, &fb_scaled)
+                {
+                    let fb_id = fb.glyph_id(ch);
+                    if fb_id.0 != 0 {
+                        (fb, fb_id, fb_s, fb_sc.h_advance(fb_id))
+                    } else {
+                        (font, primary_id, scale, scaled.h_advance(primary_id))
+                    }
+                } else {
+                    (font, primary_id, scale, scaled.h_advance(primary_id))
+                };
             let glyph =
-                glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
-            cursor_x += scaled.h_advance(glyph_id);
-            if let Some(outlined) = font.outline_glyph(glyph) {
+                glyph_id.with_scale_and_position(glyph_scale, ab_glyph::point(cursor_x, baseline_y));
+            cursor_x += glyph_advance;
+            if let Some(outlined) = glyph_font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 outlined.draw(|gx, gy, coverage| {
                     let italic_dx = style
@@ -437,11 +465,31 @@ fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyl
         .find(|style| style.start_char <= char_index && char_index < style.end_char)
 }
 
-fn measure_line(font: &FontArc, text: &str, px_height: f32) -> u32 {
+fn measure_line_with_fallback(
+    font: &FontArc,
+    fallback: Option<&FontArc>,
+    text: &str,
+    px_height: f32,
+) -> u32 {
     let scale = FontProvider::pixel_em_scale(font, px_height);
     let scaled = font.as_scaled(scale);
+    let fb_scaled = fallback.map(|fb| fb.as_scaled(FontProvider::pixel_em_scale(fb, px_height)));
     text.chars()
-        .map(|c| scaled.h_advance(font.glyph_id(c)))
+        .map(|c| {
+            let id = font.glyph_id(c);
+            if id.0 != 0 {
+                scaled.h_advance(id)
+            } else if let (Some(fb), Some(fb_sc)) = (fallback, &fb_scaled) {
+                let fb_id = fb.glyph_id(c);
+                if fb_id.0 != 0 {
+                    fb_sc.h_advance(fb_id)
+                } else {
+                    scaled.h_advance(id)
+                }
+            } else {
+                scaled.h_advance(id)
+            }
+        })
         .sum::<f32>()
         .ceil()
         .max(1.0) as u32

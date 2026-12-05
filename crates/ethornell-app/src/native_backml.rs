@@ -1,6 +1,296 @@
 //! CDspObjBackML::Draw41E4B0, eight private layers composed as one Back.
 use super::*;
+
+#[derive(PartialEq)]
+pub(crate) struct BackMlCacheSignature {
+    object: i32,
+    size: (u32, u32),
+    df: i32,
+    progress: i32,
+    additive_coverage: bool,
+    state: native_graph_sys91::Graph91MultiLayerBackgroundState,
+    layers: [(u64, Option<RuntimeClipRect>, i32); 8],
+}
+
+fn backml_layer_transform(
+    record: &native_graph_sys91::Graph91MultiLayerRecord,
+    progress: i32,
+) -> Option<(i32, i32, i32, i32, i32)> {
+    // Houkago FD sub_423EB1: 0x8E selects a separate source-motion
+    // curve. Older records multiply unsigned 8.24 progress directly.
+    let advance = |delta: i32| match record.source_curve {
+        Some(curve) => {
+            // sub_420463's default is signed truncating division,
+            // including curve zero and unknown curve selectors.
+            let weight = if (1..=15).contains(&curve) {
+                crate::animation::target_curve_fixed_16(curve, progress)
+            } else {
+                progress / 256
+            };
+            ((i64::from(delta) * i64::from(weight)) >> 16) as i32
+        }
+        None => ((i64::from(delta) * i64::from(progress as u32)) >> 24) as i32,
+    };
+    let source_x = record.source_x.wrapping_add(advance(record.source_delta_x));
+    let source_y = record.source_y.wrapping_add(advance(record.source_delta_y));
+    let angle_curve = crate::animation::target_curve_fixed_16(record.auxiliary_a, progress);
+    let angle = record
+        .rotation
+        .wrapping_add(((i64::from(record.rotation_delta) * i64::from(angle_curve)) >> 16) as i32);
+    let scale_curve =
+        crate::animation::target_curve_fixed_16(record.auxiliary_b, progress) as f64 / 65536.;
+    // Reciprocal interpolation, not linear interpolation of scale.
+    let scale = |base: i32, delta: i32| {
+        let start = 65536. / base as f64;
+        let end = 65536. / base.wrapping_add(delta) as f64;
+        (65536. / (start + (end - start) * scale_curve)) as i64 as i32
+    };
+    let sx = scale(record.scale_x, record.scale_delta_x);
+    let sy = scale(record.scale_y, record.scale_delta_y);
+    if sx == 0 || sy == 0 {
+        return None;
+    }
+    Some((source_x, source_y, angle, sx, sy))
+}
+
 impl RuntimeTraceApi {
+    fn backml_gpu_eligible(&self, w: u32, h: u32, df: i32, progress: i32) -> bool {
+        if df != 1 {
+            return false;
+        }
+        for (index, record) in self
+            .graph91_multilayer_background
+            .layers
+            .iter()
+            .enumerate()
+        {
+            if !record.configured || !record.enabled {
+                continue;
+            }
+            let Some(resource) = self
+                .graph_resources
+                .get(&record.bitmap)
+                .filter(|r| r.generation == record.bitmap_generation)
+            else {
+                continue;
+            };
+            let Some(img) = self.graph_images.get(&resource.key) else {
+                continue;
+            };
+            let sf = self
+                .bitmap_formats
+                .get(&record.bitmap)
+                .copied()
+                .unwrap_or(2);
+            if !matches!(sf, 1 | 2) {
+                continue;
+            }
+            let Some((source_x, source_y, angle, sx, sy)) =
+                backml_layer_transform(record, progress)
+            else {
+                continue;
+            };
+            let (src_w, src_h) = resource.source_rect.map_or((img.width, img.height), |r| {
+                (
+                    r.width.round().max(0.0) as u32,
+                    r.height.round().max(0.0) as u32,
+                )
+            });
+            if index == 0 {
+                if sf == 1 {
+                    continue;
+                }
+                let tx = i64::from(record.x_16_16) - i64::from(source_x);
+                let ty = i64::from(record.y_16_16) - i64::from(source_y);
+                let native_fast = src_w >= w
+                    && src_h >= h
+                    && tx & 65535 == 0
+                    && ty & 65535 == 0
+                    && tx <= 0
+                    && ty <= 0
+                    && tx / 65536 + i64::from(src_w) >= i64::from(w)
+                    && ty / 65536 + i64::from(src_h) >= i64::from(h)
+                    && angle == 0
+                    && sx == 65536
+                    && sy == 65536;
+                if !native_fast {
+                    return false;
+                }
+            } else if matches!(record.blend_mode, 0 | 1 | 32) {
+                if sf == 1 && record.blend_parameter > 0 && record.blend_parameter < 256 {
+                    let pure_int_translation = angle == 0
+                        && sx == 65536
+                        && sy == 65536
+                        && (record.x_16_16 | record.y_16_16 | source_x | source_y) & 65535 == 0;
+                    if !pure_int_translation {
+                        return false;
+                    }
+                }
+            } else if record.blend_mode == 2 {
+                if sf == 2 && self.native_additive_coverage {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn push_backml_gpu_draw_items(
+        &self,
+        object: i32,
+        z: i32,
+        order_serial: u64,
+        hit_id: i32,
+        items: &mut Vec<RuntimeGraphDrawItem>,
+    ) {
+        let (w, h) = snapshot::runtime_frame_size(self);
+        let progress = self
+            .graph_object_properties
+            .get(&object)
+            .map_or(0, |p| p.native.fixed_parameter_16_16);
+        let screen_clip = Some(RuntimeClipRect {
+            x: 0.0,
+            y: 0.0,
+            width: w as f32,
+            height: h as f32,
+        });
+        items.push(RuntimeGraphDrawItem {
+            owner_object: Some(object),
+            key: native_background::BACK_INACTIVE_FILL_KEY.to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: w as f32,
+            height: h as f32,
+            src_x: 0.0,
+            src_y: 0.0,
+            src_width: 1.0,
+            src_height: 1.0,
+            opacity: 1.0,
+            ignore_source_alpha: true,
+            rotation_degrees: 0.0,
+            destination_quad: None,
+            linear_sampling: false,
+            clip: screen_clip,
+            z,
+            blend_mode: 0x80,
+            order_serial,
+            hit_id,
+        });
+        for (index, record) in self
+            .graph91_multilayer_background
+            .layers
+            .iter()
+            .enumerate()
+        {
+            if !record.configured || !record.enabled {
+                continue;
+            }
+            let Some(resource) = self
+                .graph_resources
+                .get(&record.bitmap)
+                .filter(|r| r.generation == record.bitmap_generation)
+            else {
+                continue;
+            };
+            let Some(img) = self.graph_images.get(&resource.key) else {
+                continue;
+            };
+            let sf = self
+                .bitmap_formats
+                .get(&record.bitmap)
+                .copied()
+                .unwrap_or(2);
+            if !matches!(sf, 1 | 2) {
+                continue;
+            }
+            let Some((source_x, source_y, angle, sx, sy)) =
+                backml_layer_transform(record, progress)
+            else {
+                continue;
+            };
+            let p = record.blend_parameter;
+            if p as u32 >= 256 {
+                continue;
+            }
+            let (blend_mode, opacity, ignore_source_alpha) = if index == 0 {
+                (0x80, (256 - p) as f32 / 256.0, true)
+            } else if matches!(record.blend_mode, 0 | 1 | 32) {
+                if sf == 1 {
+                    (0x80, (128 - (p >> 1)) as f32 / 128.0, true)
+                } else {
+                    (0x80, (256 - p) as f32 / 256.0, false)
+                }
+            } else {
+                (2, (256 - p) as f32 / 256.0, sf == 1)
+            };
+            if opacity <= 0.001 {
+                continue;
+            }
+            let (src_x, src_y, src_w, src_h) = match resource.source_rect {
+                Some(r) => (
+                    r.x.clamp(0.0, img.width.saturating_sub(1) as f32),
+                    r.y.clamp(0.0, img.height.saturating_sub(1) as f32),
+                    r.width.min(img.width as f32 - r.x.max(0.0)).max(0.0),
+                    r.height.min(img.height as f32 - r.y.max(0.0)).max(0.0),
+                ),
+                None => (0.0, 0.0, img.width as f32, img.height as f32),
+            };
+            if src_w <= 0.0 || src_h <= 0.0 {
+                continue;
+            }
+            let theta = -(angle as f64) * std::f64::consts::PI / 11796480.;
+            let (sin, cos) = theta.sin_cos();
+            let scale_x_f = (sx as u32) as f64 / 65536.0;
+            let scale_y_f = (sy as u32) as f64 / 65536.0;
+            let cx = record.x_16_16 as f64 / 65536.0;
+            let cy = record.y_16_16 as f64 / 65536.0;
+            let ax = source_x as f64 / 65536.0;
+            let ay = source_y as f64 / 65536.0;
+            let map_corner = |u: f64, v: f64| -> [f32; 2] {
+                let du = (u - ax) * scale_x_f;
+                let dv = (v - ay) * scale_y_f;
+                [
+                    (cx + du * cos - dv * sin + 0.5) as f32,
+                    (cy + du * sin + dv * cos + 0.5) as f32,
+                ]
+            };
+            let quad = [
+                map_corner(-0.5, -0.5),
+                map_corner(-0.5, src_h as f64 - 0.5),
+                map_corner(src_w as f64 - 0.5, src_h as f64 - 0.5),
+                map_corner(src_w as f64 - 0.5, -0.5),
+            ];
+            let min_x = quad.iter().map(|pt| pt[0]).fold(f32::INFINITY, f32::min);
+            let min_y = quad.iter().map(|pt| pt[1]).fold(f32::INFINITY, f32::min);
+            let max_x = quad.iter().map(|pt| pt[0]).fold(f32::NEG_INFINITY, f32::max);
+            let max_y = quad.iter().map(|pt| pt[1]).fold(f32::NEG_INFINITY, f32::max);
+            items.push(RuntimeGraphDrawItem {
+                owner_object: Some(object),
+                key: resource.key.clone(),
+                x: min_x,
+                y: min_y,
+                width: (max_x - min_x).max(1.0),
+                height: (max_y - min_y).max(1.0),
+                src_x,
+                src_y,
+                src_width: src_w,
+                src_height: src_h,
+                opacity,
+                ignore_source_alpha,
+                rotation_degrees: 0.0,
+                destination_quad: Some(quad),
+                linear_sampling: record.transparency != 0,
+                clip: screen_clip,
+                z,
+                blend_mode,
+                order_serial,
+                hit_id,
+            });
+        }
+    }
+
     pub(super) fn validate_native_backml_call(
         &self,
         id: u16,
@@ -42,7 +332,6 @@ impl RuntimeTraceApi {
             return;
         }
         let (w, h) = snapshot::runtime_frame_size(self);
-        let mut out = crate::native_map_filter::blank(w, h);
         let df = self
             .bitmap_formats
             .get(&NATIVE_SCREEN_BITMAP)
@@ -52,6 +341,56 @@ impl RuntimeTraceApi {
             .graph_object_properties
             .get(&object)
             .map_or(0, |p| p.native.fixed_parameter_16_16);
+        if self.backml_gpu_eligible(w, h, df, progress) {
+            self.native_backml_gpu_active = Some(object);
+            self.native_backml_cache = None;
+            let key = native_background::BACK_INACTIVE_FILL_KEY.to_string();
+            let needs_layer = self
+                .graph_layers
+                .get(&object)
+                .is_none_or(|layer| layer.key != key || layer.width != w as f32 || layer.height != h as f32);
+            if needs_layer {
+                self.install_native_map_filter_layer(object, key, w, h);
+                if let Some(layer) = self.graph_layers.get_mut(&object) {
+                    layer.x = 0.;
+                    layer.y = 0.;
+                }
+            }
+            return;
+        }
+        self.native_backml_gpu_active = None;
+        let key = format!("runtime:backml:{object}");
+        let mut layer_sig = [(0u64, None, 0i32); 8];
+        for (i, record) in self.graph91_multilayer_background.layers.iter().enumerate() {
+            if record.configured && record.enabled {
+                if let Some(res) = self
+                    .graph_resources
+                    .get(&record.bitmap)
+                    .filter(|r| r.generation == record.bitmap_generation)
+                {
+                    let rev = self.graph_image_revision(&res.key);
+                    let sf = self.bitmap_formats.get(&record.bitmap).copied().unwrap_or(2);
+                    layer_sig[i] = (rev, res.source_rect, sf);
+                }
+            }
+        }
+        let signature = BackMlCacheSignature {
+            object,
+            size: (w, h),
+            df,
+            progress,
+            additive_coverage: self.native_additive_coverage,
+            state: self.graph91_multilayer_background.clone(),
+            layers: layer_sig,
+        };
+        if self.native_backml_cache.as_ref() == Some(&signature)
+            && self.graph_images.contains_key(&key)
+            && self.graph_layers.contains_key(&object)
+        {
+            return;
+        }
+        let mut out: Option<DecodedImage> = None;
+        let mut backml_pixel_work = 0u64;
         for (index, record) in self
             .graph91_multilayer_background
             .layers
@@ -61,15 +400,14 @@ impl RuntimeTraceApi {
             if !record.configured || !record.enabled {
                 continue;
             }
-            let Some(resource) = self
+            let Some(_resource) = self
                 .graph_resources
                 .get(&record.bitmap)
                 .filter(|r| r.generation == record.bitmap_generation)
             else {
                 continue;
             };
-            let _ = resource;
-            let Some(source) = self.graph_bitmap_image(record.bitmap) else {
+            let Some(source) = self.graph_bitmap_image_cow(record.bitmap) else {
                 continue;
             };
             let sf = self
@@ -80,40 +418,71 @@ impl RuntimeTraceApi {
             if !matches!(sf, 1 | 2) {
                 continue;
             }
-            // Houkago FD sub_423EB1: 0x8E selects a separate source-motion
-            // curve. Older records multiply unsigned 8.24 progress directly.
-            let advance = |delta: i32| match record.source_curve {
-                Some(curve) => {
-                    // sub_420463's default is signed truncating division,
-                    // including curve zero and unknown curve selectors.
-                    let weight = if (1..=15).contains(&curve) {
-                        crate::animation::target_curve_fixed_16(curve, progress)
-                    } else {
-                        progress / 256
-                    };
-                    ((i64::from(delta) * i64::from(weight)) >> 16) as i32
-                }
-                None => ((i64::from(delta) * i64::from(progress as u32)) >> 24) as i32,
-            };
-            let source_x = record.source_x.wrapping_add(advance(record.source_delta_x));
-            let source_y = record.source_y.wrapping_add(advance(record.source_delta_y));
-            let angle_curve = crate::animation::target_curve_fixed_16(record.auxiliary_a, progress);
-            let angle = record.rotation.wrapping_add(
-                ((i64::from(record.rotation_delta) * i64::from(angle_curve)) >> 16) as i32,
-            );
-            let scale_curve = crate::animation::target_curve_fixed_16(record.auxiliary_b, progress)
-                as f64
-                / 65536.;
-            // Reciprocal interpolation, not linear interpolation of scale.
-            let scale = |base: i32, delta: i32| {
-                let start = 65536. / base as f64;
-                let end = 65536. / base.wrapping_add(delta) as f64;
-                (65536. / (start + (end - start) * scale_curve)) as i64 as i32
-            };
-            let sx = scale(record.scale_x, record.scale_delta_x);
-            let sy = scale(record.scale_y, record.scale_delta_y);
-            if sx == 0 || sy == 0 {
+            let Some((source_x, source_y, angle, sx, sy)) =
+                backml_layer_transform(&record, progress)
+            else {
                 continue;
+            };
+            let pure_int_translation = angle == 0
+                && sx == 65536
+                && sy == 65536
+                && (record.x_16_16 | record.y_16_16 | source_x | source_y) & 65535 == 0;
+            if index > 0 && pure_int_translation && matches!(record.blend_mode, 0 | 1 | 32) {
+                let dx_px = (i64::from(record.x_16_16) - i64::from(source_x)) >> 16;
+                let dy_px = (i64::from(record.y_16_16) - i64::from(source_y)) >> 16;
+                if dx_px >= -32768
+                    && dx_px <= 32767
+                    && dy_px >= -32768
+                    && dy_px <= 32767
+                {
+                    if df != 1 {
+                        continue;
+                    }
+                    let dst_x = dx_px as i32;
+                    let dst_y = dy_px as i32;
+                    let dst = out.get_or_insert_with(|| crate::native_map_filter::blank(w, h));
+                    if sf == 1 {
+                        let p = record.blend_parameter;
+                        if p as u32 >= 256 {
+                            continue;
+                        }
+                        let p_half = p >> 1;
+                        let x0 = dst_x.max(0) as usize;
+                        let y0 = dst_y.max(0) as usize;
+                        let x1 = (dst_x as i64 + source.width as i64).min(w as i64).max(0) as usize;
+                        let y1 =
+                            (dst_y as i64 + source.height as i64).min(h as i64).max(0) as usize;
+                        let sw_u = source.width as usize;
+                        let ow = w as usize;
+                        for y in y0..y1 {
+                            let sy_idx = (y as i32 - dst_y) as usize;
+                            for x in x0..x1 {
+                                let sx_idx = (x as i32 - dst_x) as usize;
+                                let so = (sy_idx * sw_u + sx_idx) * 4;
+                                let doff = (y * ow + x) * 4;
+                                for c in 0..4 {
+                                    let sc = i32::from(source.rgba[so + c]);
+                                    let dc = i32::from(dst.rgba[doff + c]);
+                                    dst.rgba[doff + c] =
+                                        (sc + (((dc - sc) * p_half) >> 7)).clamp(0, 255) as u8;
+                                }
+                            }
+                        }
+                    } else {
+                        crate::bitmap_blend::blit_mode_with_options(
+                            dst,
+                            df,
+                            &source,
+                            sf,
+                            dst_x,
+                            dst_y,
+                            1,
+                            record.blend_parameter,
+                            self.native_additive_coverage,
+                        );
+                    }
+                    continue;
+                }
             }
             let image = crate::native_effector::native_inverse_affine(
                 &source,
@@ -122,6 +491,7 @@ impl RuntimeTraceApi {
                 [source_x, source_y, angle, sx, sy],
                 record.transparency != 0,
             );
+            backml_pixel_work = backml_pixel_work.saturating_add(u64::from(w) * u64::from(h));
             if index == 0 {
                 // 4179B0 is a replacing transform. RGB lanes fade toward
                 // black; the fourth source lane remains native payload.
@@ -138,9 +508,12 @@ impl RuntimeTraceApi {
                     && angle == 0
                     && sx == 65536
                     && sy == 65536;
-                if native_fast {
+                if native_fast && sf == df && record.blend_parameter == 0 {
+                    out = Some(image);
+                } else if native_fast {
+                    let dst = out.get_or_insert_with(|| crate::native_map_filter::blank(w, h));
                     crate::bitmap_blend::blit_mode_with_options(
-                        &mut out,
+                        dst,
                         df,
                         &image,
                         sf,
@@ -152,27 +525,33 @@ impl RuntimeTraceApi {
                     );
                 } else if sf == df {
                     if record.blend_parameter as u32 >= 256 {
-                        out.rgba.fill(0);
+                        out = Some(crate::native_map_filter::blank(w, h));
+                    } else if record.blend_parameter == 0 {
+                        out = Some(image);
                     } else {
-                        out = image;
-                        for pixel in out.rgba.as_chunks_mut::<4>().0 {
-                            for lane in 0..3 {
-                                pixel[lane] = ((i32::from(pixel[lane])
-                                    * (256 - record.blend_parameter))
-                                    >> 8) as u8;
-                            }
+                        let mut faded = image;
+                        let factor = 256 - record.blend_parameter;
+                        let lut: [u8; 256] =
+                            std::array::from_fn(|v| ((v as i32 * factor) >> 8) as u8);
+                        for pixel in faded.rgba.as_chunks_mut::<4>().0 {
+                            pixel[0] = lut[usize::from(pixel[0])];
+                            pixel[1] = lut[usize::from(pixel[1])];
+                            pixel[2] = lut[usize::from(pixel[2])];
                         }
+                        out = Some(faded);
                     }
                 } else if sf == 1 && df == 2 {
-                    out = image;
-                    for p in out.rgba.as_chunks_mut::<4>().0 {
+                    let mut opaque = image;
+                    for p in opaque.rgba.as_chunks_mut::<4>().0 {
                         p[3] = 255;
                     }
+                    out = Some(opaque);
                 }
             } else if matches!(record.blend_mode, 0 | 1 | 32) {
                 if df != 1 {
                     continue;
                 }
+                let dst = out.get_or_insert_with(|| crate::native_map_filter::blank(w, h));
                 if sf == 1 {
                     let p = record.blend_parameter;
                     if p as u32 >= 256 {
@@ -199,8 +578,8 @@ impl RuntimeTraceApi {
                             }
                             let offset = ((y * w + x) * 4) as usize;
                             for c in 0..4 {
-                                out.rgba[offset + c] = (i32::from(image.rgba[offset + c])
-                                    + ((i32::from(out.rgba[offset + c])
+                                dst.rgba[offset + c] = (i32::from(image.rgba[offset + c])
+                                    + ((i32::from(dst.rgba[offset + c])
                                         - i32::from(image.rgba[offset + c]))
                                         * (p >> 1)
                                         >> 7))
@@ -211,7 +590,7 @@ impl RuntimeTraceApi {
                     }
                 } else {
                     crate::bitmap_blend::blit_mode_with_options(
-                        &mut out,
+                        dst,
                         df,
                         &image,
                         sf,
@@ -223,8 +602,9 @@ impl RuntimeTraceApi {
                     );
                 }
             } else {
+                let dst = out.get_or_insert_with(|| crate::native_map_filter::blank(w, h));
                 crate::bitmap_blend::blit_mode_with_options(
-                    &mut out,
+                    dst,
                     df,
                     &image,
                     sf,
@@ -236,12 +616,13 @@ impl RuntimeTraceApi {
                 );
             }
         }
+        self.frame_pixel_work = self.frame_pixel_work.saturating_add(backml_pixel_work);
+        let mut out = out.unwrap_or_else(|| crate::native_map_filter::blank(w, h));
         if df == 1 {
             for pixel in out.rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }
-        let key = format!("runtime:backml:{object}");
         self.store_graph_image(key.clone(), out);
         self.install_native_map_filter_layer(object, key, w, h);
         // Layer destinations are private transform anchors. The Back itself
@@ -250,6 +631,7 @@ impl RuntimeTraceApi {
             layer.x = 0.;
             layer.y = 0.;
         }
+        self.native_backml_cache = Some(signature);
     }
     pub(super) fn set_native_backml_property(
         &mut self,
@@ -328,6 +710,17 @@ mod tests {
             &mut api,
             &mut NativeCallFrame::new(
                 NativeOpcode {
+                    group: 0x90,
+                    id: 0x4c,
+                },
+                [1, 1].into_iter().map(Value::Int).collect(),
+            ),
+        )
+        .unwrap();
+        GraphApi::call_graph(
+            &mut api,
+            &mut NativeCallFrame::new(
+                NativeOpcode {
                     group: 0x91,
                     id: 0x40,
                 },
@@ -358,7 +751,8 @@ mod tests {
         api.apply_native_control_events(events);
         let layer = api.graph91_multilayer_background.layers[0];
         assert_eq!((layer.x_16_16, layer.y_16_16), (2 << 16, 1 << 16));
-        assert_eq!(api.graph_images["runtime:backml:0"].rgba[0], 100);
+        let frame = crate::snapshot::compose_runtime_frame_with_diagnostics(&api, true);
+        assert_eq!(frame.framebuffer.rgba[0], 100);
     }
 
     #[test]
@@ -390,7 +784,9 @@ mod tests {
         call(&mut api, 0x91, 0x40, &[0, 0, 100, 0, 0, 0, 65536, 65536, 0]);
         call(&mut api, 0x91, 0x49, &[0, 4 * 65536, 4 * 65536]);
         call(&mut api, 0x90, 0x35, &[0, 128]);
-        let first_pixel = |api: &RuntimeTraceApi| api.graph_images["runtime:backml:0"].rgba[0];
+        let first_pixel = |api: &RuntimeTraceApi| {
+            crate::snapshot::compose_runtime_frame_with_diagnostics(api, true).framebuffer.rgba[0]
+        };
         assert_eq!(
             first_pixel(&api),
             54,
@@ -465,8 +861,7 @@ mod tests {
         call(&mut api, 0x90, 0x4c, &[1, 1]);
         call(&mut api, 0x91, 0x40, &[0, 0, 100, 0, 0, 0, 65536, 65536, 0]);
         let image = |api: &RuntimeTraceApi| {
-            api.graph_images[&format!("runtime:backml:{}", api.current_graph_object.unwrap_or(0))]
-                .clone()
+            crate::snapshot::compose_runtime_frame_with_diagnostics(api, true).framebuffer
         };
         assert_eq!(image(&api).rgba[0], 10);
         call(&mut api, 0x91, 0x49, &[0, 65536, 0]);
@@ -493,12 +888,12 @@ mod tests {
         );
         api.refresh_native_backml();
         assert_eq!(&image(&api).rgba[..4], &[10, 0, 0, 255]);
-        assert_eq!(
-            api.graph_output_draw_items()
-                .iter()
-                .filter(|i| i.key.starts_with("runtime:backml:"))
-                .count(),
-            1
-        );
+        let backml_items = api
+            .graph_output_draw_items()
+            .into_iter()
+            .filter(|i| i.owner_object == Some(api.current_graph_object.unwrap_or(0)))
+            .collect::<Vec<_>>();
+        assert!(!backml_items.is_empty());
+        assert!(!api.graph_images.contains_key("runtime:backml:0"));
     }
 }

@@ -9,10 +9,11 @@ use kira::manager::backend::DefaultBackend;
 ))]
 mod mobile_output;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod inline_stream;
 #[cfg(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon"))]
 pub mod pump;
 mod resample;
-#[cfg(not(target_arch = "wasm32"))]
 mod streamed;
 /// Desktop/mobile use cpal; web and native consoles pull the shared mixer.
 #[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "android", target_os = "ios")))]
@@ -23,18 +24,21 @@ pub type PlatformBackend = mobile_output::MobileOutput;
 pub type PlatformBackend = pump::PumpBackend;
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_arch = "wasm32"))]
+use kira::sound::FromFileError;
+#[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle, StreamingSoundSettings};
 use kira::sound::{
-    FromFileError, PlaybackPosition, PlaybackState,
+    PlaybackPosition, PlaybackState,
     static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
 };
 
-/// A sound decoded while it plays. kira streams on a decoder thread, which
-/// the web lacks; there the sound is decoded up front instead.
+/// A sound decoded while it plays. Desktop/console use kira's decoder thread;
+/// wasm32 uses [`inline_stream::InlineStreamHandle`], decoding incrementally
+/// on demand inside the audio pump without OS threads or upfront full-track decode.
 #[cfg(not(target_arch = "wasm32"))]
 type StreamHandle = StreamingSoundHandle<FromFileError>;
 #[cfg(target_arch = "wasm32")]
-type StreamHandle = StaticSoundHandle;
+type StreamHandle = inline_stream::InlineStreamHandle;
 use kira::tween::Tween;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -312,35 +316,18 @@ impl<B: Backend> AudioSystem<B> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let intro = decode_static_sound(intro_bytes, StaticSoundSettings::default())?;
-            let loop_sound = decode_static_sound(loop_bytes, StaticSoundSettings::default())?;
-            let loop_start = intro.frames.len();
-            let mut frames = Vec::with_capacity(loop_start.saturating_add(loop_sound.frames.len()));
-            frames.extend_from_slice(&intro.frames);
-            if loop_sound.sample_rate == intro.sample_rate {
-                frames.extend_from_slice(&loop_sound.frames);
-            } else {
-                let loop_frames = resample::resample_all(
-                    &loop_sound.frames,
-                    loop_sound.sample_rate,
-                    intro.sample_rate,
-                );
-                frames.extend_from_slice(&loop_frames);
-            }
-
-            let mut settings = playback_settings(volume, playback_rate, panning, fade_in_ms);
-            if looped {
-                settings = settings.loop_region(
-                    PlaybackPosition::Samples(loop_start.min(i64::MAX as usize) as i64)..,
-                );
-            }
-            let mut data = StaticSoundData {
-                sample_rate: intro.sample_rate,
-                frames: frames.into(),
-                settings,
-            };
-            apply_decode_gain(&mut data, decode_gain);
-            self.start_static_sound(channel, data)
+            self.start_inline_streamed(
+                channel,
+                Some(intro_bytes),
+                loop_bytes,
+                looped.then_some(0),
+                decode_gain,
+                volume,
+                playback_rate,
+                panning,
+                fade_in_ms,
+                0,
+            )
         }
     }
 
@@ -368,6 +355,32 @@ impl<B: Backend> AudioSystem<B> {
             let settings = streaming_settings(volume, playback_rate, panning, fade_in_ms);
             let loop_start = looped.then_some(loop_start as usize);
             return self.start_streamed(channel, None, bytes, loop_start, decode_gain, settings);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let payload = unwrap_buriko_wave_ogg(bytes).unwrap_or(bytes);
+            let is_compressed_ogg =
+                payload.starts_with(b"OggS") && payload.len() > WASM_STREAMED_OGG_BYTES;
+            if is_compressed_ogg
+                || declared_frame_count(bytes).is_some_and(|frames| frames > WASM_STREAMED_FRAMES)
+                || bytes.len() > WASM_STREAMED_BYTES
+            {
+                let loop_start = looped.then_some(loop_start as usize);
+                if let Ok(started) = self.start_inline_streamed(
+                    channel,
+                    None,
+                    bytes,
+                    loop_start,
+                    decode_gain,
+                    volume,
+                    playback_rate,
+                    panning,
+                    fade_in_ms,
+                    0,
+                ) {
+                    return Ok(started);
+                }
+            }
         }
         let mut settings = playback_settings(volume, playback_rate, panning, fade_in_ms);
         if looped {
@@ -413,6 +426,57 @@ impl<B: Backend> AudioSystem<B> {
         let handle = self
             .manager
             .play(StreamingSoundData::from_decoder(decoder, settings))
+            .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
+        self.streams.insert(channel, handle);
+        Ok(true)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    fn start_inline_streamed(
+        &mut self,
+        channel: i32,
+        intro: Option<&[u8]>,
+        body: &[u8],
+        loop_start: Option<usize>,
+        decode_gain: f64,
+        volume: f64,
+        playback_rate: f64,
+        panning: f64,
+        fade_in_ms: u64,
+        start_ms: u64,
+    ) -> Result<bool> {
+        let part = |bytes: &[u8]| {
+            (
+                unwrap_buriko_wave_ogg(bytes).unwrap_or(bytes).to_vec(),
+                declared_frame_count(bytes),
+            )
+        };
+        let decoder = streamed::StreamedDecoder::new(
+            intro.map(part),
+            part(body),
+            decode_gain.max(0.0) as f32,
+        )
+        .map_err(|err| EthornellError::Other(format!("load audio stream failed: {err}")))?;
+        let loop_start = loop_start.map(|at| {
+            decoder
+                .body_start()
+                .saturating_add(decoder.body_output_index(at))
+        });
+        self.stop_channel_now(channel)?;
+        let handle = self
+            .manager
+            .play(inline_stream::InlineStreamData::new(
+                decoder,
+                inline_stream::InlineStreamSettings {
+                    volume,
+                    playback_rate,
+                    panning,
+                    fade_in_ms,
+                    loop_start,
+                    start_ms,
+                },
+            ))
             .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
         self.streams.insert(channel, handle);
         Ok(true)
@@ -482,27 +546,53 @@ impl<B: Backend> AudioSystem<B> {
         start_ms: u64,
     ) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        let (settings, load) = (
-            StreamingSoundSettings::default(),
-            StreamingSoundData::from_cursor,
-        );
-        #[cfg(target_arch = "wasm32")]
-        let (settings, load) = (StaticSoundSettings::default(), StaticSoundData::from_cursor);
-        let mut settings = settings
-            .volume(volume.clamp(0.0, 1.0))
-            .playback_region(Duration::from_millis(start_ms).as_secs_f64()..);
-        if looped {
-            settings = settings.loop_region(..);
+        {
+            let mut settings = StreamingSoundSettings::default()
+                .volume(volume.clamp(0.0, 1.0))
+                .playback_region(Duration::from_millis(start_ms).as_secs_f64()..);
+            if looped {
+                settings = settings.loop_region(..);
+            }
+            let data = StreamingSoundData::from_cursor(Cursor::new(bytes), settings)
+                .map_err(|err| EthornellError::Other(format!("load audio stream failed: {err}")))?;
+            self.stop_channel_now(channel)?;
+            let handle = self
+                .manager
+                .play(data)
+                .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
+            self.streams.insert(channel, handle);
+            Ok(())
         }
-        let data = load(Cursor::new(bytes), settings)
-            .map_err(|err| EthornellError::Other(format!("load audio stream failed: {err}")))?;
-        self.stop_channel_now(channel)?;
-        let handle = self
-            .manager
-            .play(data)
-            .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
-        self.streams.insert(channel, handle);
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self
+                .start_inline_streamed(
+                    channel,
+                    None,
+                    &bytes,
+                    looped.then_some(0),
+                    1.0,
+                    volume,
+                    1.0,
+                    0.5,
+                    0,
+                    start_ms,
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let mut settings = StaticSoundSettings::default()
+                .volume(volume.clamp(0.0, 1.0))
+                .playback_region(Duration::from_millis(start_ms).as_secs_f64()..);
+            if looped {
+                settings = settings.loop_region(..);
+            }
+            let data = StaticSoundData::from_cursor(Cursor::new(bytes), settings)
+                .map_err(|err| EthornellError::Other(format!("load audio stream failed: {err}")))?;
+            let _ = self.start_static_sound(channel, data)?;
+            Ok(())
+        }
     }
 
     pub fn stop_all(&mut self) {
@@ -748,6 +838,15 @@ fn ogg_end_position(data: &[u8]) -> Option<u64> {
 /// while they play, not up front.
 #[cfg(not(target_arch = "wasm32"))]
 const STREAMED_FRAMES: usize = 1 << 20;
+/// On WebAssembly, stream compressed Ogg Vorbis clips (>4 KiB) and any sound
+/// longer than ~0.37 s (or >64 KiB) incrementally on demand so BGM/voice/SE
+/// triggers during rapid clicking or skip never stall frame pacing.
+#[cfg(target_arch = "wasm32")]
+const WASM_STREAMED_FRAMES: usize = 16_384;
+#[cfg(target_arch = "wasm32")]
+const WASM_STREAMED_BYTES: usize = 64 * 1024;
+#[cfg(target_arch = "wasm32")]
+const WASM_STREAMED_OGG_BYTES: usize = 4 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn streaming_settings(

@@ -27,6 +27,56 @@ test("acknowledging a persisted revision preserves a subsequent save and copies 
   assert.equal(store.status().changed, true); store.acknowledge(store.status().revision);
   assert.equal(store.status().changed, false); store.remove("BGI0002.cad"); assert.equal(store.status().changed, true);
 });
+test("recognizes all BGI save slot patterns and ignores settings files", () => {
+  for (const name of [
+    "UserData/bgi000.cad",
+    "UserData/BGI0001.cad",
+    "UserData/bgi000.sad",
+    "UserData/bgi000.sah",
+    "UserData/QuickSave.sud",
+    "UserData/quicksave01.sud",
+    "UserData/autosave01.sud",
+    "UserData/slot01.bud",
+    "UserData/quick01.qsd",
+    "UserData/save01.sav",
+  ]) {
+    const store = new SaveStore("scope");
+    store.write(name, progress());
+    assert.equal(store.status().progress, true, `${name} must count as progress`);
+  }
+  for (const name of [
+    "BGI.gdb",
+    "UserData/config.sud",
+    "UserData/system.sud",
+    "UserData/sys.cad",
+    "UserData/global.dat",
+    "UserData/env.cfg",
+  ]) {
+    const store = new SaveStore("scope");
+    store.write(name, progress());
+    assert.equal(store.status().progress, false, `${name} must not count as progress`);
+  }
+});
+test("tracks screenshotUnchanged when only settings change after acknowledge", () => {
+  const store = new SaveStore("scope");
+  store.write("UserData/bgi000.sad", progress());
+  const first = store.export();
+  assert.equal(first.screenshotUnchanged, false);
+  store.acknowledge(first.revision);
+
+  // Settings-only mutation (e.g. bgi.gdb read-flag update) marks changed=true
+  // while keeping screenshotUnchanged=true.
+  store.write("BGI.gdb", progress());
+  assert.equal(store.status().changed, true);
+  const second = store.export();
+  assert.equal(second.screenshotUnchanged, true);
+  store.acknowledge(second.revision);
+
+  // Next actual save slot write flips screenshotUnchanged back to false.
+  store.write("UserData/bgi001.sad", progress());
+  const third = store.export();
+  assert.equal(third.screenshotUnchanged, false);
+});
 test("rejects escaped paths, case aliases, invalid base64 and unbounded user files", () => {
   const store = new SaveStore("scope");
   for (const path of ["../save", "/save", "a/../save", "a\\save", "C:save", "a//save"]) assert.throws(() => store.write(path, progress()));

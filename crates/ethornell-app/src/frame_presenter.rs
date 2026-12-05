@@ -5,12 +5,77 @@ use ethornell_render::TextGlow;
 const MAX_FRAME_ITEMS: usize = 65_536;
 const MAX_FRAME_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FRAME_TEXT_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(feature = "console")]
+const TEXTURE_EVICTION_GRACE_FRAMES: u64 = 60;
+#[cfg(not(feature = "console"))]
+const TEXTURE_EVICTION_GRACE_FRAMES: u64 = 600;
+
+#[derive(Clone, PartialEq)]
+struct GlyphTextSignature {
+    glyph_revision: u64,
+    frame_size: (u32, u32),
+    text: String,
+    x_bits: u32,
+    y_bits: u32,
+    size_bits: u32,
+    color_bits: [u32; 4],
+    style_spans: Vec<crate::text_anim::RuntimeTextStyleSpan>,
+    ruby_spans: Vec<crate::text_anim::RuntimeRubySpan>,
+    formatted_layout: bool,
+    layout: crate::text::RuntimeFormattedTextLayout,
+    shadow: TextNodeShadow,
+    clip: Option<crate::graph::RuntimeClipRect>,
+    transform: Option<crate::native_graph_sys91::Graph91FontTransform>,
+}
+
+impl GlyphTextSignature {
+    fn from_node(api: &RuntimeTraceApi, node: &crate::text::RuntimeTextNode) -> Self {
+        let mut x = node.x;
+        let mut y = node.y;
+        let mut color = node.color;
+        if let Some(surface) = node
+            .target_surface
+            .filter(|id| api.graph_surfaces.contains_key(id))
+        {
+            let (sx, sy) = api.surface_world_position(surface);
+            x += sx;
+            y += sy;
+            color[3] *= api.surface_display_opacity(surface);
+        }
+        let clip = node
+            .target_surface
+            .and_then(|surface| api.surface_chain_clip(surface));
+        Self {
+            glyph_revision: api.glyph_images.revision(),
+            frame_size: (
+                api.screen_width.max(1) as u32,
+                api.screen_height.max(1) as u32,
+            ),
+            text: node.text.clone(),
+            x_bits: x.to_bits(),
+            y_bits: y.to_bits(),
+            size_bits: node.size.to_bits(),
+            color_bits: color.map(f32::to_bits),
+            style_spans: api.text_node_style_spans(node),
+            ruby_spans: node.ruby_spans.clone(),
+            formatted_layout: node.formatted_layout,
+            layout: api.formatted_text_layout(node),
+            shadow: api.text_node_shadow(node),
+            clip,
+            transform: api.named_font_transform(node.target_surface),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct GpuPresenter {
     schedule: presentation::FrameSchedule,
     scene: Vec<RenderCommand>,
     movie_texture: Option<(String, CachedGraphTexture)>,
+    glyph_text_cache: BTreeMap<String, (GlyphTextSignature, u64)>,
+    next_glyph_revision: u64,
+    texture_last_used: BTreeMap<String, u64>,
+    frame_counter: u64,
 }
 
 fn clear_frame() -> Vec<RenderCommand> {
@@ -30,7 +95,7 @@ pub(crate) fn prepare_frame(
         return Ok(None);
     }
     if plan.refresh_scene {
-        presenter.scene = prepare_scene_frame(renderer, api, textures)?;
+        presenter.scene = prepare_scene_frame(renderer, api, textures, presenter)?;
     }
     let commands = if plan.movie_active {
         let mut commands = clear_frame();
@@ -111,8 +176,11 @@ fn prepare_scene_frame(
     renderer: &mut Renderer<'_>,
     api: &RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
+    presenter: &mut GpuPresenter,
 ) -> Result<Vec<RenderCommand>> {
     let _glyph_session = api.glyph_images.enter_session();
+    presenter.frame_counter = presenter.frame_counter.wrapping_add(1);
+    let frame_counter = presenter.frame_counter;
     // Validate source budgets before changing caches or submitting any work.
     // Renderer owns backend/device-specific texture-size checks.
     check_frame_budget(
@@ -122,7 +190,9 @@ fn prepare_scene_frame(
     )?;
     let mut items = api.graph_output_draw_items();
     items.extend(api.native_control_draw_items());
-    let mut glyph_text_images = BTreeMap::new();
+    let mut glyph_text_keys = BTreeSet::new();
+    let mut glyph_text_updates: BTreeMap<String, (DecodedImage, GlyphTextSignature, u64)> =
+        BTreeMap::new();
     let mut glyph_bytes = 0usize;
     let mut glyph_text_bytes = 0usize;
     for (&id, node) in api
@@ -146,33 +216,63 @@ fn prepare_scene_frame(
                     glyph_text_bytes = glyph_text_bytes.saturating_add(ruby.reading.len());
                 }
                 check_frame_budget(0, 0, glyph_text_bytes)?;
+                let key = glyph_text_key(id, part);
+                let signature = GlyphTextSignature::from_node(api, &node);
+                if let (Some((cached_sig, cached_rev)), Some(cached_tex)) = (
+                    presenter.glyph_text_cache.get(&key),
+                    textures.get(&key),
+                ) && *cached_sig == signature
+                    && cached_tex.revision == *cached_rev
+                {
+                    let bytes = (cached_tex.handle.width as usize)
+                        .saturating_mul(cached_tex.handle.height as usize)
+                        .saturating_mul(4);
+                    glyph_bytes = glyph_bytes.saturating_add(bytes);
+                    check_frame_budget(
+                        items.len().saturating_add(glyph_text_keys.len()).saturating_add(1),
+                        glyph_bytes,
+                        0,
+                    )?;
+                    glyph_text_keys.insert(key);
+                    continue;
+                }
                 let image = crate::snapshot::glyph_text_image(api, &node)?;
                 glyph_bytes = glyph_bytes.saturating_add(image_bytes(&image)?);
                 check_frame_budget(
                     items
                         .len()
-                        .saturating_add(glyph_text_images.len())
+                        .saturating_add(glyph_text_keys.len())
                         .saturating_add(1),
                     glyph_bytes,
                     0,
                 )?;
-                glyph_text_images.insert(glyph_text_key(id, part), image);
+                presenter.next_glyph_revision =
+                    presenter.next_glyph_revision.wrapping_add(1).max(1);
+                let rev = presenter.next_glyph_revision;
+                glyph_text_keys.insert(key.clone());
+                glyph_text_updates.insert(key, (image, signature, rev));
             }
         }
     }
     let used = items
         .iter()
         .map(|i| i.key.as_str())
-        .chain(glyph_text_images.keys().map(String::as_str))
+        .chain(glyph_text_keys.iter().map(String::as_str))
         .collect::<BTreeSet<_>>();
     let mut texture_bytes = 0usize;
     for key in &used {
         if let Some(image) = api
             .graph_images
             .get(*key)
-            .or_else(|| glyph_text_images.get(*key))
+            .or_else(|| glyph_text_updates.get(*key).map(|(img, _, _)| img))
         {
             texture_bytes = texture_bytes.saturating_add(image_bytes(image)?);
+        } else if let Some(cached) = textures.get(*key) {
+            texture_bytes = texture_bytes.saturating_add(
+                (cached.handle.width as usize)
+                    .saturating_mul(cached.handle.height as usize)
+                    .saturating_mul(4),
+            );
         }
     }
     let mut text_bytes = 0usize;
@@ -202,29 +302,78 @@ fn prepare_scene_frame(
         }
     }
     check_frame_budget(command_count, texture_bytes, text_bytes.saturating_mul(2))?;
-    let obsolete = textures
-        .keys()
-        .filter(|k| !used.contains(k.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    for key in obsolete {
+    // Evict textures unused past the grace window, plus any oldest unused
+    // textures needed to stay within MAX_FRAME_TEXTURE_BYTES.
+    let mut retained_bytes = texture_bytes;
+    let mut unused_candidates = Vec::new();
+    let mut expired = Vec::new();
+    for (key, cached) in textures.iter() {
+        if used.contains(key.as_str()) {
+            continue;
+        }
+        let last_used = presenter.texture_last_used.get(key).copied().unwrap_or(0);
+        let bytes = (cached.handle.width as usize)
+            .saturating_mul(cached.handle.height as usize)
+            .saturating_mul(4);
+        if frame_counter.wrapping_sub(last_used) > TEXTURE_EVICTION_GRACE_FRAMES
+            || !api.graph_images.contains_key(key) && !presenter.glyph_text_cache.contains_key(key)
+        {
+            expired.push(key.clone());
+        } else {
+            retained_bytes = retained_bytes.saturating_add(bytes);
+            unused_candidates.push((last_used, bytes, key.clone()));
+        }
+    }
+    for key in expired {
         if let Some(cached) = textures.remove(&key) {
             renderer.remove_texture(cached.handle.id);
         }
+        presenter.texture_last_used.remove(&key);
+        presenter.glyph_text_cache.remove(&key);
+    }
+    if retained_bytes > MAX_FRAME_TEXTURE_BYTES {
+        unused_candidates.sort_by_key(|(last_used, _, _)| *last_used);
+        for (_, bytes, key) in unused_candidates {
+            if retained_bytes <= MAX_FRAME_TEXTURE_BYTES {
+                break;
+            }
+            if let Some(cached) = textures.remove(&key) {
+                renderer.remove_texture(cached.handle.id);
+            }
+            presenter.texture_last_used.remove(&key);
+            presenter.glyph_text_cache.remove(&key);
+            retained_bytes = retained_bytes.saturating_sub(bytes);
+        }
     }
     for key in used {
-        let Some(image) = api
-            .graph_images
-            .get(key)
-            .or_else(|| glyph_text_images.get(key))
-        else {
+        presenter
+            .texture_last_used
+            .insert(key.to_owned(), frame_counter);
+        if let Some((image, signature, revision)) = glyph_text_updates.remove(key) {
+            match textures.get_mut(key) {
+                Some(cached) => {
+                    cached.handle = renderer.update_rgba(&cached.handle, &image)?;
+                    cached.revision = revision;
+                }
+                None => {
+                    textures.insert(
+                        key.to_owned(),
+                        CachedGraphTexture {
+                            handle: renderer.insert_rgba(&image)?,
+                            revision,
+                        },
+                    );
+                }
+            }
+            presenter
+                .glyph_text_cache
+                .insert(key.to_owned(), (signature, revision));
+            continue;
+        }
+        let Some(image) = api.graph_images.get(key) else {
             continue;
         };
-        let revision = if glyph_text_images.contains_key(key) {
-            crate::snapshot::stable_framebuffer_hash(image)
-        } else {
-            api.graph_image_revision(key)
-        };
+        let revision = api.graph_image_revision(key);
         match textures.get_mut(key) {
             Some(cached) if cached.revision != revision => {
                 cached.handle = renderer.update_rgba(&cached.handle, image)?;

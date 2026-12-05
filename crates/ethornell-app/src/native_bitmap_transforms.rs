@@ -93,13 +93,13 @@ impl RuntimeTraceApi {
             crate::target_checks::bitmap(destination)?;
             crate::target_checks::bitmap(a[3])?;
             crate::target_checks::effect_level(a[6])?;
-            if self.graph_bitmap_image(destination).is_none() {
+            if !self.has_graph_bitmap_image(destination) {
                 return Err(err(format!("指定された出力先ビットマップ [ {destination} ] は存在しません")));
             }
-            if self.graph_bitmap_image(a[3]).is_none() {
+            if !self.has_graph_bitmap_image(a[3]) {
                 return Err(err(format!("指定された出力元ビットマップ [ {} ] は存在しません", a[3])));
             }
-        } else if self.graph_bitmap_image(destination).is_none() {
+        } else if !self.has_graph_bitmap_image(destination) {
             return Err(missing_destination());
         }
         let mut out = image(self, destination)?;
@@ -287,20 +287,48 @@ impl RuntimeTraceApi {
                         }) as i64 as i32
                 });
                 let step = scale.map(|s| (65536.0 / s as f64 * 65536.0) as i32);
+                let sw = source.width as i32;
+                let sh = source.height as i32;
+                let sw_u = source.width as usize;
+                let sw_m1 = (sw - 1).max(0) as u32;
+                let sh_m1 = (sh - 1).max(0) as u32;
+                let can_interior = sw > 1 && sh > 1;
+                let src_rgba = &source.rgba;
+                let ow = out.width as usize;
                 for y in 0..size[1] {
+                    let sy = start[1].wrapping_add(step[1].wrapping_mul(y as i32));
+                    let py = sy >> 16;
+                    let fy = ((sy as u32 >> 9) & 127) as i32;
+                    let wy = 128 - fy;
+                    let y_interior = can_interior && (py as u32) < sh_m1;
+                    let row0_off = if y_interior { py as usize * sw_u * 4 } else { 0 };
+                    let row1_off = row0_off + sw_u * 4;
+                    let dst_base = (top as usize + y as usize) * ow + left as usize;
                     for x in 0..size[0] {
                         let sx = start[0].wrapping_add(step[0].wrapping_mul(x as i32));
-                        let sy = start[1].wrapping_add(step[1].wrapping_mul(y as i32));
-                        let p = crate::native_background_effect::sample_background_pixel(
-                            &source,
-                            sx >> 16,
-                            sy >> 16,
-                            ((sx as u32 >> 9) & 127) as i32,
-                            ((sy as u32 >> 9) & 127) as i32,
-                            128,
-                        );
-                        let at = (((top as u32 + y) * out.width + left as u32 + x) * 4) as usize;
-                        out.rgba[at..at + 4].copy_from_slice(&p);
+                        let px = sx >> 16;
+                        let fx = ((sx as u32 >> 9) & 127) as i32;
+                        let at = (dst_base + x as usize) * 4;
+                        if y_interior && (px as u32) < sw_m1 {
+                            let wx = 128 - fx;
+                            let s0 = row0_off + px as usize * 4;
+                            let s1 = row1_off + px as usize * 4;
+                            for c in 0..4 {
+                                let pa = i32::from(src_rgba[s0 + c]);
+                                let pb = i32::from(src_rgba[s0 + 4 + c]);
+                                let pc = i32::from(src_rgba[s1 + c]);
+                                let pd = i32::from(src_rgba[s1 + 4 + c]);
+                                let top = pb + (((pa - pb) * wx) >> 7);
+                                let bottom = pd + (((pc - pd) * wx) >> 7);
+                                out.rgba[at + c] =
+                                    (bottom + (((top - bottom) * wy) >> 7)).clamp(0, 255) as u8;
+                            }
+                        } else {
+                            let p = crate::native_background_effect::sample_background_pixel(
+                                &source, px, py, fx, fy, 128,
+                            );
+                            out.rgba[at..at + 4].copy_from_slice(&p);
+                        }
                     }
                 }
             }

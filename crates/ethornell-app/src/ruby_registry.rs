@@ -17,7 +17,10 @@
 /// Target `sub_434520` stores `strlen(base) + 1`; the length decides the
 /// position of permanent entries.
 fn target_byte_len(text: &str) -> usize {
-    encoding_rs::SHIFT_JIS.encode(text).0.len() + 1
+    text.chars()
+        .map(|ch| if ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch) { 1 } else { 2 })
+        .sum::<usize>()
+        + 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

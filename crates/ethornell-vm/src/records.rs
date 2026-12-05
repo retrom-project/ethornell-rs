@@ -26,11 +26,15 @@ pub(crate) struct IndexedRecordState {
 }
 
 impl Vm {
+    #[inline(always)]
     pub(crate) fn clear_shadow_values(&mut self, ptr: u32, size: usize) {
         if size == 0 {
             return;
         }
         self.trace_watch_write(ptr, size, 0, "clear_shadow_values");
+        if self.mem_values.is_empty() {
+            return;
+        }
         let start = self.value_key(ptr);
         let end = start.saturating_add(size as u32);
         self.mem_values
@@ -39,7 +43,7 @@ impl Vm {
     }
 
     pub(crate) fn copy_shadow_values(&mut self, src: u32, dst: u32, size: usize) {
-        if size == 0 {
+        if size == 0 || self.mem_values.is_empty() {
             return;
         }
         let src_start = self.value_key(src);

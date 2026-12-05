@@ -195,25 +195,104 @@ impl ArchiveSource for fs::File {
     }
 }
 
+/// Lazily opens individual loose files from an authorized overlay layer.
+pub trait OverlayLooseSource: Send + Sync + std::fmt::Debug {
+    fn open(&self, source_key: &str) -> std::io::Result<Box<dyn ArchiveSource>>;
+}
+
+/// One loose file inside an overlay root that shadows base loose files and
+/// base archive entries.
+#[derive(Debug, Clone)]
+pub struct OverlayLooseFile {
+    /// Relative path inside the overlay root (`/`-separated, e.g. `"01001"` or `"data020/bg01"`).
+    pub relative_path: String,
+    /// Backing key passed to [`OverlayLooseSource::open`].
+    pub source_key: String,
+    /// Byte length of the file.
+    pub byte_len: u64,
+}
+
+/// One prioritized overlay tier (earlier tier = higher priority): loose files
+/// plus `.arc` archives inside that overlay root.
+#[derive(Debug)]
+pub struct OverlayLayerInput {
+    /// Virtual path identifying this overlay root (e.g. `<resource_root>/.retrom/patches/chs`).
+    pub root_path: PathBuf,
+    /// Non-archive loose files inside this overlay root.
+    pub loose_files: Vec<OverlayLooseFile>,
+    /// Lazy opener for `loose_files`.
+    pub loose_source: Arc<dyn OverlayLooseSource>,
+    /// `.arc` archives located inside this overlay root.
+    pub archives: Vec<(PathBuf, Box<dyn ArchiveSource>)>,
+}
+
+#[derive(Debug)]
+enum ArchiveBacking {
+    Archive(Mutex<Box<dyn ArchiveSource>>),
+    LooseOverlay {
+        source: Arc<dyn OverlayLooseSource>,
+        source_keys: Vec<String>,
+        rel_paths: Vec<String>,
+    },
+}
+
 #[derive(Debug)]
 struct ResourceManagerInner {
     limits: ResourceBudget,
     set: GameArchiveSet,
+    /// Number of leading entries in `set.archives` belonging to overlay layers.
+    overlay_archive_count: usize,
+    /// Number of overlay tiers (0 when no overlays are mounted).
+    overlay_tier_count: usize,
+    /// Parallel to `set.archives`: `Some(tier)` for overlay entries, `None` for base archives.
+    archive_tiers: Vec<Option<usize>>,
     /// Normalized resource name -> stable locators into `set.archives[*].entries[*]`.
     /// The archive index remains part of the locator so duplicate filenames in
     /// different archives preserve the original archive ordering semantics.
     by_name: HashMap<String, Vec<(usize, usize)>>,
-    /// Lower-cased archive filename -> first archive with that filename.
-    archive_by_name: HashMap<String, usize>,
+    /// Lower-cased `.arc` filename -> archive indices in priority order (overlay before base).
+    archive_by_name: HashMap<String, Vec<usize>>,
     /// Full archive path -> archive index. This avoids rescanning every archive
     /// when callers hand a ResourceEntry back to us.
     archive_by_path: HashMap<PathBuf, usize>,
-    /// Runtime archive handles. Resource reads are overwhelmingly random seeks
-    /// into a small, stable set of ARC files; reopening the archive for every
-    /// BP/image/audio entry is substantially more expensive than the seek/read.
-    archive_files: Vec<Mutex<Box<dyn ArchiveSource>>>,
+    /// Runtime archive handles or lazy loose-file overlay providers.
+    archive_files: Vec<ArchiveBacking>,
     /// Search state the scripts configure at run time (Sys80:36/37/38).
     search: RwLock<RuntimeSearch>,
+}
+
+impl ResourceManagerInner {
+    fn with_entry_source<T>(
+        &self,
+        archive_index: usize,
+        entry_index: usize,
+        f: impl FnOnce(&mut dyn ArchiveSource) -> Result<T>,
+    ) -> Result<T> {
+        let backing = self.archive_files.get(archive_index).ok_or_else(|| {
+            EthornellError::Parse(format!("archive handle index out of range: {archive_index}"))
+        })?;
+        match backing {
+            ArchiveBacking::Archive(file) => {
+                let mut guard = file.lock().map_err(|_| {
+                    EthornellError::Other("archive handle poisoned".into())
+                })?;
+                f(&mut **guard)
+            }
+            ArchiveBacking::LooseOverlay {
+                source,
+                source_keys,
+                ..
+            } => {
+                let key = source_keys.get(entry_index).ok_or_else(|| {
+                    EthornellError::Parse(format!(
+                        "overlay entry index out of range: {archive_index}:{entry_index}"
+                    ))
+                })?;
+                let mut opened = source.open(key)?;
+                f(&mut *opened)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -241,6 +320,7 @@ pub struct ResourceManager {
 pub struct ResourceSliceReader {
     inner: Arc<ResourceManagerInner>,
     archive_index: usize,
+    loose_handle: Option<Arc<Mutex<Box<dyn ArchiveSource>>>>,
     offset: u64,
     len: u64,
     pos: u64,
@@ -259,6 +339,7 @@ impl ResourceSliceReader {
         Self {
             inner: Arc::clone(&self.inner),
             archive_index: self.archive_index,
+            loose_handle: self.loose_handle.clone(),
             offset: self.offset,
             len: self.len,
             pos: 0,
@@ -282,9 +363,24 @@ impl Read for ResourceSliceReader {
         }
         let remaining = (self.len - self.pos) as usize;
         let to_read = buf.len().min(remaining);
-        let file = self.inner.archive_files.get(self.archive_index).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "archive handle out of range")
-        })?;
+        if let Some(handle) = &self.loose_handle {
+            let mut guard = handle.lock().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::Other, "overlay handle poisoned")
+            })?;
+            guard.seek(SeekFrom::Start(self.offset + self.pos))?;
+            let n = guard.read(&mut buf[..to_read])?;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        let file = match self.inner.archive_files.get(self.archive_index) {
+            Some(ArchiveBacking::Archive(file)) => file,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "archive handle out of range",
+                ));
+            }
+        };
         let mut guard = file.lock().map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::Other, "archive handle poisoned")
         })?;
@@ -345,36 +441,137 @@ impl ResourceManager {
         files: Vec<(PathBuf, Box<dyn ArchiveSource>)>,
         limits: ResourceBudget,
     ) -> Result<Self> {
+        Self::from_authorized_sources_with_overlays(root, Vec::new(), files, limits)
+    }
+
+    /// Opens base archives together with prioritized overlay tiers (earlier
+    /// tier = higher priority). Overlay loose files and overlay `.arc` archives
+    /// shadow base `.arc` entries cleanly without mutating or duplicating base
+    /// archives.
+    pub fn from_authorized_sources_with_overlays(
+        root: PathBuf,
+        overlays: Vec<OverlayLayerInput>,
+        base_files: Vec<(PathBuf, Box<dyn ArchiveSource>)>,
+        limits: ResourceBudget,
+    ) -> Result<Self> {
+        let total_arc_count = base_files.len()
+            + overlays.iter().map(|layer| layer.archives.len()).sum::<usize>();
         check_limit(
-            files.len() as u64,
+            total_arc_count as u64,
             limits.max_archives as u64,
             "archive count",
         )?;
         let mut archives = Vec::new();
         let mut archive_files = Vec::new();
+        let mut archive_tiers = Vec::new();
         let mut usage = IndexUsage::default();
-        for (path, mut file) in files {
+
+        let parse_archive = |path: PathBuf,
+                             mut file: Box<dyn ArchiveSource>,
+                             limits: &ResourceBudget,
+                             usage: &mut IndexUsage|
+         -> Result<Option<(ArchiveIndex, ArchiveBacking)>> {
             file.seek(SeekFrom::Start(0))?;
-            let mut magic = [0u8; 12];
-            if file.byte_len()? < magic.len() as u64 {
-                continue;
+            let mut header = [0u8; 16];
+            let file_len = file.byte_len()?;
+            if file_len < 12 {
+                return Ok(None);
             }
-            file.read_exact(&mut magic)?;
-            let format = detect_archive_format_from_bytes(&magic);
+            if file_len < header.len() as u64 {
+                file.read_exact(&mut header[..12])?;
+                let format = detect_archive_format_from_bytes(&header[..12]);
+                if format == ArchiveFormat::Unknown {
+                    return Ok(None);
+                }
+                let index = read_index_from_file(&path, file.as_mut(), format, limits, usage)?;
+                return Ok(Some((index, ArchiveBacking::Archive(Mutex::new(file)))));
+            }
+            file.read_exact(&mut header)?;
+            let format = detect_archive_format_from_bytes(&header[..12]);
             if format == ArchiveFormat::Unknown {
-                continue;
+                return Ok(None);
             }
-            let index = read_index_from_file(&path, file.as_mut(), format, &limits, &mut usage)?;
-            archives.push(index);
-            archive_files.push(Mutex::new(file));
+            let count = u32::from_le_bytes(header[12..16].try_into().unwrap());
+            let index = read_index_with_count(
+                &path,
+                file.as_mut(),
+                format,
+                count,
+                file_len,
+                limits,
+                usage,
+            )?;
+            Ok(Some((index, ArchiveBacking::Archive(Mutex::new(file)))))
+        };
+
+        let overlay_tier_count = overlays.len();
+        for (tier, layer) in overlays.into_iter().enumerate() {
+            if !layer.loose_files.is_empty() {
+                let mut entries = Vec::with_capacity(layer.loose_files.len());
+                let mut source_keys = Vec::with_capacity(layer.loose_files.len());
+                let mut rel_paths = Vec::with_capacity(layer.loose_files.len());
+                for item in layer.loose_files {
+                    let normalized_rel = item.relative_path.replace('\\', "/");
+                    let name = normalized_rel
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&normalized_rel)
+                        .to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    entries.push(ArchiveEntry {
+                        name,
+                        offset: 0,
+                        packed_size: item.byte_len,
+                        unpacked_size: None,
+                        flags: 0,
+                        method: None,
+                    });
+                    source_keys.push(item.source_key);
+                    rel_paths.push(normalized_rel.to_ascii_lowercase());
+                }
+                if !entries.is_empty() {
+                    archives.push(ArchiveIndex {
+                        path: layer.root_path,
+                        format: ArchiveFormat::Unknown,
+                        entries,
+                    });
+                    archive_files.push(ArchiveBacking::LooseOverlay {
+                        source: layer.loose_source,
+                        source_keys,
+                        rel_paths,
+                    });
+                    archive_tiers.push(Some(tier));
+                }
+            }
+            for (path, file) in layer.archives {
+                if let Some((index, backing)) = parse_archive(path, file, &limits, &mut usage)? {
+                    archives.push(index);
+                    archive_files.push(backing);
+                    archive_tiers.push(Some(tier));
+                }
+            }
+        }
+        let overlay_archive_count = archives.len();
+        for (path, file) in base_files {
+            if let Some((index, backing)) = parse_archive(path, file, &limits, &mut usage)? {
+                archives.push(index);
+                archive_files.push(backing);
+                archive_tiers.push(None);
+            }
         }
         let set = GameArchiveSet { root, archives };
-        let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set);
+        let (by_name, archive_by_name, archive_by_path) =
+            build_resource_lookup(&set, &archive_files);
         Ok(Self {
             view: None,
             inner: Arc::new(ResourceManagerInner {
                 limits,
                 set,
+                overlay_archive_count,
+                overlay_tier_count,
+                archive_tiers,
                 by_name,
                 archive_by_name,
                 archive_by_path,
@@ -409,6 +606,32 @@ impl ResourceManager {
 
     pub fn archives(&self) -> &GameArchiveSet {
         &self.inner.set
+    }
+
+    /// Returns `true` when `entry` comes from an active overlay tier (either a
+    /// loose overlay file or an overlay `.arc` archive).
+    pub fn is_overlay_entry(&self, entry: &ResourceEntry) -> bool {
+        self.inner
+            .archive_by_path
+            .get(&entry.archive_path)
+            .is_some_and(|&index| index < self.inner.overlay_archive_count)
+    }
+
+    /// Returns `true` when `archive_index` represents a virtual loose-file overlay
+    /// layer rather than a physical `.arc` container.
+    pub fn is_loose_overlay_archive(&self, archive_index: usize) -> bool {
+        matches!(
+            self.inner.archive_files.get(archive_index),
+            Some(ArchiveBacking::LooseOverlay { .. })
+        )
+    }
+
+    /// Returns `true` when `entry` comes from a virtual loose-file overlay layer.
+    pub fn is_loose_overlay_entry(&self, entry: &ResourceEntry) -> bool {
+        self.inner
+            .archive_by_path
+            .get(&entry.archive_path)
+            .is_some_and(|&index| self.is_loose_overlay_archive(index))
     }
 
     pub fn resource_count(&self) -> usize {
@@ -579,7 +802,29 @@ impl ResourceManager {
         self.read_by_entry_bytes(entry, false)
     }
 
-    fn read_by_entry_bytes(&self, entry: &ResourceEntry, decoded: bool) -> Result<Vec<u8>> {
+    /// Reads at most `max_bytes` raw bytes from the start of `entry` without
+    /// allocating or fetching the rest of the payload.
+    pub fn read_by_entry_raw_prefix(
+        &self,
+        entry: &ResourceEntry,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.read_by_entry_raw_range(entry, 0, max_bytes)
+    }
+
+    /// Reads at most `max_bytes` raw bytes starting at `offset` within `entry`
+    /// without allocating or fetching the rest of the payload.
+    pub fn read_by_entry_raw_range(
+        &self,
+        entry: &ResourceEntry,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let (archive_index, entry_index) = self.resolve_entry_locator(entry)?;
+        self.read_locator_raw_range(archive_index, entry_index, offset, max_bytes)
+    }
+
+    fn resolve_entry_locator(&self, entry: &ResourceEntry) -> Result<(usize, usize)> {
         let archive_index = self.archive_index_for_path(&entry.archive_path)?;
         let key = normalize_resource_name(&entry.entry_name);
         let candidates = self.inner.by_name.get(&key).ok_or_else(|| {
@@ -621,6 +866,11 @@ impl ResourceManager {
                 ))
             })?;
 
+        Ok((archive_index, entry_index))
+    }
+
+    fn read_by_entry_bytes(&self, entry: &ResourceEntry, decoded: bool) -> Result<Vec<u8>> {
+        let (archive_index, entry_index) = self.resolve_entry_locator(entry)?;
         self.read_locator_bytes(archive_index, entry_index, decoded)
     }
 
@@ -774,26 +1024,51 @@ impl ResourceManager {
             .offset
             .checked_add(actual.packed_size)
             .ok_or_else(|| EthornellError::Parse("entry range overflows".into()))?;
-        let file = self.inner.archive_files.get(archive_index).ok_or_else(|| {
-            EthornellError::Parse(format!("archive handle index out of range: {archive_index}"))
-        })?;
         let mut header = [0u8; 0x20];
         let header_len = (actual.packed_size as usize).min(header.len());
-        {
-            let mut guard = file.lock().map_err(|_| {
-                EthornellError::Other(format!(
-                    "archive handle poisoned: {}",
-                    archive.path.display()
-                ))
-            })?;
-            if end > guard.byte_len()? {
-                return Err(EthornellError::Parse(
-                    "entry extends past archive end".into(),
-                ));
+        let loose_handle = match self.inner.archive_files.get(archive_index) {
+            Some(ArchiveBacking::Archive(file)) => {
+                let mut guard = file.lock().map_err(|_| {
+                    EthornellError::Other(format!(
+                        "archive handle poisoned: {}",
+                        archive.path.display()
+                    ))
+                })?;
+                if end > guard.byte_len()? {
+                    return Err(EthornellError::Parse(
+                        "entry extends past archive end".into(),
+                    ));
+                }
+                guard.seek(SeekFrom::Start(actual.offset))?;
+                guard.read_exact(&mut header[..header_len])?;
+                None
             }
-            guard.seek(SeekFrom::Start(actual.offset))?;
-            guard.read_exact(&mut header[..header_len])?;
-        }
+            Some(ArchiveBacking::LooseOverlay {
+                source,
+                source_keys,
+                ..
+            }) => {
+                let key = source_keys.get(entry_index).ok_or_else(|| {
+                    EthornellError::Parse(format!(
+                        "overlay entry index out of range: {archive_index}:{entry_index}"
+                    ))
+                })?;
+                let mut opened = source.open(key)?;
+                if end > opened.byte_len()? {
+                    return Err(EthornellError::Parse(
+                        "entry extends past archive end".into(),
+                    ));
+                }
+                opened.seek(SeekFrom::Start(actual.offset))?;
+                opened.read_exact(&mut header[..header_len])?;
+                Some(Arc::new(Mutex::new(opened)))
+            }
+            None => {
+                return Err(EthornellError::Parse(format!(
+                    "archive handle index out of range: {archive_index}"
+                )));
+            }
+        };
         if header[..header_len].starts_with(MAGIC_DSC_FORMAT)
             || header[..header_len].starts_with(b"BSE 1.")
         {
@@ -803,6 +1078,7 @@ impl ResourceManager {
         Ok(Some(ResourceSliceReader {
             inner: Arc::clone(&self.inner),
             archive_index,
+            loose_handle,
             offset: actual.offset,
             len: actual.packed_size,
             pos: 0,
@@ -813,32 +1089,27 @@ impl ResourceManager {
     /// Read at most a stack header from the retained authorized archive FD;
     /// never reopen a checked path or allocate/decompress the whole resource.
     pub fn decoded_size_by_entry(&self, entry: &ResourceEntry) -> Result<u64> {
-        let index = self.archive_index_for_path(&entry.archive_path)?;
-        let archive = &self.inner.set.archives[index];
-        let actual = archive
-            .entries
-            .iter()
-            .find(|e| e.name == entry.entry_name && e.packed_size == entry.packed_size)
-            .ok_or_else(|| EthornellError::Parse("entry not indexed".into()))?;
+        let (index, entry_index) = self.resolve_entry_locator(entry)?;
+        let actual = &self.inner.set.archives[index].entries[entry_index];
         checked_buffer_size(
             actual.packed_size,
             self.inner.limits.max_packed_bytes,
             "packed bytes",
         )?;
-        let mut file = self.inner.archive_files[index]
-            .lock()
-            .map_err(|_| EthornellError::Other("archive handle poisoned".into()))?;
-        if actual
-            .offset
-            .checked_add(actual.packed_size)
-            .is_none_or(|end| end > file.byte_len().unwrap_or(0))
-        {
-            return Err(EthornellError::Parse("entry range invalid".into()));
-        }
-        file.seek(SeekFrom::Start(actual.offset))?;
         let mut header = [0u8; 32];
         let count = actual.packed_size.min(32) as usize;
-        file.read_exact(&mut header[..count])?;
+        self.inner.with_entry_source(index, entry_index, |file| {
+            if actual
+                .offset
+                .checked_add(actual.packed_size)
+                .is_none_or(|end| end > file.byte_len().unwrap_or(0))
+            {
+                return Err(EthornellError::Parse("entry range invalid".into()));
+            }
+            file.seek(SeekFrom::Start(actual.offset))?;
+            file.read_exact(&mut header[..count])?;
+            Ok(())
+        })?;
         Ok(check_decoded_size(&header[..count], actual.packed_size, &self.inner.limits)? as u64)
     }
 
@@ -866,9 +1137,111 @@ impl ResourceManager {
     ) -> Option<(usize, usize)> {
         let entry_key = normalize_resource_name(entry_name);
         let locators = self.inner.by_name.get(&entry_key)?;
+        if self.inner.overlay_archive_count > 0 {
+            let archive_key = archive_name_key(archive_name);
+            let archive_stem = archive_key.strip_suffix(".arc").unwrap_or(&archive_key);
+            let scoped_rel = format!("{archive_stem}/{entry_key}");
+            let loose_dirs: Vec<String> = self
+                .loose_search_paths()
+                .into_iter()
+                .map(|dir| {
+                    let norm = dir.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+                    if norm.is_empty() {
+                        entry_key.clone()
+                    } else {
+                        format!("{norm}/{entry_key}")
+                    }
+                })
+                .collect();
+            let composite_keys: Option<Vec<String>> = self
+                .composite_members(archive_name)
+                .map(|members| members.into_iter().map(|m| archive_name_key(&m)).collect());
+            for tier in 0..self.inner.overlay_tier_count {
+                // 1. Loose overlay files in this tier: prefer archive-scoped subdir
+                //    (`<archive_stem>/<entry>`), then flat root file (`<entry>`),
+                //    then Sys80:37 loose search directories (`Graphic/BMP/CVTD/<entry>`),
+                //    then any other matching basename in this tier.
+                let mut flat_loose = None;
+                let mut search_loose: Option<(usize, (usize, usize))> = None;
+                let mut any_loose = None;
+                for &(archive_index, entry_index) in locators {
+                    if self.inner.archive_tiers[archive_index] != Some(tier) {
+                        continue;
+                    }
+                    if let Some(ArchiveBacking::LooseOverlay { rel_paths, .. }) =
+                        self.inner.archive_files.get(archive_index)
+                        && let Some(rel) = rel_paths.get(entry_index)
+                    {
+                        if *rel == scoped_rel {
+                            return Some((archive_index, entry_index));
+                        }
+                        if !rel.contains('/') && flat_loose.is_none() {
+                            flat_loose = Some((archive_index, entry_index));
+                        }
+                        if let Some(rank) = loose_dirs.iter().position(|target| target == rel)
+                            && search_loose.is_none_or(|(best, _)| rank < best)
+                        {
+                            search_loose = Some((rank, (archive_index, entry_index)));
+                        }
+                        if any_loose.is_none() {
+                            any_loose = Some((archive_index, entry_index));
+                        }
+                    }
+                }
+                if let Some(hit) = flat_loose
+                    .or_else(|| search_loose.map(|(_, loc)| loc))
+                    .or(any_loose)
+                {
+                    return Some(hit);
+                }
+                // 2. Overlay `.arc` in this tier matching composite members (in
+                //    registered order) or the requested archive name.
+                if let Some(members) = &composite_keys {
+                    for member_key in members {
+                        for &(archive_index, entry_index) in locators {
+                            if self.inner.archive_tiers[archive_index] != Some(tier)
+                                || self.is_loose_overlay_archive(archive_index)
+                            {
+                                continue;
+                            }
+                            let candidate_key = archive_name_key(
+                                &self.inner.set.archives[archive_index].path.to_string_lossy(),
+                            );
+                            if candidate_key == *member_key {
+                                return Some((archive_index, entry_index));
+                            }
+                        }
+                    }
+                }
+                let mut any_tier_arc = None;
+                for &(archive_index, entry_index) in locators {
+                    if self.inner.archive_tiers[archive_index] != Some(tier)
+                        || self.is_loose_overlay_archive(archive_index)
+                    {
+                        continue;
+                    }
+                    let candidate_key = archive_name_key(
+                        &self.inner.set.archives[archive_index].path.to_string_lossy(),
+                    );
+                    if candidate_key == archive_key {
+                        return Some((archive_index, entry_index));
+                    }
+                    if any_tier_arc.is_none() {
+                        any_tier_arc = Some((archive_index, entry_index));
+                    }
+                }
+                // 3. Any other overlay `.arc` in this tier (e.g. a combined `patch.arc`).
+                if let Some(hit) = any_tier_arc {
+                    return Some(hit);
+                }
+            }
+        }
         let find = |archive: &str| {
             self.in_archive_family(archive, |archive_index| {
-                locators.iter().copied().find(|&(candidate_archive, _)| candidate_archive == archive_index)
+                locators
+                    .iter()
+                    .copied()
+                    .find(|&(candidate_archive, _)| candidate_archive == archive_index)
             })
         };
         match self.composite_members(archive_name) {
@@ -879,6 +1252,48 @@ impl ResourceManager {
 
     fn read_locator_raw(&self, archive_index: usize, entry_index: usize) -> Result<Vec<u8>> {
         self.read_locator_bytes(archive_index, entry_index, false)
+    }
+
+    fn read_locator_raw_range(
+        &self,
+        archive_index: usize,
+        entry_index: usize,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let archive = self.inner.set.archives.get(archive_index).ok_or_else(|| {
+            EthornellError::Parse(format!("archive index out of range: {archive_index}"))
+        })?;
+        let entry = archive.entries.get(entry_index).ok_or_else(|| {
+            EthornellError::Parse(format!(
+                "resource entry index out of range: {archive_index}:{entry_index}"
+            ))
+        })?;
+        let size = checked_buffer_size(entry.packed_size, self.inner.limits.max_packed_bytes, "packed bytes")?;
+        let end = entry
+            .offset
+            .checked_add(entry.packed_size)
+            .ok_or_else(|| EthornellError::Parse("entry range overflows".into()))?;
+        let available = (size as u64).saturating_sub(offset);
+        let to_read = available.min(max_bytes as u64) as usize;
+        let mut data = zeroed_buffer(to_read)?;
+        self.inner.with_entry_source(archive_index, entry_index, |file| {
+            if end > file.byte_len()? {
+                return Err(EthornellError::Parse(
+                    "entry extends past archive end".into(),
+                ));
+            }
+            if to_read > 0 {
+                let start = entry
+                    .offset
+                    .checked_add(offset)
+                    .ok_or_else(|| EthornellError::Parse("entry offset overflows".into()))?;
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut data)?;
+            }
+            Ok(())
+        })?;
+        Ok(data)
     }
 
     fn read_locator_bytes(
@@ -895,18 +1310,9 @@ impl ResourceManager {
                 "resource entry index out of range: {archive_index}:{entry_index}"
             ))
         })?;
-        let file = self.inner.archive_files.get(archive_index).ok_or_else(|| {
-            EthornellError::Parse(format!(
-                "archive handle index out of range: {archive_index}"
-            ))
-        })?;
-        let mut file = file.lock().map_err(|_| {
-            EthornellError::Other(format!(
-                "archive handle poisoned: {}",
-                archive.path.display()
-            ))
-        })?;
-        read_entry_from_file(&mut **file, entry, &self.inner.limits, decoded)
+        self.inner.with_entry_source(archive_index, entry_index, |file| {
+            read_entry_from_file(file, entry, &self.inner.limits, decoded)
+        })
     }
 
     fn read_locator_decoded(&self, archive_index: usize, entry_index: usize) -> Result<Vec<u8>> {
@@ -937,18 +1343,9 @@ impl ResourceManager {
                 "resource entry index out of range: {archive_index}:{entry_index}"
             ))
         })?;
-        let file = self.inner.archive_files.get(archive_index).ok_or_else(|| {
-            EthornellError::Parse(format!(
-                "archive handle index out of range: {archive_index}"
-            ))
+        self.inner.with_entry_source(archive_index, entry_index, |file| {
+            read_entry_from_file_into(file, entry, &self.inner.limits, true, out)
         })?;
-        let mut file = file.lock().map_err(|_| {
-            EthornellError::Other(format!(
-                "archive handle poisoned: {}",
-                archive.path.display()
-            ))
-        })?;
-        read_entry_from_file_into(&mut **file, entry, &self.inner.limits, true, out)?;
         if out.starts_with(MAGIC_DSC_FORMAT) {
             let decoded = dsc_decode_with_limits(out, self.inner.limits).map_err(|err| {
                 EthornellError::UnsupportedFormat(format!(
@@ -980,18 +1377,9 @@ impl ResourceManager {
                 "resource entry index out of range: {archive_index}:{entry_index}"
             ))
         })?;
-        let file = self.inner.archive_files.get(archive_index).ok_or_else(|| {
-            EthornellError::Parse(format!(
-                "archive handle index out of range: {archive_index}"
-            ))
-        })?;
-        let mut file = file.lock().map_err(|_| {
-            EthornellError::Other(format!(
-                "archive handle poisoned: {}",
-                archive.path.display()
-            ))
-        })?;
-        read_entry_from_file_to_slice(&mut **file, entry, &self.inner.limits, out)
+        self.inner.with_entry_source(archive_index, entry_index, |file| {
+            read_entry_from_file_to_slice(file, entry, &self.inner.limits, out)
+        })
     }
 
     fn archive_index_for_path(&self, path: &Path) -> Result<usize> {
@@ -1013,23 +1401,27 @@ impl ResourceManager {
 
 fn build_resource_lookup(
     set: &GameArchiveSet,
+    backings: &[ArchiveBacking],
 ) -> (
     HashMap<String, Vec<(usize, usize)>>,
-    HashMap<String, usize>,
+    HashMap<String, Vec<usize>>,
     HashMap<PathBuf, usize>,
 ) {
     let mut by_name: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    let mut archive_by_name = HashMap::with_capacity(set.archives.len());
+    let mut archive_by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(set.archives.len());
     let mut archive_by_path = HashMap::with_capacity(set.archives.len());
 
     for (archive_index, archive) in set.archives.iter().enumerate() {
         archive_by_path
             .entry(archive.path.clone())
             .or_insert(archive_index);
-        if let Some(name) = archive.path.file_name().and_then(|name| name.to_str()) {
+        if !matches!(backings.get(archive_index), Some(ArchiveBacking::LooseOverlay { .. }))
+            && let Some(name) = archive.path.file_name().and_then(|name| name.to_str())
+        {
             archive_by_name
                 .entry(archive_name_key(name))
-                .or_insert(archive_index);
+                .or_default()
+                .push(archive_index);
         }
         for (entry_index, entry) in archive.entries.iter().enumerate() {
             by_name
@@ -1155,6 +1547,26 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     limits: &ResourceBudget,
     usage: &mut IndexUsage,
 ) -> Result<ArchiveIndex> {
+    if format == ArchiveFormat::Unknown {
+        return Err(EthornellError::UnsupportedFormat(format!(
+            "{} is not a known BGI archive",
+            path.display()
+        )));
+    }
+    let count = file.read_u32::<LittleEndian>()?;
+    let file_len = file.byte_len()?;
+    read_index_with_count(path, file, format, count, file_len, limits, usage)
+}
+
+fn read_index_with_count<R: ArchiveSource + ?Sized>(
+    path: &Path,
+    file: &mut R,
+    format: ArchiveFormat,
+    count: u32,
+    file_len: u64,
+    limits: &ResourceBudget,
+    usage: &mut IndexUsage,
+) -> Result<ArchiveIndex> {
     let (record_size, name_size) = match format {
         ArchiveFormat::PackFile => (0x20u64, 0x10usize),
         ArchiveFormat::BurikoArc20 => (0x80u64, 0x60usize),
@@ -1165,14 +1577,12 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
             )));
         }
     };
-    let count = file.read_u32::<LittleEndian>()?;
     validate_entry_count(count)?;
     let overflow = || EthornellError::Parse("archive index size overflows".into());
     let disk_bytes = u64::from(count)
         .checked_mul(record_size)
         .ok_or_else(overflow)?;
     let base_offset = 0x10u64.checked_add(disk_bytes).ok_or_else(overflow)?;
-    let file_len = file.byte_len()?;
     // Reject bogus counts in a short file before reserving the entry vector.
     if base_offset > file_len {
         return Err(EthornellError::Parse(
@@ -1216,22 +1626,35 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     entries
         .try_reserve_exact(count as usize)
         .map_err(|err| EthornellError::Parse(format!("archive index allocation failed: {err}")))?;
-    for _ in 0..count {
-        let name = read_name(file, name_size)?;
-        let relative_offset = file.read_u32::<LittleEndian>()?;
-        let size = file.read_u32::<LittleEndian>()?;
-        let mut tail = [0u8; 24];
-        file.read_exact(&mut tail[..record_size as usize - name_size - 8])?;
-        entries.push(ArchiveEntry {
-            name,
-            offset: base_offset
-                .checked_add(u64::from(relative_offset))
-                .ok_or_else(overflow)?,
-            packed_size: size as u64,
-            unpacked_size: None,
-            flags: 0,
-            method: None,
-        });
+    // Read the archive directory in bounded 1 MiB chunks instead of four tiny
+    // reads per record, avoiding tens of thousands of synchronous host reads on
+    // large archive sets.
+    const INDEX_CHUNK_BYTES: usize = 1024 * 1024;
+    let record_len = record_size as usize;
+    let chunk_records = (INDEX_CHUNK_BYTES / record_len).max(1);
+    let mut remaining = count as usize;
+    let mut chunk = vec![0u8; remaining.min(chunk_records) * record_len];
+    while remaining > 0 {
+        let take = remaining.min(chunk_records);
+        let slice = &mut chunk[..take * record_len];
+        file.read_exact(slice)?;
+        for record in slice.chunks_exact(record_len) {
+            let name = decode_index_name(&record[..name_size]);
+            let relative_offset =
+                u32::from_le_bytes(record[name_size..name_size + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(record[name_size + 4..name_size + 8].try_into().unwrap());
+            entries.push(ArchiveEntry {
+                name,
+                offset: base_offset
+                    .checked_add(u64::from(relative_offset))
+                    .ok_or_else(overflow)?,
+                packed_size: size as u64,
+                unpacked_size: None,
+                flags: 0,
+                method: None,
+            });
+        }
+        remaining -= take;
     }
     validate_entries(file_len, &entries)?;
     usage.entries = total_entries;
@@ -1244,12 +1667,10 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     })
 }
 
-fn read_name<R: ArchiveSource + ?Sized>(file: &mut R, len: usize) -> Result<String> {
-    let mut bytes = vec![0u8; len];
-    file.read_exact(&mut bytes)?;
+fn decode_index_name(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let (decoded, _, _) = SHIFT_JIS.decode(&bytes[..end]);
-    Ok(decoded.trim_end_matches('\0').to_string())
+    decoded.trim_end_matches('\0').to_string()
 }
 
 fn validate_entry_count(count: u32) -> Result<()> {
@@ -1377,19 +1798,25 @@ fn read_entry_from_file<R: ArchiveSource + ?Sized>(
         ));
     }
     file.seek(SeekFrom::Start(entry.offset))?;
+    let mut prefix = [0u8; 0x20];
+    let mut prefix_len = 0usize;
     if decoded {
         if let Some(size) = entry.unpacked_size {
             checked_buffer_size(size, limits.max_decoded_bytes, "declared decoded bytes")?;
         }
-        // Inspect only a stack header before allocating the entire packed entry.
-        let mut header = [0u8; 0x20];
-        let header_len = size.min(header.len());
-        file.read_exact(&mut header[..header_len])?;
-        check_decoded_size(&header[..header_len], entry.packed_size, limits)?;
-        file.seek(SeekFrom::Start(entry.offset))?;
+        // Inspect only a stack header before allocating the entire packed entry,
+        // then reuse those bytes without rewinding and reading them twice.
+        prefix_len = size.min(prefix.len());
+        file.read_exact(&mut prefix[..prefix_len])?;
+        check_decoded_size(&prefix[..prefix_len], entry.packed_size, limits)?;
     }
     let mut data = zeroed_buffer(size)?;
-    file.read_exact(&mut data)?;
+    if prefix_len > 0 {
+        data[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+    }
+    if prefix_len < size {
+        file.read_exact(&mut data[prefix_len..])?;
+    }
     Ok(data)
 }
 
@@ -1411,21 +1838,26 @@ fn read_entry_from_file_into<R: ArchiveSource + ?Sized>(
         ));
     }
     file.seek(SeekFrom::Start(entry.offset))?;
+    let mut prefix = [0u8; 0x20];
+    let mut prefix_len = 0usize;
     if decoded {
         if let Some(size) = entry.unpacked_size {
             checked_buffer_size(size, limits.max_decoded_bytes, "declared decoded bytes")?;
         }
-        let mut header = [0u8; 0x20];
-        let header_len = size.min(header.len());
-        file.read_exact(&mut header[..header_len])?;
-        check_decoded_size(&header[..header_len], entry.packed_size, limits)?;
-        file.seek(SeekFrom::Start(entry.offset))?;
+        prefix_len = size.min(prefix.len());
+        file.read_exact(&mut prefix[..prefix_len])?;
+        check_decoded_size(&prefix[..prefix_len], entry.packed_size, limits)?;
     }
     out.clear();
     out.try_reserve_exact(size)
         .map_err(|err| EthornellError::Parse(format!("resource allocation failed: {err}")))?;
     out.resize(size, 0);
-    file.read_exact(out)?;
+    if prefix_len > 0 {
+        out[..prefix_len].copy_from_slice(&prefix[..prefix_len]);
+    }
+    if prefix_len < size {
+        file.read_exact(&mut out[prefix_len..])?;
+    }
     Ok(())
 }
 
@@ -1468,8 +1900,10 @@ fn read_entry_from_file_to_slice<R: ArchiveSource + ?Sized>(
             entry.name
         )));
     }
-    file.seek(SeekFrom::Start(entry.offset))?;
-    file.read_exact(&mut out[..size])?;
+    out[..header_len].copy_from_slice(&header[..header_len]);
+    if header_len < size {
+        file.read_exact(&mut out[header_len..size])?;
+    }
     Ok(size)
 }
 
@@ -1684,18 +2118,21 @@ pub fn scan_game_root(root: &GameRoot) -> Result<ScanReport> {
 
 pub fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    walk_files_inner(root, &mut files)?;
+    walk_files_inner(root, 0, &mut files)?;
     files.sort();
     Ok(files)
 }
 
-fn walk_files_inner(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+fn walk_files_inner(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let metadata = entry.metadata()?;
         if metadata.is_dir() {
-            walk_files_inner(&path, files)?;
+            if depth == 0 && entry.file_name().to_string_lossy().eq_ignore_ascii_case(".retrom") {
+                continue;
+            }
+            walk_files_inner(&path, depth + 1, files)?;
         } else if metadata.is_file() {
             files.push(path);
         }
@@ -1747,53 +2184,123 @@ pub fn dsc_decode_with_limits(data: &[u8], limits: ResourceBudget) -> Result<Vec
     }
     codes.sort();
     let nodes = create_dsc_tree(&codes)?;
+    let lut = build_dsc_lut(&nodes);
     let mut reader = BitReader::new(&data[0x220..]);
     let mut output = zeroed_buffer(output_size)?;
     let mut dst = 0usize;
 
     for _ in 0..dec_count {
-        let mut node_index = 0usize;
-        loop {
-            let bit = reader.next_bit()?;
-            let node = nodes
-                .get(node_index)
-                .ok_or_else(|| EthornellError::Parse("DSC huffman node out of range".into()))?;
-            node_index = if bit { node.right } else { node.left };
-            let node = nodes
-                .get(node_index)
-                .ok_or_else(|| EthornellError::Parse("DSC huffman child out of range".into()))?;
-            if !node.is_parent {
-                let code = node
-                    .code
-                    .ok_or_else(|| EthornellError::Parse("DSC missing leaf code".into()))?;
-                if (code >> 8) == 1 {
-                    let offset = reader.next_bits(12)? as usize + 2;
-                    let count = (code as usize & 0xff) + 2;
-                    if offset > dst {
-                        return Err(EthornellError::Parse(
-                            "DSC back-reference before output start".into(),
-                        ));
-                    }
-                    for _ in 0..count {
-                        if dst >= output.len() {
-                            break;
-                        }
-                        let value = output[dst - offset];
-                        output[dst] = value;
-                        dst += 1;
-                    }
-                } else if dst < output.len() {
-                    output[dst] = code as u8;
+        let code = decode_dsc_symbol(&nodes, &lut, &mut reader)?;
+        if (code >> 8) == 1 {
+            let offset = reader.next_bits(12)? as usize + 2;
+            let count = ((code as usize) & 0xff) + 2;
+            if offset > dst {
+                return Err(EthornellError::Parse(
+                    "DSC back-reference before output start".into(),
+                ));
+            }
+            let copy_len = count.min(output.len() - dst);
+            if offset >= copy_len {
+                output.copy_within(dst - offset..dst - offset + copy_len, dst);
+                dst += copy_len;
+            } else {
+                for _ in 0..copy_len {
+                    let value = output[dst - offset];
+                    output[dst] = value;
                     dst += 1;
                 }
-                break;
             }
+        } else if dst < output.len() {
+            output[dst] = code as u8;
+            dst += 1;
         }
         if dst >= output.len() {
             break;
         }
     }
     Ok(output)
+}
+
+const DSC_LUT_BITS: u8 = 10;
+const DSC_LUT_SIZE: usize = 1 << DSC_LUT_BITS;
+const DSC_LUT_MASK: u64 = (DSC_LUT_SIZE as u64) - 1;
+const DSC_LUT_LEAF: u32 = 0x8000_0000;
+
+fn build_dsc_lut(nodes: &[DscNode]) -> [u32; DSC_LUT_SIZE] {
+    let mut lut = [0u32; DSC_LUT_SIZE];
+    if nodes.is_empty() {
+        return lut;
+    }
+    let mut stack = Vec::with_capacity(64);
+    stack.push((0usize, 0u32, 0u8));
+    while let Some((node_index, prefix, depth)) = stack.pop() {
+        let Some(node) = nodes.get(node_index) else {
+            continue;
+        };
+        if !node.is_parent {
+            if let Some(code) = node.code {
+                let shift = DSC_LUT_BITS - depth;
+                let start = (prefix << shift) as usize;
+                let end = start + (1usize << shift);
+                let entry = DSC_LUT_LEAF | (u32::from(code) << 8) | u32::from(depth);
+                lut[start..end].fill(entry);
+            }
+        } else if depth == DSC_LUT_BITS {
+            lut[prefix as usize] = (node_index as u32).saturating_add(1);
+        } else {
+            stack.push((node.right, (prefix << 1) | 1, depth + 1));
+            stack.push((node.left, prefix << 1, depth + 1));
+        }
+    }
+    lut
+}
+
+#[inline(always)]
+fn decode_dsc_symbol(
+    nodes: &[DscNode],
+    lut: &[u32; DSC_LUT_SIZE],
+    reader: &mut BitReader<'_>,
+) -> Result<u16> {
+    if reader.nbits < DSC_LUT_BITS {
+        reader.refill();
+    }
+    if reader.nbits >= DSC_LUT_BITS {
+        let peek = ((reader.bits >> (reader.nbits - DSC_LUT_BITS)) & DSC_LUT_MASK) as usize;
+        let entry = lut[peek];
+        if entry & DSC_LUT_LEAF != 0 {
+            let len = (entry & 0xff) as u8;
+            if len > 0 {
+                reader.nbits -= len;
+                return Ok(((entry & !DSC_LUT_LEAF) >> 8) as u16);
+            }
+        } else if entry != 0 {
+            reader.nbits -= DSC_LUT_BITS;
+            return decode_dsc_from_node(nodes, reader, (entry - 1) as usize);
+        }
+    }
+    decode_dsc_from_node(nodes, reader, 0)
+}
+
+fn decode_dsc_from_node(
+    nodes: &[DscNode],
+    reader: &mut BitReader<'_>,
+    mut node_index: usize,
+) -> Result<u16> {
+    loop {
+        let bit = reader.next_bit()?;
+        let node = nodes
+            .get(node_index)
+            .ok_or_else(|| EthornellError::Parse("DSC huffman node out of range".into()))?;
+        node_index = if bit { node.right } else { node.left };
+        let node = nodes
+            .get(node_index)
+            .ok_or_else(|| EthornellError::Parse("DSC huffman child out of range".into()))?;
+        if !node.is_parent {
+            return node
+                .code
+                .ok_or_else(|| EthornellError::Parse("DSC missing leaf code".into()));
+        }
+    }
 }
 
 fn create_dsc_tree(codes: &[DscCode]) -> Result<Vec<DscNode>> {
@@ -1889,7 +2396,7 @@ fn update_key(key: &mut u32, magic: u32) -> u8 {
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    bits: u32,
+    bits: u64,
     nbits: u8,
 }
 
@@ -1903,28 +2410,49 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn next_bit(&mut self) -> Result<bool> {
-        if self.nbits == 0 {
-            let byte = self
-                .data
-                .get(self.pos)
-                .ok_or_else(|| EthornellError::Parse("DSC bitstream exhausted".into()))?;
-            self.bits = *byte as u32;
-            self.pos += 1;
-            self.nbits = 8;
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.nbits <= 32 && self.pos + 4 <= self.data.len() {
+            let d = &self.data[self.pos..self.pos + 4];
+            let word = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+            self.bits = (self.bits << 32) | u64::from(word);
+            self.pos += 4;
+            self.nbits += 32;
+            return;
         }
-        let bit = (self.bits & 0x80) != 0;
-        self.bits = (self.bits << 1) & 0xff;
-        self.nbits -= 1;
-        Ok(bit)
+        while self.nbits <= 56 && self.pos < self.data.len() {
+            self.bits = (self.bits << 8) | u64::from(self.data[self.pos]);
+            self.pos += 1;
+            self.nbits += 8;
+        }
     }
 
-    fn next_bits(&mut self, count: u8) -> Result<u32> {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | u32::from(self.next_bit()?);
+    #[inline(always)]
+    fn next_bit(&mut self) -> Result<bool> {
+        if self.nbits == 0 {
+            self.refill();
+            if self.nbits == 0 {
+                return Err(EthornellError::Parse("DSC bitstream exhausted".into()));
+            }
         }
-        Ok(value)
+        self.nbits -= 1;
+        Ok(((self.bits >> self.nbits) & 1) != 0)
+    }
+
+    #[inline(always)]
+    fn next_bits(&mut self, count: u8) -> Result<u32> {
+        if count == 0 {
+            return Ok(0);
+        }
+        if self.nbits < count {
+            self.refill();
+            if self.nbits < count {
+                return Err(EthornellError::Parse("DSC bitstream exhausted".into()));
+            }
+        }
+        self.nbits -= count;
+        let mask = (1u64 << count) - 1;
+        Ok(((self.bits >> self.nbits) & mask) as u32)
     }
 }
 
@@ -2299,6 +2827,75 @@ mod tests {
     }
 
     #[test]
+    fn buffered_index_parsing_reads_many_entries_in_few_io_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug)]
+        struct CountingSource {
+            inner: std::io::Cursor<Vec<u8>>,
+            reads: std::sync::Arc<AtomicUsize>,
+            seeks: std::sync::Arc<AtomicUsize>,
+        }
+        impl Read for CountingSource {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for CountingSource {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.seeks.fetch_add(1, Ordering::Relaxed);
+                self.inner.seek(pos)
+            }
+        }
+        impl ArchiveSource for CountingSource {
+            fn byte_len(&mut self) -> std::io::Result<u64> {
+                Ok(self.inner.get_ref().len() as u64)
+            }
+        }
+
+        const ENTRIES: u32 = 512;
+        let payload = b"0123456789abcdef0123456789abcdefTAIL";
+        let mut archive = Vec::new();
+        archive.extend_from_slice(b"BURIKO ARC20");
+        archive.extend_from_slice(&ENTRIES.to_le_bytes());
+        for i in 0..ENTRIES {
+            let mut name = [0u8; 0x60];
+            let label = format!("entry_{i:04}.dat");
+            name[..label.len()].copy_from_slice(label.as_bytes());
+            archive.extend_from_slice(&name);
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            archive.extend_from_slice(&[0u8; 24]);
+        }
+        archive.extend_from_slice(payload);
+
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let seeks = std::sync::Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: std::io::Cursor::new(archive),
+            reads: reads.clone(),
+            seeks: seeks.clone(),
+        };
+        let manager = ResourceManager::from_authorized_sources_with_limits(
+            PathBuf::new(),
+            vec![(PathBuf::from("big.arc"), Box::new(source))],
+            ResourceBudget::android(),
+        )
+        .unwrap();
+        assert_eq!(manager.resource_count(), ENTRIES as usize);
+        // 1 read for 16-byte header + 1 buffered chunk read for all 512 entries.
+        assert!(
+            reads.load(Ordering::Relaxed) <= 3,
+            "expected <=3 reads for 512-entry index, got {}",
+            reads.load(Ordering::Relaxed)
+        );
+        let seeks_before = seeks.load(Ordering::Relaxed);
+        assert_eq!(manager.read_decoded("entry_0511.dat").unwrap(), payload);
+        // Decoded entry read seeks once to entry offset and never rewinds.
+        assert_eq!(seeks.load(Ordering::Relaxed) - seeks_before, 1);
+    }
+
+    #[test]
     fn safe_path_rejects_traversal() {
         assert!(safe_output_path(Path::new("out"), "../bad").is_err());
         assert!(safe_output_path(Path::new("out"), "/bad").is_err());
@@ -2347,12 +2944,16 @@ mod tests {
                 },
             ],
         };
-        let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set);
+        let archive_tiers = vec![None; set.archives.len()];
+        let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set, &[]);
         let manager = ResourceManager {
             view: None,
             inner: Arc::new(ResourceManagerInner {
                 limits: ResourceBudget::default(),
                 set,
+                overlay_archive_count: 0,
+                overlay_tier_count: 0,
+                archive_tiers,
                 by_name,
                 archive_by_name,
                 archive_by_path,
@@ -2393,12 +2994,16 @@ mod tests {
                 })
                 .collect(),
         };
-        let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set);
+        let archive_tiers = vec![None; set.archives.len()];
+        let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set, &[]);
         ResourceManager {
             view: None,
             inner: Arc::new(ResourceManagerInner {
                 limits: ResourceBudget::default(),
                 set,
+                overlay_archive_count: 0,
+                overlay_tier_count: 0,
+                archive_tiers,
                 by_name,
                 archive_by_name,
                 archive_by_path,
@@ -2512,5 +3117,203 @@ mod tests {
             manager.loose_search_paths(),
             ["Script\\CVTD", "Graphic\\CVTD"]
         );
+    }
+
+    #[test]
+    fn raw_prefix_and_range_reads_respect_offsets_and_bounds() {
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let fixture = TestArchive::new(&archive_bytes(ArchiveFormat::BurikoArc20, payload));
+        let manager = fixture.manager(ResourceBudget::default());
+        let entry = manager.find("ipl._bp").unwrap();
+        assert_eq!(
+            manager.read_by_entry_raw_prefix(&entry, 10).unwrap(),
+            b"0123456789"
+        );
+        assert_eq!(
+            manager.read_by_entry_raw_range(&entry, 10, 6).unwrap(),
+            b"abcdef"
+        );
+        assert_eq!(
+            manager.read_by_entry_raw_range(&entry, 32, 16).unwrap(),
+            b"wxyz"
+        );
+        assert!(
+            manager
+                .read_by_entry_raw_range(&entry, payload.len() as u64, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            manager
+                .read_by_entry_raw_range(&entry, 4, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn overlay_layers_shadow_base_archives_with_loose_before_arc_and_base_fallback() {
+        #[derive(Debug)]
+        struct MemSource(std::io::Cursor<Vec<u8>>);
+        impl Read for MemSource {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Seek for MemSource {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        impl ArchiveSource for MemSource {
+            fn byte_len(&mut self) -> std::io::Result<u64> {
+                Ok(self.0.get_ref().len() as u64)
+            }
+        }
+
+        #[derive(Debug)]
+        struct MemLooseSource(HashMap<String, Vec<u8>>);
+        impl OverlayLooseSource for MemLooseSource {
+            fn open(&self, source_key: &str) -> std::io::Result<Box<dyn ArchiveSource>> {
+                let bytes = self.0.get(source_key).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, source_key)
+                })?;
+                Ok(Box::new(MemSource(std::io::Cursor::new(bytes.clone()))))
+            }
+        }
+
+        fn build_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PackFile    ");
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            let mut offset = 0u32;
+            for (name, data) in entries {
+                let mut raw = [0u8; 16];
+                raw[..name.len()].copy_from_slice(name.as_bytes());
+                out.extend_from_slice(&raw);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&[0u8; 8]);
+                offset += data.len() as u32;
+            }
+            for (_, data) in entries {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+
+        let base_sysprg = build_pack(&[
+            ("common._bp", b"base-common"),
+            ("only_base._bp", b"base-only"),
+        ]);
+        let base_data020 = build_pack(&[
+            ("cg_a", b"base-cg-a"),
+            ("cg_b", b"base-cg-b"),
+        ]);
+        let ovl_sysprg = build_pack(&[
+            ("common._bp", b"ovl-arc-common"),
+            ("ovl_only._bp", b"ovl-arc-only"),
+        ]);
+        let ovl_data021 = build_pack(&[("cg_a", b"ovl-21-cg-a")]);
+
+        let mut loose_map = HashMap::new();
+        loose_map.insert("k_common".to_string(), b"ovl-loose-common".to_vec());
+        loose_map.insert("k_cvtd".to_string(), b"ovl-loose-cvtd-cg-b".to_vec());
+
+        let manager = ResourceManager::from_authorized_sources_with_overlays(
+            PathBuf::from("/virtual"),
+            vec![OverlayLayerInput {
+                root_path: PathBuf::from("/virtual/.retrom/patches/chs"),
+                loose_files: vec![
+                    OverlayLooseFile {
+                        relative_path: "common._bp".into(),
+                        source_key: "k_common".into(),
+                        byte_len: b"ovl-loose-common".len() as u64,
+                    },
+                    OverlayLooseFile {
+                        relative_path: "Graphic/BMP/CVTD/cg_b".into(),
+                        source_key: "k_cvtd".into(),
+                        byte_len: b"ovl-loose-cvtd-cg-b".len() as u64,
+                    },
+                ],
+                loose_source: Arc::new(MemLooseSource(loose_map)),
+                archives: vec![
+                    (
+                        PathBuf::from("/virtual/.retrom/patches/chs/sysprg.arc"),
+                        Box::new(MemSource(std::io::Cursor::new(ovl_sysprg))),
+                    ),
+                    (
+                        PathBuf::from("/virtual/.retrom/patches/chs/data021.arc"),
+                        Box::new(MemSource(std::io::Cursor::new(ovl_data021))),
+                    ),
+                ],
+            }],
+            vec![
+                (
+                    PathBuf::from("/virtual/sysprg.arc"),
+                    Box::new(MemSource(std::io::Cursor::new(base_sysprg))),
+                ),
+                (
+                    PathBuf::from("/virtual/data020.arc"),
+                    Box::new(MemSource(std::io::Cursor::new(base_data020))),
+                ),
+            ],
+            ResourceBudget::default(),
+        )
+        .unwrap();
+
+        manager.register_composite_archive(
+            "data020.arc",
+            vec!["data021.arc".into(), "data020.arc".into()],
+        );
+        manager.prepend_loose_search_path("Graphic\\BMP\\CVTD");
+
+        // Loose overlay file shadows overlay .arc and base .arc.
+        let common = manager.find_in_archive("sysprg.arc", "common._bp").unwrap();
+        assert!(manager.is_overlay_entry(&common));
+        assert!(manager.is_loose_overlay_entry(&common));
+        assert_eq!(manager.read_by_entry_decoded(&common).unwrap(), b"ovl-loose-common");
+        // Range read works on loose overlay entries too.
+        assert_eq!(manager.read_by_entry_raw_range(&common, 4, 5).unwrap(), b"loose");
+
+        // Overlay .arc wins over base .arc when no loose file matches.
+        let ovl_only = manager.find_in_archive("sysprg.arc", "ovl_only._bp").unwrap();
+        assert!(manager.is_overlay_entry(&ovl_only));
+        assert!(!manager.is_loose_overlay_entry(&ovl_only));
+        assert_eq!(manager.read_by_entry_decoded(&ovl_only).unwrap(), b"ovl-arc-only");
+
+        // Unpatched entry falls back to base .arc.
+        let base_only = manager.find_in_archive("sysprg.arc", "only_base._bp").unwrap();
+        assert!(!manager.is_overlay_entry(&base_only));
+        assert_eq!(manager.read_by_entry_decoded(&base_only).unwrap(), b"base-only");
+
+        // Composite member data021.arc inside overlay shadows base data020.arc.
+        let cg_a = manager.find_in_archive("data020.arc", "cg_a").unwrap();
+        assert!(manager.is_overlay_entry(&cg_a));
+        assert_eq!(manager.read_by_entry_decoded(&cg_a).unwrap(), b"ovl-21-cg-a");
+
+        // Loose file under Sys80:37 loose_search_paths shadows base data020.arc.
+        let cg_b = manager.find_in_archive("data020.arc", "cg_b").unwrap();
+        assert!(manager.is_overlay_entry(&cg_b));
+        assert!(manager.is_loose_overlay_entry(&cg_b));
+        assert_eq!(manager.read_by_entry_decoded(&cg_b).unwrap(), b"ovl-loose-cvtd-cg-b");
+    }
+
+    #[test]
+    fn walk_files_ignores_top_level_retrom_metadata_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-archive-walk-retrom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".retrom/patches/chs")).unwrap();
+        fs::create_dir_all(root.join(".retrom/launches")).unwrap();
+        fs::write(root.join("data010.arc"), b"base").unwrap();
+        fs::write(root.join(".retrom/patches/chs/data010.arc"), b"patch").unwrap();
+        fs::write(root.join(".retrom/launches/chs.json"), b"{}").unwrap();
+
+        let files = walk_files(&root).unwrap();
+        assert_eq!(files, vec![root.join("data010.arc")]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

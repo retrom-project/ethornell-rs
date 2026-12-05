@@ -497,10 +497,11 @@ fn truncate_to_target_bytes(text: &str, max_bytes: usize) -> String {
     let mut bytes = 0usize;
     let mut out = String::new();
     for ch in text.chars() {
-        let width = encoding_rs::SHIFT_JIS
-            .encode(ch.encode_utf8(&mut [0; 4]))
-            .0
-            .len();
+        let width = if ch.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+            1
+        } else {
+            2
+        };
         if bytes + width > max_bytes {
             break;
         }

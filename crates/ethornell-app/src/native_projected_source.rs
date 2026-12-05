@@ -2,11 +2,22 @@
 use super::*;
 
 #[derive(Debug, Clone)]
+pub(crate) struct ProjectedMipBinding {
+    id: i32,
+    generation: u64,
+    base_snapshot: Option<DecodedImage>,
+    levels: Vec<DecodedImage>,
+    mip_revision: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ProjectionMipCache {
-    bindings: Vec<(i32, u64, Vec<DecodedImage>)>,
+    bindings: Vec<ProjectedMipBinding>,
+    uploaded_revisions: [u64; 4],
 }
 pub(super) struct ProjectedSource {
     pub image: Option<DecodedImage>,
+    pub mip_key: Option<(String, u32, u32)>,
     pub level: u32,
     pub anchor_shift: i32,
     pub deformed: bool,
@@ -14,34 +25,80 @@ pub(super) struct ProjectedSource {
 
 /// 419220 averages byte lanes independently, truncating each successive level.
 fn half(source: &DecodedImage) -> DecodedImage {
-    let mut out =
-        crate::native_map_filter::blank(source.width.div_ceil(2), source.height.div_ceil(2));
-    for y in 0..out.height {
-        for x in 0..out.width {
-            let rows = (source.height - y * 2).min(2);
-            let cols = (source.width - x * 2).min(2);
+    let out_w = source.width.div_ceil(2);
+    let out_h = source.height.div_ceil(2);
+    let mut out = crate::native_map_filter::blank(out_w, out_h);
+    let sw = source.width as usize;
+    let ow = out_w as usize;
+    let full_w = (source.width / 2) as usize;
+    let full_h = (source.height / 2) as usize;
+    let odd_w = (source.width & 1) != 0;
+    let odd_h = (source.height & 1) != 0;
+    let src = &source.rgba;
+    let dst = &mut out.rgba;
+
+    for y in 0..full_h {
+        let r0 = (y * 2) * sw * 4;
+        let r1 = (y * 2 + 1) * sw * 4;
+        let d_row = y * ow * 4;
+        for x in 0..full_w {
+            let s0 = r0 + x * 8;
+            let s1 = r1 + x * 8;
+            let d = d_row + x * 4;
+            dst[d] = ((u16::from(src[s0])
+                + u16::from(src[s0 + 4])
+                + u16::from(src[s1])
+                + u16::from(src[s1 + 4]))
+                >> 2) as u8;
+            dst[d + 1] = ((u16::from(src[s0 + 1])
+                + u16::from(src[s0 + 5])
+                + u16::from(src[s1 + 1])
+                + u16::from(src[s1 + 5]))
+                >> 2) as u8;
+            dst[d + 2] = ((u16::from(src[s0 + 2])
+                + u16::from(src[s0 + 6])
+                + u16::from(src[s1 + 2])
+                + u16::from(src[s1 + 6]))
+                >> 2) as u8;
+            dst[d + 3] = ((u16::from(src[s0 + 3])
+                + u16::from(src[s0 + 7])
+                + u16::from(src[s1 + 3])
+                + u16::from(src[s1 + 7]))
+                >> 2) as u8;
+        }
+        if odd_w {
+            let s0 = r0 + full_w * 8;
+            let s1 = r1 + full_w * 8;
+            let d = d_row + full_w * 4;
             for c in 0..4 {
-                let mut sum = 0u16;
-                for dy in 0..rows {
-                    for dx in 0..cols {
-                        sum += u16::from(
-                            source.rgba
-                                [(((y * 2 + dy) * source.width + x * 2 + dx) * 4) as usize + c],
-                        );
-                    }
-                }
-                out.rgba[((y * out.width + x) * 4) as usize + c] =
-                    (sum / (rows * cols) as u16) as u8;
+                dst[d + c] = ((u16::from(src[s0 + c]) + u16::from(src[s1 + c])) >> 1) as u8;
             }
+        }
+    }
+    if odd_h {
+        let r0 = (full_h * 2) * sw * 4;
+        let d_row = full_h * ow * 4;
+        for x in 0..full_w {
+            let s0 = r0 + x * 8;
+            let d = d_row + x * 4;
+            for c in 0..4 {
+                dst[d + c] = ((u16::from(src[s0 + c]) + u16::from(src[s0 + 4 + c])) >> 1) as u8;
+            }
+        }
+        if odd_w {
+            let s0 = r0 + full_w * 8;
+            let d = d_row + full_w * 4;
+            dst[d..d + 4].copy_from_slice(&src[s0..s0 + 4]);
         }
     }
     out
 }
-fn pyramid(mut image: DecodedImage) -> Vec<DecodedImage> {
-    let mut levels = Vec::new();
-    while levels.len() < 4 && image.width >= 2 && image.height >= 2 {
-        image = half(&image);
-        levels.push(image.clone());
+fn max_mip_levels(mut width: u32, mut height: u32) -> u32 {
+    let mut levels = 0u32;
+    while levels < 4 && width >= 2 && height >= 2 {
+        width = width.div_ceil(2);
+        height = height.div_ceil(2);
+        levels += 1;
     }
     levels
 }
@@ -136,13 +193,133 @@ impl RuntimeTraceApi {
         self.native_projection_mips
             .get(&object)
             .is_none_or(|cache| {
-                cache.bindings.iter().all(|(id, generation, _)| {
+                cache.bindings.iter().all(|binding| {
                     self.graph_resources
-                        .get(id)
-                        .is_some_and(|r| r.generation == *generation)
+                        .get(&binding.id)
+                        .is_some_and(|r| r.generation == binding.generation)
                 })
             })
     }
+
+    pub(super) fn clear_projected_mips_for_object(&mut self, object: i32) -> bool {
+        let removed = self.native_projection_mips.remove(&object).is_some();
+        if removed {
+            for level in 1..=4 {
+                self.graph_images
+                    .remove(&format!("runtime:sprite-mode5-mip:{object}:{level}"));
+            }
+        }
+        removed
+    }
+
+    /// Preserve native bind-time mip snapshots lazily: only materialize the
+    /// pre-mutation source pixels when a bound bitmap is actually written in
+    /// place while its generation stays unchanged (e.g. Graph90:18 eye/mouth
+    /// blits before an explicit Graph90:5F invalidation).
+    pub(super) fn snapshot_projected_mips_before_write(&mut self, bitmap: i32) {
+        if self.native_projection_mips.is_empty() {
+            return;
+        }
+        let Some(generation) = self.graph_resources.get(&bitmap).map(|r| r.generation) else {
+            return;
+        };
+        let needs_snapshot = self.native_projection_mips.values().any(|cache| {
+            cache.bindings.iter().any(|b| {
+                b.id == bitmap
+                    && b.generation == generation
+                    && b.base_snapshot.is_none()
+                    && b.levels.len() < 4
+            })
+        });
+        if !needs_snapshot {
+            return;
+        }
+        let Some(snapshot) = self.graph_bitmap_image(bitmap) else {
+            return;
+        };
+        for cache in self.native_projection_mips.values_mut() {
+            for binding in &mut cache.bindings {
+                if binding.id == bitmap
+                    && binding.generation == generation
+                    && binding.base_snapshot.is_none()
+                    && binding.levels.len() < 4
+                {
+                    binding.base_snapshot = Some(snapshot.clone());
+                }
+            }
+        }
+    }
+
+    fn ensure_projected_mip_level(&mut self, object: i32, binding_index: usize, target_level: usize) -> bool {
+        if target_level == 0 {
+            return true;
+        }
+        let (bitmap_id, current_len, has_snapshot) = {
+            let Some(cache) = self.native_projection_mips.get(&object) else {
+                return false;
+            };
+            let Some(binding) = cache.bindings.get(binding_index) else {
+                return false;
+            };
+            if binding.levels.len() >= target_level {
+                return true;
+            }
+            (binding.id, binding.levels.len(), binding.base_snapshot.is_some())
+        };
+        if current_len == 0 && !has_snapshot {
+            let (first, work) = {
+                let Some(base) = self.graph_bitmap_image_cow(bitmap_id) else {
+                    return false;
+                };
+                if base.width >= 2 && base.height >= 2 {
+                    let w = u64::from(base.width) * u64::from(base.height) / 2;
+                    (Some(half(&base)), w)
+                } else {
+                    (None, 0)
+                }
+            };
+            self.frame_pixel_work = self.frame_pixel_work.saturating_add(work);
+            let Some(cache) = self.native_projection_mips.get_mut(&object) else {
+                return false;
+            };
+            let Some(binding) = cache.bindings.get_mut(binding_index) else {
+                return false;
+            };
+            if let Some(level1) = first {
+                binding.levels.push(level1);
+            } else {
+                return true;
+            }
+        }
+        let mut extra_work = 0u64;
+        {
+            let Some(cache) = self.native_projection_mips.get_mut(&object) else {
+                return false;
+            };
+            let Some(binding) = cache.bindings.get_mut(binding_index) else {
+                return false;
+            };
+            while binding.levels.len() < target_level {
+                let prev = if let Some(last) = binding.levels.last() {
+                    last
+                } else if let Some(snapshot) = binding.base_snapshot.as_ref() {
+                    snapshot
+                } else {
+                    return false;
+                };
+                if prev.width < 2 || prev.height < 2 {
+                    break;
+                }
+                extra_work = extra_work
+                    .saturating_add(u64::from(prev.width) * u64::from(prev.height) / 2);
+                let next = half(prev);
+                binding.levels.push(next);
+            }
+        }
+        self.frame_pixel_work = self.frame_pixel_work.saturating_add(extra_work);
+        true
+    }
+
     pub(super) fn prepare_projected_source(
         &mut self,
         object: i32,
@@ -163,39 +340,17 @@ impl RuntimeTraceApi {
             .into_iter()
             .filter(|id| *id != -1)
             .collect::<Vec<_>>();
-        let (packed, amplitude) = self
-            .graph_object_properties.get(&object)
-            .and_then(|properties| properties.properties.get(&0x60))
-            .copied().unwrap_or((0, 0));
-        let needs_deformation = (packed as u32 >> 16) != 0 && amplitude != 0;
-        // Preserve the native eager mip snapshot, but ordinary later moves
-        // at level 0 only change GPU geometry. Their cropped source pixels
-        // would be discarded by the caller, so do not allocate/copy them.
-        if allow_geometry_only && selected_level(scale) == 0 && !needs_deformation
-            && let Some(cache) = self.native_projection_mips.get(&object)
-            && cache.bindings.iter().map(|binding| binding.0).eq(ids.iter().copied())
-        {
-            let (_, primary_rect) = self.resource_image_region(primary)?;
-            if secondary != -1 {
-                let (_, secondary_rect) = self.resource_image_region(secondary)?;
-                if self.bitmap_formats.get(&secondary).copied().unwrap_or(2) != format
-                    || (primary_rect.width, primary_rect.height)
-                        != (secondary_rect.width, secondary_rect.height)
-                {
-                    return None;
-                }
+        let (_, primary_rect) = self.resource_image_region(primary)?;
+        let primary_w = primary_rect.width.round().max(0.0) as u32;
+        let primary_h = primary_rect.height.round().max(0.0) as u32;
+        if secondary != -1 {
+            let (_, secondary_rect) = self.resource_image_region(secondary)?;
+            if self.bitmap_formats.get(&secondary).copied().unwrap_or(2) != format
+                || (primary_rect.width, primary_rect.height)
+                    != (secondary_rect.width, secondary_rect.height)
+            {
+                return None;
             }
-            return Some(ProjectedSource { image: None, level: 0, anchor_shift: 0, deformed: false });
-        }
-        let images = ids
-            .iter()
-            .map(|id| self.graph_bitmap_image(*id))
-            .collect::<Option<Vec<_>>>()?;
-        if secondary != -1
-            && (self.bitmap_formats.get(&secondary).copied().unwrap_or(2) != format
-                || (images[0].width, images[0].height) != (images[1].width, images[1].height))
-        {
-            return None;
         }
         // The pyramid belongs to the bitmaps it was built from. A Graph90:5C
         // that changes the primary reprojects once with the old bitmap (from
@@ -204,50 +359,31 @@ impl RuntimeTraceApi {
         if self
             .native_projection_mips
             .get(&object)
-            .is_some_and(|cache| cache.bindings.iter().map(|b| b.0).ne(ids.iter().copied()))
+            .is_some_and(|cache| cache.bindings.iter().map(|b| b.id).ne(ids.iter().copied()))
         {
-            self.native_projection_mips.remove(&object);
+            self.clear_projected_mips_for_object(object);
         }
         if !self.native_projection_mips.contains_key(&object) {
-            let bindings = ids
-                .iter()
-                .zip(&images)
-                .map(|(&id, img)| {
-                    Some((
-                        id,
-                        self.graph_resources.get(&id)?.generation,
-                        pyramid(img.clone()),
-                    ))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            self.native_projection_mips
-                .insert(object, ProjectionMipCache { bindings });
-        }
-        let cache = &self.native_projection_mips[&object];
-        if cache.bindings.iter().map(|b| b.0).ne(ids.iter().copied()) {
-            return None;
-        }
-        let level = selected_level(scale).min(cache.bindings[0].2.len() as u32);
-        // Each source is consumed once. Reuse its cropped pixels at level 0;
-        // cloning here temporarily doubled large sprite buffers on every move.
-        let mut images = images.into_iter();
-        let mut at_level = |i: usize| {
-            let image = images.next()?;
-            Some(if level == 0 {
-                image
-            } else {
-                cache.bindings[i].2[(level - 1) as usize].clone()
-            })
-        };
-        let mut image = at_level(0)?;
-        if secondary != -1 {
-            image =
-                crate::bitmap_blend::crossfade_cache(&image, &at_level(1)?, format, transition)?;
-        }
-        if format == 1 {
-            for p in image.rgba.as_chunks_mut::<4>().0 {
-                p[3] = 255;
+            let mut bindings = Vec::with_capacity(ids.len());
+            for &id in &ids {
+                let generation = self.graph_resources.get(&id)?.generation;
+                self.native_projection_mip_revision =
+                    self.native_projection_mip_revision.wrapping_add(1).max(1);
+                bindings.push(ProjectedMipBinding {
+                    id,
+                    generation,
+                    base_snapshot: None,
+                    levels: Vec::new(),
+                    mip_revision: self.native_projection_mip_revision,
+                });
             }
+            self.native_projection_mips.insert(
+                object,
+                ProjectionMipCache {
+                    bindings,
+                    uploaded_revisions: [0; 4],
+                },
+            );
         }
         let (packed, amplitude) = self
             .graph_object_properties
@@ -257,6 +393,103 @@ impl RuntimeTraceApi {
             .unwrap_or((0, 0));
         let wavelength = (packed as u32) >> 16;
         let deformed = wavelength != 0 && amplitude != 0;
+        let level = selected_level(scale).min(max_mip_levels(primary_w, primary_h));
+
+        // Fast GPU path for Mode 5 without row deformation and without
+        // secondary crossfade: level 0 uses the original resource directly;
+        // level > 0 uploads the lazily built mip level ONCE and lets the GPU
+        // draw the affine quad with zero per-frame CPU rasterization.
+        if allow_geometry_only && !deformed && secondary == -1 {
+            if level == 0 {
+                return Some(ProjectedSource {
+                    image: None,
+                    mip_key: None,
+                    level: 0,
+                    anchor_shift: 0,
+                    deformed: false,
+                });
+            }
+            if !self.ensure_projected_mip_level(object, 0, level as usize) {
+                return None;
+            }
+            let level_idx = (level - 1) as usize;
+            let mip_key = format!("runtime:sprite-mode5-mip:{object}:{level}");
+            let (mip_rev, uploaded_rev, mip_dims) = {
+                let cache = self.native_projection_mips.get(&object)?;
+                let binding = cache.bindings.first()?;
+                let mip = binding.levels.get(level_idx)?;
+                (
+                    binding.mip_revision,
+                    cache.uploaded_revisions[level_idx],
+                    (mip.width, mip.height),
+                )
+            };
+            if uploaded_rev != mip_rev || !self.graph_images.contains_key(&mip_key) {
+                let mip_image = self
+                    .native_projection_mips
+                    .get(&object)?
+                    .bindings
+                    .first()?
+                    .levels
+                    .get(level_idx)?
+                    .clone();
+                self.store_graph_image(mip_key.clone(), mip_image);
+                if let Some(cache) = self.native_projection_mips.get_mut(&object) {
+                    cache.uploaded_revisions[level_idx] = mip_rev;
+                }
+            }
+            return Some(ProjectedSource {
+                image: None,
+                mip_key: Some((mip_key, mip_dims.0, mip_dims.1)),
+                level,
+                anchor_shift: 0,
+                deformed: false,
+            });
+        }
+
+        if level > 0 {
+            for binding_index in 0..ids.len() {
+                if !self.ensure_projected_mip_level(object, binding_index, level as usize) {
+                    return None;
+                }
+            }
+        }
+        let mut image = if level == 0 {
+            self.graph_bitmap_image(primary)?
+        } else {
+            self.native_projection_mips
+                .get(&object)?
+                .bindings
+                .first()?
+                .levels
+                .get((level - 1) as usize)?
+                .clone()
+        };
+        if secondary != -1 {
+            let secondary_image = if level == 0 {
+                self.graph_bitmap_image_cow(secondary)?
+            } else {
+                std::borrow::Cow::Borrowed(
+                    self.native_projection_mips
+                        .get(&object)?
+                        .bindings
+                        .get(1)?
+                        .levels
+                        .get((level - 1) as usize)?,
+                )
+            };
+            image = crate::bitmap_blend::crossfade_cache(
+                &image,
+                &secondary_image,
+                format,
+                transition,
+            )?;
+        }
+        if format == 1 {
+            for p in image.rgba.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+        }
         let mut anchor_shift = 0;
         if deformed {
             let original_width = image.width;
@@ -271,6 +504,7 @@ impl RuntimeTraceApi {
         }
         Some(ProjectedSource {
             image: Some(image),
+            mip_key: None,
             level,
             anchor_shift,
             deformed,
@@ -280,21 +514,28 @@ impl RuntimeTraceApi {
         let Some(mut cache) = self.native_projection_mips.remove(&object) else {
             return;
         };
-        for (id, generation, levels) in &mut cache.bindings {
+        for binding in &mut cache.bindings {
             if self
                 .graph_resources
-                .get(id)
-                .is_none_or(|r| r.generation != *generation)
+                .get(&binding.id)
+                .is_none_or(|r| r.generation != binding.generation)
             {
                 continue;
             }
-            let Some(mut source) = self.graph_bitmap_image(*id) else {
+            binding.base_snapshot = None;
+            self.native_projection_mip_revision =
+                self.native_projection_mip_revision.wrapping_add(1).max(1);
+            binding.mip_revision = self.native_projection_mip_revision;
+            if binding.levels.is_empty() {
+                continue;
+            }
+            let Some(mut source) = self.graph_bitmap_image(binding.id) else {
                 continue;
             };
             let [mut left, mut top, width, height] = rect;
             let mut right = left.wrapping_add(width).wrapping_sub(1);
             let mut bottom = top.wrapping_add(height).wrapping_sub(1);
-            for image in levels {
+            for image in &mut binding.levels {
                 if right.wrapping_sub(left) <= 0 {
                     if left < 1 {
                         right = right.wrapping_add(1);
@@ -323,6 +564,7 @@ impl RuntimeTraceApi {
                 source = image.clone();
             }
         }
+        cache.uploaded_revisions = [0; 4];
         self.native_projection_mips.insert(object, cache);
     }
 }
@@ -332,15 +574,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_only_moves_skip_pixels_but_keep_eager_mips_and_mode6_source() {
+    fn gpu_only_moves_skip_pixels_but_keep_lazy_snapshot_mips_and_mode6_source() {
         let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
         let red = DecodedImage { width: 8, height: 8, rgba: [100, 0, 0, 255].repeat(64) };
         let blue = DecodedImage { width: 8, height: 8, rgba: [0, 0, 100, 255].repeat(64) };
         api.store_runtime_bitmap(10, red.clone(), 2);
         let initial = api.prepare_projected_source(20, 10, -1, 0, 65536, true).unwrap();
-        assert_eq!(initial.image.unwrap(), red);
-        assert!(!api.native_projection_mips[&20].bindings[0].2.is_empty());
+        assert!(initial.image.is_none());
+        assert!(initial.mip_key.is_none());
+        assert_eq!(initial.level, 0);
+        // Lazy: no mip levels computed while at level 0.
+        assert!(api.native_projection_mips[&20].bindings[0].levels.is_empty());
         api.store_runtime_bitmap(11, blue.clone(), 2);
         let generation = api.graph_resources[&10].generation;
         api.composite_graph_bitmap(10, 11, 0, 0, 0x80, 0).unwrap();
@@ -351,13 +596,16 @@ mod tests {
         // Mode 6 always needs CPU pixels, even with an existing level-0 cache.
         let perspective = api.prepare_projected_source(20, 10, -1, 0, 65536, false).unwrap();
         assert_eq!(perspective.image.unwrap(), blue);
-        // Native mip snapshots retain the original pixels until explicit 5F.
+        // Native mip snapshots retain the original pre-mutation pixels until explicit 5F.
         let reduced = api.prepare_projected_source(20, 10, -1, 0, 32768, true).unwrap();
         assert_eq!(reduced.level, 1);
-        assert_eq!(reduced.image.unwrap().rgba, [100, 0, 0, 255].repeat(16));
+        let (mip_key, mw, mh) = reduced.mip_key.unwrap();
+        assert_eq!((mw, mh), (4, 4));
+        assert_eq!(api.graph_images[&mip_key].rgba, [100, 0, 0, 255].repeat(16));
         api.invalidate_projected_mips(20, [0, 0, 8, 8]);
         let refreshed = api.prepare_projected_source(20, 10, -1, 0, 32768, true).unwrap();
-        assert_eq!(refreshed.image.unwrap().rgba, [0, 0, 100, 255].repeat(16));
+        let (mip_key2, _, _) = refreshed.mip_key.unwrap();
+        assert_eq!(api.graph_images[&mip_key2].rgba, [0, 0, 100, 255].repeat(16));
         // Reused bitmap handles still invalidate the original binding.
         api.store_runtime_bitmap(10, red, 2);
         assert!(api.prepare_projected_source(20, 10, -1, 0, 65536, true).is_none());

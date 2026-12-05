@@ -100,26 +100,60 @@ impl RuntimeTraceApi {
         let rgb = self.bitmap_formats.get(&state.primary) == Some(&1);
         let scale = 1i32.wrapping_shl(state.shift).wrapping_add(1);
         let limit = (threshold as i32).wrapping_mul(scale);
-        for y in 0..image.height {
-            for x in 0..image.width {
-                let mask = if x < state.width && y < state.height {
-                    state.mask[y as usize * state.width as usize + x as usize]
+        let shift = state.shift;
+        let cov_lut: [u32; 256] = std::array::from_fn(|m| {
+            if threshold >= 256 {
+                256
+            } else {
+                limit
+                    .wrapping_sub((m as i32).wrapping_shl(shift))
+                    .clamp(0, 256) as u32
+            }
+        });
+        let img_w = image.width as usize;
+        let mask_w = state.width as usize;
+        let mask_h = state.height as usize;
+        let copy_w = img_w.min(mask_w);
+        let zero_cov = cov_lut[0];
+        for y in 0..image.height as usize {
+            let dst_row = &mut image.rgba[y * img_w * 4..(y + 1) * img_w * 4];
+            if y < mask_h {
+                let mask_row = &state.mask[y * mask_w..y * mask_w + copy_w];
+                if rgb {
+                    for (px, &m) in dst_row[..copy_w * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask_row)
+                    {
+                        px[3] = cov_lut[usize::from(m)].min(255) as u8;
+                    }
+                    let z = zero_cov.min(255) as u8;
+                    for px in dst_row[copy_w * 4..].as_chunks_mut::<4>().0 {
+                        px[3] = z;
+                    }
                 } else {
-                    0
-                };
-                let coverage = if threshold >= 256 {
-                    256
-                } else {
-                    limit
-                        .wrapping_sub(i32::from(mask).wrapping_shl(state.shift))
-                        .clamp(0, 256)
-                };
-                let i = (y as usize * image.width as usize + x as usize) * 4;
-                image.rgba[i + 3] = if rgb {
-                    coverage.min(255) as u8
-                } else {
-                    (u32::from(image.rgba[i + 3]) * coverage as u32 >> 8) as u8
-                };
+                    for (px, &m) in dst_row[..copy_w * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask_row)
+                    {
+                        px[3] = (u32::from(px[3]) * cov_lut[usize::from(m)] >> 8) as u8;
+                    }
+                    for px in dst_row[copy_w * 4..].as_chunks_mut::<4>().0 {
+                        px[3] = (u32::from(px[3]) * zero_cov >> 8) as u8;
+                    }
+                }
+            } else if rgb {
+                let z = zero_cov.min(255) as u8;
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = z;
+                }
+            } else {
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = (u32::from(px[3]) * zero_cov >> 8) as u8;
+                }
             }
         }
         let key = format!("runtime:sprite-mask:{object}");
