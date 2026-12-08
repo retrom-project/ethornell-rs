@@ -671,4 +671,82 @@ mod tests {
             8
         );
     }
+
+    #[test]
+    fn mf_movie_extension_dispatches_on_legacy_tag_anipani_profile() {
+        let mut api = api();
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Anipani);
+        vm.set_native_abi_extensions(ethornell_vm::NativeAbiExtensions {
+            graph91_mf_movie: true,
+            ..Default::default()
+        });
+        // Query playing (91:FA -> 0), close idle (91:F9 -> -2), set volume idle (91:FB -> -2).
+        let prog = parse_bp_program(
+            None,
+            &[0x91, 0xfa, 0x91, 0xf9, 0x00, 64, 0x91, 0xfb, 0x17],
+        );
+        let report = vm.run(
+            &prog,
+            &mut api,
+            &VmRunOptions {
+                fail_on_stub: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(
+            vm.stack,
+            vec![Value::Int(0), Value::Int(-2), Value::Int(-2)]
+        );
+    }
+
+    #[test]
+    fn legacy_two_arg_tone_curve_transforms_bitmap_in_place_and_preserves_alpha() {
+        let mut api = api();
+        // Register a non-identity LUT at slot 2 via Graph90:CC-equivalent state.
+        let lut = crate::graph_color::RuntimeColorLut::from_control_points([
+            [128, 200],
+            [128, 180],
+            [128, 60],
+        ])
+        .unwrap();
+        let tables = *lut.lane_tables();
+        api.graph_color_luts.insert(2, lut);
+
+        // Store a 1x1 format-2 (BGRA) bitmap at slot 5 with alpha = 123.
+        api.store_runtime_bitmap(
+            5,
+            DecodedImage {
+                width: 1,
+                height: 1,
+                rgba: vec![128, 128, 128, 123],
+            },
+            2,
+        );
+
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Tayutama);
+        vm.set_native_abi_extensions(ethornell_vm::NativeAbiExtensions {
+            graph90_cd_two_arg: true,
+            ..Default::default()
+        });
+        let prog = parse_bp_program(None, &[0x00, 5, 0x00, 2, 0x90, 0xcd, 0x17]);
+        let report = vm.run(
+            &prog,
+            &mut api,
+            &VmRunOptions {
+                fail_on_stub: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert!(vm.stack.is_empty());
+
+        let updated = api.graph_bitmap_image(5).unwrap();
+        assert_eq!(
+            updated.rgba,
+            vec![tables[2][128], tables[1][128], tables[0][128], 123]
+        );
+    }
 }

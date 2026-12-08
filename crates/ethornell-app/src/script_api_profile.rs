@@ -4,7 +4,7 @@ use ethornell_core::Result;
 use ethornell_script::{
     BpOpcode, BpOperand, BpProgram,
     calls::{instruction_call_key, known_call_arg_count},
-    native_abi::{NativeAbiProfile, lookup_profile},
+    native_abi::{NativeAbiExtensions, NativeAbiProfile, lookup_profile_with_extensions},
     parse_bp_program_profile,
 };
 use ethornell_vm::{VmRunReport, VmStopReason};
@@ -15,18 +15,64 @@ use std::{
 };
 
 // Bump when the selection rules or relevant API set contracts change.
-const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v1";
-const API_SETS: &[(&str, NativeAbiProfile)] = &[
-    ("tayutama", NativeAbiProfile::Tayutama),
-    ("amachoco", NativeAbiProfile::Amachoco),
-    ("anipani", NativeAbiProfile::Anipani),
-    ("houkago-fd", NativeAbiProfile::HoukagoFd),
-    ("harem-kingdom", NativeAbiProfile::HaremKingdom),
-    ("modern", NativeAbiProfile::Modern),
-    ("modern-fused", NativeAbiProfile::ModernFused),
+const ANALYSIS_REVISION: &[u8] = b"ethornell-bp-api-set-v2";
+
+const LEGACY_SYS80_EXTENSIONS: NativeAbiExtensions = NativeAbiExtensions {
+    sys80_ec_legacy: true,
+    bp6c_pushes_width: false,
+    bp69_wide_compare: false,
+    sys80_03: false,
+    sys80_3a_void: false,
+    sys80_dc_void: false,
+    sys80_ec: false,
+    sys81_01: false,
+    sys81_02: false,
+    sys81_03: false,
+    sys81_29_single_arg: false,
+    sys81_34: false,
+    sys81_80: false,
+    sys81_8c: false,
+    sys81_b8: false,
+    graph90_cd_two_arg: false,
+    graph91_04: false,
+    graph91_0a: false,
+    graph91_mf_movie: false,
+    graph92_0e: false,
+    graph92_94: false,
+    graph92_95: false,
+    user_b0_2a: false,
+    user_b0_c8: false,
+};
+
+const EMPTY_EXTENSIONS: NativeAbiExtensions = NativeAbiExtensions {
+    sys80_ec_legacy: false,
+    ..LEGACY_SYS80_EXTENSIONS
+};
+
+const API_SETS: &[(&str, NativeAbiProfile, NativeAbiExtensions)] = &[
+    ("tayutama", NativeAbiProfile::Tayutama, EMPTY_EXTENSIONS),
+    (
+        "tayutama-legacy-sys80",
+        NativeAbiProfile::Tayutama,
+        LEGACY_SYS80_EXTENSIONS,
+    ),
+    ("amachoco", NativeAbiProfile::Amachoco, EMPTY_EXTENSIONS),
+    ("anipani", NativeAbiProfile::Anipani, EMPTY_EXTENSIONS),
+    ("houkago-fd", NativeAbiProfile::HoukagoFd, EMPTY_EXTENSIONS),
+    (
+        "harem-kingdom",
+        NativeAbiProfile::HaremKingdom,
+        EMPTY_EXTENSIONS,
+    ),
+    ("modern", NativeAbiProfile::Modern, EMPTY_EXTENSIONS),
+    (
+        "modern-fused",
+        NativeAbiProfile::ModernFused,
+        EMPTY_EXTENSIONS,
+    ),
 ];
 
-fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
+fn runtime_profile(abi: NativeAbiProfile, abi_extensions: NativeAbiExtensions) -> NativeRuntimeProfile {
     let modern_pointer_tags = matches!(
         abi,
         NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
@@ -34,6 +80,7 @@ fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
     if modern_pointer_tags || abi == NativeAbiProfile::HoukagoFd {
         NativeRuntimeProfile {
             abi,
+            abi_extensions,
             se_channels: 128,
             modern_gradient_blur: true,
             modern_pointer_tags,
@@ -44,6 +91,7 @@ fn runtime_profile(abi: NativeAbiProfile) -> NativeRuntimeProfile {
     } else {
         NativeRuntimeProfile {
             abi,
+            abi_extensions,
             ..NativeRuntimeProfile::default()
         }
     }
@@ -101,7 +149,7 @@ impl ProfileCache {
         Some(Self::Desktop(root.join("api-profiles")))
     }
 
-    fn read(&self, name: &str) -> Option<NativeAbiProfile> {
+    fn read(&self, name: &str) -> Option<(NativeAbiProfile, NativeAbiExtensions)> {
         let bytes = match self {
             Self::Hosted(policy) => policy.read_user(name),
             Self::Desktop(root) => std::fs::read(root.join(name)),
@@ -114,8 +162,8 @@ impl ProfileCache {
         let id = document.get("api-set")?.as_str()?;
         API_SETS
             .iter()
-            .find(|&&(name, _)| name == id)
-            .map(|&(_, abi)| abi)
+            .find(|&&(name, _, _)| name == id)
+            .map(|&(_, abi, ext)| (abi, ext))
     }
 
     fn write(&self, name: &str, api_set: &str) -> io::Result<()> {
@@ -210,9 +258,9 @@ pub(super) fn detect(
         hash.add(&manager.read_by_entry_decoded(script)?);
     }
     let filename = hash.filename();
-    if let Some(abi) = cache.as_ref().and_then(|cache| cache.read(&filename)) {
-        tracing::info!(?abi, "using saved BP API set");
-        return Ok(Some((runtime_profile(abi), None)));
+    if let Some((abi, ext)) = cache.as_ref().and_then(|cache| cache.read(&filename)) {
+        tracing::info!(?abi, ?ext, "using saved BP API set");
+        return Ok(Some((runtime_profile(abi, ext), None)));
     }
 
     let mut candidates = API_SETS.to_vec();
@@ -224,13 +272,13 @@ pub(super) fn detect(
         let bytes = manager.read_by_entry_decoded(&script)?;
         retain_candidates(&mut candidates, &script.entry_name, &bytes, false);
     }
-    let [(api_set, abi)] = candidates.as_slice() else {
+    let [(api_set, abi, ext)] = candidates.as_slice() else {
         tracing::warn!(?candidates, "BP analysis could not select a unique API set");
         return Ok(None);
     };
     tracing::info!(api_set, "selected API set from BP scripts");
     Ok(Some((
-        runtime_profile(*abi),
+        runtime_profile(*abi, *ext),
         cache.map(|cache| PendingProfile {
             cache,
             filename,
@@ -240,14 +288,14 @@ pub(super) fn detect(
 }
 
 fn retain_candidates(
-    candidates: &mut Vec<(&'static str, NativeAbiProfile)>,
+    candidates: &mut Vec<(&'static str, NativeAbiProfile, NativeAbiExtensions)>,
     script: &str,
     bytes: &[u8],
     bootstrap: bool,
 ) {
     let mut legacy = None;
     let mut fused = None;
-    candidates.retain(|&(id, abi)| {
+    candidates.retain(|&(id, abi, ext)| {
         // Only the fused profile changes the parser's instruction boundaries.
         let program = if abi == NativeAbiProfile::ModernFused {
             &mut fused
@@ -255,7 +303,7 @@ fn retain_candidates(
             &mut legacy
         };
         let program = program.get_or_insert_with(|| parse_bp_program_profile(None, bytes, abi));
-        if let Some(offset) = incompatible_instruction(program, abi, bootstrap) {
+        if let Some(offset) = incompatible_instruction(program, abi, ext, bootstrap) {
             tracing::debug!(
                 api_set = id,
                 script,
@@ -271,6 +319,7 @@ fn retain_candidates(
 fn incompatible_instruction(
     program: &BpProgram,
     abi: NativeAbiProfile,
+    ext: NativeAbiExtensions,
     bootstrap: bool,
 ) -> Option<u64> {
     let fused = abi == NativeAbiProfile::ModernFused;
@@ -296,12 +345,14 @@ fn incompatible_instruction(
                 _ => None,
             });
         let effect = if let Some((group, id)) = selector {
-            if let Some(contract) = lookup_profile(abi, group, id) {
+            if let Some(contract) = lookup_profile_with_extensions(abi, ext, group, id) {
                 (!contract.installs_procedure).then_some((contract.argc, contract.stack_outputs))
             } else if known_call_arg_count(group, id).is_some()
                 && !API_SETS
                     .iter()
-                    .any(|&(_, candidate)| lookup_profile(candidate, group, id).is_some())
+                    .any(|&(_, candidate, cand_ext)| {
+                        lookup_profile_with_extensions(candidate, cand_ext, group, id).is_some()
+                    })
             {
                 // Calls with legacy corrections remain available, but their
                 // stack effects do not establish a profile.
@@ -348,14 +399,35 @@ mod tests {
         assert!(
             !candidates
                 .iter()
-                .any(|(_, abi)| *abi == NativeAbiProfile::Tayutama)
+                .any(|(_, abi, _)| *abi == NativeAbiProfile::Tayutama)
         );
 
         // The later module requires a fused frame opcode.
         retain_candidates(&mut candidates, "title._bp", &[0xd4, 0, 0, 0x17], false);
         assert_eq!(
             candidates,
-            [("modern-fused", NativeAbiProfile::ModernFused)]
+            [("modern-fused", NativeAbiProfile::ModernFused, EMPTY_EXTENSIONS)]
+        );
+    }
+
+    #[test]
+    fn script_evidence_selects_legacy_sys80_uniquely_when_80_ef_is_present() {
+        let mut candidates = API_SETS.to_vec();
+        // Legacy BGI 1.546..1.588 scrsys._bp invokes 80:ED (1->1), 80:EE (0->1), 80:EF (1->1).
+        let script = [
+            0x00, 0, 0x80, 0xed, // 80:ED
+            0x80, 0xee,          // 80:EE
+            0x00, 1, 0x80, 0xef, // 80:EF
+            0x17,
+        ];
+        retain_candidates(&mut candidates, "scrsys._bp", &script, false);
+        assert_eq!(
+            candidates,
+            [(
+                "tayutama-legacy-sys80",
+                NativeAbiProfile::Tayutama,
+                LEGACY_SYS80_EXTENSIONS
+            )]
         );
     }
 

@@ -53,8 +53,15 @@ impl Vm {
     }
 
     pub(crate) fn sys81_close_stream(&mut self) -> VmResult<Value> {
+        // BGI 1.546.7 (Compatibility 1.69, sub_46CB40 -> sub_401240) pops only
+        // the stream handle; BGI 1.570+ (sub_46F080 -> sub_4013A0) pops handle
+        // followed by the async-completion output pointer.
         let handle = self.pop_int()? as u32;
-        let output = self.pop_ptr()?;
+        let output = if self.native_abi_extensions.sys81_29_single_arg {
+            0
+        } else {
+            self.pop_ptr()?
+        };
         let removed = self
             .system81_shared
             .lock()
@@ -293,5 +300,32 @@ mod tests {
         vm.write_int(0x1204, 2, 123).unwrap();
         assert_eq!(call(&mut vm, &mut api, 0x29, ints(&[0x1204, h])), 4);
         assert_eq!(vm.read_int(0x1204, 2).unwrap(), 123);
+    }
+
+    #[test]
+    fn legacy_single_arg_stream_close_pops_only_handle() {
+        let (mut vm, mut api) = (Vm::new(), Files::default());
+        vm.set_native_abi_extensions(NativeAbiExtensions {
+            sys81_29_single_arg: true,
+            ..NativeAbiExtensions::default()
+        });
+        assert_eq!(vm.effective_arg_count(0x81, 0x29), Some(1));
+        assert_eq!(vm.effective_output_count(0x81, 0x29), 1);
+
+        let h = open(&mut vm, &mut api, 1);
+        vm.stack = vec![Value::Int(999), Value::Int(h)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut api, 0x81, 0x29).unwrap(),
+            Some(Value::Int(0))
+        );
+        assert_eq!(vm.stack, vec![Value::Int(999)]);
+
+        // Closing again reports invalid handle (4) and still pops only 1 value.
+        vm.stack = vec![Value::Int(999), Value::Int(h)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut api, 0x81, 0x29).unwrap(),
+            Some(Value::Int(4))
+        );
+        assert_eq!(vm.stack, vec![Value::Int(999)]);
     }
 }

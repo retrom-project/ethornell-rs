@@ -287,23 +287,108 @@ pub(super) fn replace_native_string(
 }
 
 impl Vm {
+    /// Deterministic portable 32-bit machine identity matching BGI 1.546..1.588
+    /// `0x80:0xEE` (`sub_426560`) bit layout without leaking host OS usernames
+    /// or hostnames to guest scripts.
+    const PORTABLE_LEGACY_MACHINE_ID: u32 = 0x8000_7563;
+
+    /// Legacy BGI (`<= 1.588.3`) `0x80:0xEC..0xEF` comap.dat & machine-ID
+    /// handlers (`sub_426900`, `sub_426960`, `sub_426560`, `sub_4266F0`),
+    /// distinct from BGI `1.636+` DLL extensions (`0x80:0xEC..0xEE`).
+    fn execute_legacy_sys80_registration<A: SysApi>(
+        &mut self,
+        api: &mut A,
+        id: u16,
+    ) -> VmResult<Value> {
+        let value = match id {
+            0xec => {
+                // sub_426870: check 0x404-byte comap.dat header magic 0x21A0BB7F
+                // and verify `words[1 + idx] ^ mask == machine_id` without
+                // spawning external Windows helpers (`reg.exe`).
+                let valid = api
+                    .read_user_file_bytes("comap.dat")
+                    .or_else(|| api.load_file_bytes("", "comap.dat"))
+                    .is_some_and(|bytes| {
+                        if bytes.len() < 0x404 {
+                            return false;
+                        }
+                        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                        if magic != 0x21a0_bb7f {
+                            return false;
+                        }
+                        let mask = u32::from_le_bytes(bytes[0x100..0x104].try_into().unwrap());
+                        let index = u32::from_le_bytes(bytes[0x128..0x12c].try_into().unwrap()) as usize;
+                        let Some(offset) = index.checked_mul(4).and_then(|o| o.checked_add(4)) else {
+                            return false;
+                        };
+                        let Some(slot) = bytes.get(offset..offset + 4) else {
+                            return false;
+                        };
+                        let stored = u32::from_le_bytes(slot.try_into().unwrap());
+                        (stored ^ mask) == Self::PORTABLE_LEGACY_MACHINE_ID
+                    });
+                i32::from(valid)
+            }
+            0xed => {
+                // sub_426960: read up to 0x404 bytes of comap.dat into output pointer.
+                let destination = self.pop_ptr()?;
+                if let Some(bytes) = api
+                    .read_user_file_bytes("comap.dat")
+                    .or_else(|| api.load_file_bytes("", "comap.dat"))
+                {
+                    let len = bytes.len().min(0x404);
+                    if destination != 0 && len > 0 {
+                        let range = self.resolve_write_range(destination, len)?;
+                        self.memory[range].copy_from_slice(&bytes[..len]);
+                        self.clear_shadow_values(destination, len);
+                    }
+                    1
+                } else {
+                    0
+                }
+            }
+            0xee => {
+                // sub_426560: 0-arg deterministic 32-bit machine fingerprint.
+                Self::PORTABLE_LEGACY_MACHINE_ID as i32
+            }
+            0xef => {
+                // sub_4266F0: 1-arg `machine_fingerprint ^ key`.
+                let key = self.pop_int()? as u32;
+                (Self::PORTABLE_LEGACY_MACHINE_ID ^ key) as i32
+            }
+            _ => unreachable!(),
+        };
+        Ok(Value::Int(value))
+    }
+
     pub(super) fn try_version_system<A: SysApi>(
         &mut self,
         api: &mut A,
         group: u8,
         id: u16,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi_profile == NativeAbiProfile::HaremKingdom && (group, id) == (0x81, 0xb8) {
-            // BGI 1.656.3 4971F0 reads six operands and returns the first matching index.
+        if group == 0x80 && matches!(id, 0xec..=0xef) && self.native_abi_extensions.sys80_ec_legacy {
+            return Ok(Some(self.execute_legacy_sys80_registration(api, id)?));
+        }
+        if (self.native_abi_profile == NativeAbiProfile::HaremKingdom
+            || self.native_abi_extensions.sys81_b8)
+            && (group, id) == (0x81, 0xb8)
+        {
+            // BGI 1.636.1 492C20 / 1.656.3 4971F0 reads six operands and returns the first matching index.
             return Ok(Some(Value::Int(self.search_native_records(false)?)));
         }
         let legacy_conversion = group == 0x81 && id == 0x21
             && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern);
-        let native_ext_dispatch = group == 0x80
-            && matches!(id, 0xec..=0xee)
-            && self.native_abi_extensions.sys80_ec;
+        let extension_dispatch = match (group, id) {
+            (0x80, 0x03) => self.native_abi_extensions.sys80_03,
+            (0x80, 0xec..=0xee) => self.native_abi_extensions.sys80_ec,
+            (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x81, 0x80) => self.native_abi_extensions.sys81_80,
+            (0x81, 0x8c..=0x8f) => self.native_abi_extensions.sys81_8c,
+            _ => false,
+        };
         if !legacy_conversion
-            && !native_ext_dispatch
+            && !extension_dispatch
             && !matches!(
                 self.native_abi_profile,
                 NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
@@ -368,7 +453,7 @@ impl Vm {
                 let config = self.pop_ptr()?;
                 Value::Int(i32::from(self.restore_gdb_buffers(api, config, config_size, user, user_size, &path)?))
             }
-            (0x81, 0x8c..=0x8f) if modern => {
+            (0x81, 0x8c..=0x8f) if modern || self.native_abi_extensions.sys81_8c => {
                 // 1400F7080..F70B0 are original unconditional 80000004
                 // failure routines. EB480..EB600 map that status to 1.
                 if matches!(id,0x8c|0x8e) { self.pop_int()?; } else { self.pop_ptr()?; }
@@ -889,6 +974,192 @@ mod tests {
             .try_version_system(&mut DllPresentHost, 0x80, 0xec)
             .expect("missing portable DLL implementation must not abort VM");
         assert_eq!(result, Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn legacy_sys80_ec_through_ef_preserve_fingerprint_xor_and_comap_contract() {
+        #[derive(Default)]
+        struct ComapHost {
+            comap: Option<Vec<u8>>,
+        }
+        impl SysApi for ComapHost {
+            fn call_sys(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                unreachable!()
+            }
+            fn read_user_file_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
+                path.eq_ignore_ascii_case("comap.dat")
+                    .then(|| self.comap.clone())
+                    .flatten()
+            }
+        }
+        impl crate::GraphApi for ComapHost {
+            fn call_graph(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                unreachable!()
+            }
+        }
+        impl crate::SoundApi for ComapHost {
+            fn call_sound(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                unreachable!()
+            }
+        }
+
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Tayutama);
+        vm.set_native_abi_extensions(NativeAbiExtensions {
+            sys80_ec_legacy: true,
+            ..NativeAbiExtensions::default()
+        });
+        for (id, argc) in [(0xec, 0), (0xed, 1), (0xee, 0), (0xef, 1)] {
+            assert!(vm.effective_strict_support(NativeOpcode { group: 0x80, id }));
+            assert_eq!(vm.effective_arg_count(0x80, id), Some(argc));
+            assert_eq!(vm.effective_output_count(0x80, id), 1);
+        }
+
+        let mut host = ComapHost::default();
+        // Absent comap.dat: 80:EC returns 0, 80:ED returns 0.
+        let prog_ec = ethornell_script::parse_bp_program(None, &[0x80, 0xec, 0x17]);
+        vm.start(&prog_ec);
+        vm.stack = vec![Value::Int(77)];
+        let report = vm.run_loaded(&mut host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(77), Value::Int(0)]);
+
+        let prog_ed = ethornell_script::parse_bp_program(None, &[0x80, 0xed, 0x17]);
+        vm.start(&prog_ed);
+        vm.stack = vec![Value::Int(77), Value::Ptr(0x1000)];
+        let report = vm.run_loaded(&mut host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(77), Value::Int(0)]);
+
+        // 80:EE (0->1) and 80:EF (1->1) satisfy `ee() ^ ef(key) == key`.
+        let prog_ee = ethornell_script::parse_bp_program(None, &[0x80, 0xee, 0x17]);
+        vm.start(&prog_ee);
+        vm.stack = vec![Value::Int(99)];
+        let report = vm.run_loaded(&mut host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack.len(), 2);
+        let machine_id = vm.stack[1].as_i32() as u32;
+        assert_eq!(vm.stack[0], Value::Int(99));
+
+        let key = 0x1357_9bdfu32;
+        let prog_ef = ethornell_script::parse_bp_program(None, &[0x80, 0xef, 0x17]);
+        vm.start(&prog_ef);
+        vm.stack = vec![Value::Int(99), Value::Int(key as i32)];
+        let report = vm.run_loaded(&mut host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack.len(), 2);
+        let xored = vm.stack[1].as_i32() as u32;
+        assert_eq!(machine_id ^ xored, key);
+
+        // Present valid comap.dat: 80:EC returns 1 and 80:ED writes all 0x404 bytes.
+        let mut comap = vec![0u8; 0x404];
+        comap[0..4].copy_from_slice(&0x21a0_bb7fu32.to_le_bytes());
+        let mask = 0xa5a5_5a5au32;
+        let idx = 3u32;
+        comap[0x100..0x104].copy_from_slice(&mask.to_le_bytes());
+        comap[0x128..0x12c].copy_from_slice(&idx.to_le_bytes());
+        comap[4 + (idx as usize) * 4..8 + (idx as usize) * 4]
+            .copy_from_slice(&(machine_id ^ mask).to_le_bytes());
+        comap[0x400..0x404].copy_from_slice(&0xfeed_faceu32.to_le_bytes());
+        host.comap = Some(comap.clone());
+
+        vm.start(&prog_ec);
+        vm.stack = vec![];
+        let report = vm.run_loaded(&mut host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(1)]);
+
+        vm.start(&prog_ed);
+        vm.stack = vec![Value::Ptr(0x1000)];
+        let report = vm.run_loaded(&mut host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(1)]);
+        assert_eq!(&vm.memory[0x1000..0x1404], comap.as_slice());
+    }
+
+    #[test]
+    fn sys80_dc_and_3a_void_extensions_suppress_stack_push() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Tayutama);
+        vm.write_raw_c_string_bytes(0x400, b"label").unwrap();
+        let prog_dc = ethornell_script::parse_bp_program(None, &[0x80, 0xdc, 0x17]);
+
+        // Default (1.614.1+): pushes interned index 0.
+        vm.start(&prog_dc);
+        vm.stack = vec![Value::Int(55), Value::Int(0), Value::Ptr(0x400)];
+        let report = vm.run_loaded(&mut Host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(55), Value::Int(0)]);
+
+        // Legacy void (<=1.588.3): pops 2 and pushes 0.
+        vm.set_native_abi_extensions(NativeAbiExtensions {
+            sys80_dc_void: true,
+            sys80_3a_void: true,
+            ..NativeAbiExtensions::default()
+        });
+        vm.start(&prog_dc);
+        vm.stack = vec![Value::Int(55), Value::Int(0), Value::Ptr(0x400)];
+        let report = vm.run_loaded(&mut Host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(55)]);
+
+        let prog_3a = ethornell_script::parse_bp_program(None, &[0x80, 0x3a, 0x17]);
+        vm.start(&prog_3a);
+        vm.stack = vec![Value::Int(66), Value::Ptr(0x500), Value::Int(0)];
+        let report = vm.run_loaded(&mut Host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(66)]);
+    }
+
+    #[test]
+    fn sys81_80_and_1636_extensions_dispatch_on_tayutama_without_anipani_promotion() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Tayutama);
+        vm.set_native_abi_extensions(NativeAbiExtensions {
+            sys80_03: true,
+            sys81_80: true,
+            sys81_8c: true,
+            sys81_b8: true,
+            ..NativeAbiExtensions::default()
+        });
+        assert!(vm.effective_strict_support(NativeOpcode { group: 0x81, id: 0x80 }));
+        assert!(vm.effective_strict_support(NativeOpcode { group: 0x80, id: 0x03 }));
+        assert!(vm.effective_strict_support(NativeOpcode { group: 0x81, id: 0xb8 }));
+        assert!(vm.effective_strict_support(NativeOpcode { group: 0x81, id: 0x8c }));
+
+        // 0x80:0x03 writes 2 history words and pushes 1.
+        let prog_03 = ethornell_script::parse_bp_program(None, &[0x80, 0x03, 0x17]);
+        vm.start(&prog_03);
+        vm.stack = vec![Value::Ptr(0x300), Value::Int(2)];
+        let report = vm.run_loaded(&mut Host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(1)]);
+        assert_eq!(vm.read_int(0x300, 2).unwrap(), 17);
+        assert_eq!(vm.read_int(0x304, 2).unwrap(), 16);
+
+        // 0x81:0x80 (restore_gdb_buffers) pops 5 args and pushes 0 when file absent.
+        vm.write_raw_c_string_bytes(0x600, b"missing.gdb").unwrap();
+        let prog_80 = ethornell_script::parse_bp_program(None, &[0x81, 0x80, 0x17]);
+        vm.start(&prog_80);
+        vm.stack = vec![
+            Value::Int(42),
+            Value::Ptr(0x700),
+            Value::Ptr(0x704),
+            Value::Ptr(0x708),
+            Value::Ptr(0x70c),
+            Value::Ptr(0x600),
+        ];
+        let report = vm.run_loaded(&mut Host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(42), Value::Int(0)]);
+
+        // 0x81:0x8C pops 2 args and pushes 1.
+        let prog_8c = ethornell_script::parse_bp_program(None, &[0x81, 0x8c, 0x17]);
+        vm.start(&prog_8c);
+        vm.stack = vec![Value::Int(11), Value::Ptr(0x700), Value::Int(0)];
+        let report = vm.run_loaded(&mut Host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
+        assert_eq!(report.stop_reason, VmStopReason::Completed);
+        assert_eq!(vm.stack, vec![Value::Int(11), Value::Int(1)]);
     }
 }
 
