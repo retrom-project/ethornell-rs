@@ -7620,15 +7620,23 @@ impl Vm {
     }
     fn effective_strict_support(&self, opcode: NativeOpcode) -> bool {
         if match (opcode.group, opcode.id) {
+            (0x80, 0x03) => self.native_abi_extensions.sys80_03,
+            (0x80, 0xec..=0xef) if self.native_abi_extensions.sys80_ec_legacy => true,
             (0x80, 0xec..=0xee) => self.native_abi_extensions.sys80_ec,
             (0x81, 0x01) => self.native_abi_extensions.sys81_01,
             (0x81, 0x02) => self.native_abi_extensions.sys81_02,
             (0x81, 0x03) => self.native_abi_extensions.sys81_03,
             (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x81, 0x80) => self.native_abi_extensions.sys81_80,
+            (0x81, 0x8c..=0x8f) => self.native_abi_extensions.sys81_8c,
+            (0x81, 0xb8) => self.native_abi_extensions.sys81_b8,
             (0x91, 0x04) => self.native_abi_extensions.graph91_04,
+            (0x91, 0x0a) => self.native_abi_extensions.graph91_0a,
+            (0x91, 0xf8..=0xfb) => self.native_abi_extensions.graph91_mf_movie,
             (0x92, 0x0e) => self.native_abi_extensions.graph92_0e,
             (0x92, 0x94) => self.native_abi_extensions.graph92_94,
             (0x92, 0x95) => self.native_abi_extensions.graph92_95,
+            (0xb0, 0x2a) => self.native_abi_extensions.user_b0_2a,
             (0xb0, 0xc8) => self.native_abi_extensions.user_b0_c8,
             _ => false,
         } {
@@ -15037,7 +15045,8 @@ impl GraphApi for TraceApi {
                 let _arg1 = stack.pop();
             }
             (0x90, 0xcd) => {
-                for _ in 0..8 {
+                let count = if stack.len() == 2 { 2 } else { 8 };
+                for _ in 0..count {
                     let _arg = stack.pop();
                 }
             }

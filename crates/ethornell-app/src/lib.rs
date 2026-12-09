@@ -29888,6 +29888,65 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 );
             }
             (0x90, 0xcd) => {
+                let fatal = |message: String| Err(ethornell_vm::VmError::Runtime(message));
+                if stack.len() == 2 {
+                    // Legacy BGI 1.614.1 (sub_479B10 -> sub_405490 -> sub_409DE0):
+                    // pops lut_id then bitmap and applies the RGB tone curve LUT in-place
+                    // while preserving the alpha channel.
+                    let args = pop_args(stack, 2);
+                    let lut_id = args.first().map(value_to_i32).unwrap_or_default();
+                    let bitmap = args.get(1).map(value_to_i32).unwrap_or_default();
+                    let Some(info) = ethornell_vm::GraphApi::query_bitmap_info(self, bitmap) else {
+                        return fatal(format!(
+                            "指定されたビットマップ [ {bitmap} ] は無効です"
+                        ));
+                    };
+                    if !matches!(info.format, 1 | 2) {
+                        return fatal(format!(
+                            "指定されたビットマップ [ {bitmap} ] のピクセルモードはサポートされていません"
+                        ));
+                    }
+                    if !self.graph_color_luts.contains_key(&lut_id) {
+                        return fatal(format!(
+                            "無効なトーンカーブの識別番号 [ {lut_id} ] が指定されました"
+                        ));
+                    }
+                    let transformed = self
+                        .graph_bitmap_image(bitmap)
+                        .zip(self.graph_color_luts.get(&lut_id))
+                        .map(|(source, lut)| {
+                            let tables = lut.lane_tables();
+                            let mut rgba = source.rgba.clone();
+                            for pixel in rgba.chunks_exact_mut(4) {
+                                pixel[0] = tables[2][usize::from(pixel[0])];
+                                pixel[1] = tables[1][usize::from(pixel[1])];
+                                pixel[2] = tables[0][usize::from(pixel[2])];
+                                if info.format == 1 {
+                                    pixel[3] = 0xff;
+                                }
+                            }
+                            DecodedImage {
+                                width: source.width,
+                                height: source.height,
+                                rgba,
+                            }
+                        });
+                    if let Some(image) = transformed {
+                        let width = image.width;
+                        let height = image.height;
+                        let key = format!("runtime:color-adjusted:{bitmap}");
+                        self.store_graph_image(key.clone(), image);
+                        self.graph_resources
+                            .insert(bitmap, RuntimeGraphResource::whole(key));
+                        self.bitmap_dimensions.insert(bitmap, (width, height));
+                        self.bitmap_formats.insert(bitmap, info.format as i32);
+                        self.graph_surfaces.insert(
+                            bitmap,
+                            RuntimeSurface::bitmap(bitmap, width as f32, height as f32),
+                        );
+                    }
+                    return Ok(ethornell_vm::Value::None);
+                }
                 let args = pop_args(stack, 8);
                 let values = args.iter().map(value_to_i32).collect::<Vec<_>>();
                 // sub_480300 -> sub_405450: argument 7 is the source and 8
@@ -29901,7 +29960,6 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let color_after = values.get(2).copied().unwrap_or(0x00ff_ffff);
                 let mode = values.get(1).copied().unwrap_or_default();
                 let amount_after = values.first().copied().unwrap_or_default();
-                let fatal = |message: String| Err(ethornell_vm::VmError::Runtime(message));
                 let Some(info) = ethornell_vm::GraphApi::query_bitmap_info(self, source) else {
                     return fatal(format!(
                         "参照元に指定されたビットマップ [ {source} ] は無効です"

@@ -365,16 +365,66 @@ impl<'a> Executable<'a> {
             .collect()
     }
 
+    /// Collect direct `call rel32` targets inside a single table handler,
+    /// bounded by the next handler VA in `table`, `limit`, and MSVC
+    /// post-`ret` padding (`ret; int3` or `ret; nop; nop`) so short handlers
+    /// (such as legacy `80:DC` or `80:EC`) never bleed into adjacent handlers.
+    fn calls_in_table_handler(&self, function: u64, table: &[u64], limit: usize) -> Vec<u64> {
+        let Some(bytes) = self.code(function) else {
+            return Vec::new();
+        };
+        let next_cap = table
+            .iter()
+            .copied()
+            .filter(|&va| va > function)
+            .min()
+            .and_then(|next| usize::try_from(next - function).ok())
+            .unwrap_or(limit);
+        let mut slice = &bytes[..bytes.len().min(limit).min(next_cap)];
+        for i in 0..slice.len().saturating_sub(1) {
+            if slice[i] == 0xc3
+                && (slice[i + 1] == 0xcc
+                    || (i + 2 < slice.len() && slice[i + 1] == 0x90 && slice[i + 2] == 0x90))
+            {
+                slice = &slice[..=i];
+                break;
+            }
+        }
+        slice
+            .windows(5)
+            .enumerate()
+            .filter_map(|(offset, bytes)| {
+                if bytes[0] != 0xe8 {
+                    return None;
+                }
+                let displacement = i32::from_le_bytes(bytes[1..5].try_into().ok()?);
+                let address = function
+                    .checked_add(offset as u64 + 5)?
+                    .checked_add_signed(i64::from(displacement))?;
+                self.code(address).map(|_| address)
+            })
+            .collect()
+    }
+
     fn detect_abi_extensions(&self, bp_table: &[u64]) -> ethornell_vm::NativeAbiExtensions {
         let mut ext = ethornell_vm::NativeAbiExtensions::default();
         if self.width != 4 {
             return ext;
         }
         // BP 0x00 pushes one immediate int; its last call is the push_int helper.
+        // BP 0x11 (store_base) pops one int; its first call is the pop_int helper.
+        let push_int = self
+            .calls_in_table_handler(bp_table[0], bp_table, 64)
+            .last()
+            .copied();
+        let pop_int = self
+            .calls_in_table_handler(bp_table[0x11], bp_table, 64)
+            .first()
+            .copied();
         // In BGI 1.653 (3 runtime outputs), BP 0x6C has 4 static push_int calls
         // (value, double, and one per delimiter branch). Starting in 1.656,
         // BP 0x6C also pushes consumed byte width first (5 static calls).
-        if let Some(&push_int) = self.calls_bounded(bp_table[0], 64).last() {
+        if let Some(push_int) = push_int {
             let pushes = self
                 .calls_bounded(bp_table[0x6c], 140)
                 .into_iter()
@@ -389,17 +439,71 @@ impl<'a> Executable<'a> {
             ext.bp69_wide_compare = code.windows(2).any(|w| w == [0x66, 0x8b])
                 && code.windows(2).any(|w| w == [0x66, 0x3b]);
         }
-        if let Some(table) = self.group_table(bp_table, 0x80) {
-            ext.sys80_ec = table[0xec] != 0;
+        let table_80 = self.group_table(bp_table, 0x80);
+        // Sys80:28 (CreateDirectory) pops a single string pointer via pop_ptr
+        // (either a dedicated wrapper or pop_int itself).
+        let pop_ptr = table_80.as_ref().and_then(|table| {
+            (table[0x28] != 0)
+                .then(|| self.calls_in_table_handler(table[0x28], table, 64).first().copied())
+                .flatten()
+        });
+        let count_pops = |function: u64, table: &[u64], limit: usize| -> usize {
+            self.calls_in_table_handler(function, table, limit)
+                .into_iter()
+                .filter(|&target| Some(target) == pop_int || Some(target) == pop_ptr)
+                .count()
+        };
+        if let Some(table) = table_80 {
+            ext.sys80_03 = table[0x03] != 0;
+            if let Some(push_int) = push_int {
+                ext.sys80_3a_void = table[0x3a] != 0
+                    && !self
+                        .calls_in_table_handler(table[0x3a], &table, 128)
+                        .contains(&push_int);
+                ext.sys80_dc_void = table[0xdc] != 0
+                    && !self
+                        .calls_in_table_handler(table[0xdc], &table, 128)
+                        .contains(&push_int);
+            }
+            // BGI <=1.588.3 uses 80:EC..EF for comap.dat / machine-ID (EC=0->1,
+            // ED=1->1, EE=0->1, EF=1->1). BGI 1.636+ repurposed 80:EC..EE as
+            // DLL extension calls (EC=2->1, ED=1->1, EE=6->1, EF=null).
+            if table[0xef] != 0 {
+                ext.sys80_ec_legacy = true;
+            } else if table[0xec] != 0 {
+                let ec_pops = count_pops(table[0xec], &table, 128);
+                if table[0xed] != 0 && table[0xee] != 0 && ec_pops >= 2 {
+                    ext.sys80_ec = true;
+                } else if ec_pops == 0 {
+                    ext.sys80_ec_legacy = true;
+                }
+            }
         }
         if let Some(table) = self.group_table(bp_table, 0x81) {
             ext.sys81_01 = table[0x01] != 0;
             ext.sys81_02 = table[0x02] != 0;
             ext.sys81_03 = table[0x03] != 0;
+            ext.sys81_29_single_arg =
+                table[0x29] != 0 && pop_int.is_some() && count_pops(table[0x29], &table, 128) == 1;
             ext.sys81_34 = table[0x34] != 0;
+            ext.sys81_80 = table[0x80] != 0;
+            ext.sys81_8c = table[0x8c] != 0
+                && table[0x8d] != 0
+                && table[0x8e] != 0
+                && table[0x8f] != 0;
+            ext.sys81_b8 = table[0xb8] != 0;
+        }
+        if let Some(table) = self.group_table(bp_table, 0x90) {
+            ext.graph90_cd_two_arg =
+                table[0xcd] != 0 && pop_int.is_some() && count_pops(table[0xcd], &table, 256) == 2;
         }
         if let Some(table) = self.group_table(bp_table, 0x91) {
             ext.graph91_04 = table[0x04] != 0;
+            ext.graph91_0a = table[0x0a] != 0;
+            ext.graph91_mf_movie = table[0xf8] != 0
+                && table[0xf9] != 0
+                && table[0xfa] != 0
+                && table[0xfb] != 0;
         }
         if let Some(table) = self.group_table(bp_table, 0x92) {
             ext.graph92_0e = table[0x0e] != 0;
@@ -407,6 +511,7 @@ impl<'a> Executable<'a> {
             ext.graph92_95 = table[0x95] != 0;
         }
         if let Some(table) = self.group_table(bp_table, 0xb0) {
+            ext.user_b0_2a = table[0x2a] != 0;
             ext.user_b0_c8 = table[0xc8] != 0;
         }
         ext
@@ -1091,5 +1196,378 @@ mod tests {
         let caps = inspect(&bytes).unwrap().expect("native runtime configuration");
         assert!(caps.legacy_utf8_strings);
         assert!(!caps.modern_tags);
+    }
+
+    #[derive(Clone, Copy)]
+    struct SyntheticPeSpec {
+        dc_pushes: bool,
+        s3a_pushes: bool,
+        ec_mode: u8, // 0 = absent, 1 = legacy (0-pop + EF), 2 = modern (2-pop, no EF)
+        s81_29_pops: usize,
+        s81_80: bool,
+        s81_8c: bool,
+        s90_cd_pops: usize,
+        s91_mf: bool,
+    }
+
+    fn build_synthetic_pe32(spec: SyntheticPeSpec) -> Vec<u8> {
+        const IMAGE_BASE: u32 = 0x0040_0000;
+        const TEXT_RVA: u32 = 0x1000;
+        const DATA_RVA: u32 = 0x2000;
+        const RSRC_RVA: u32 = 0x5000;
+        const TEXT_RAW: usize = 0x200;
+        const DATA_RAW: usize = 0x1200;
+        const RSRC_RAW: usize = 0x3200;
+
+        fn align4(v: usize) -> usize {
+            (v + 3) & !3
+        }
+        fn wide(s: &str) -> Vec<u8> {
+            s.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        }
+        fn version_block(key: &str, vtype: u16, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+            let name = wide(key);
+            let val_off = align4(6 + name.len());
+            let child_off = align4(val_off + value.len());
+            let total = child_off + children.iter().map(|c| align4(c.len())).sum::<usize>();
+            let mut buf = vec![0u8; total];
+            buf[0..2].copy_from_slice(&(total as u16).to_le_bytes());
+            let vlen = if vtype == 1 { value.len() / 2 } else { value.len() };
+            buf[2..4].copy_from_slice(&(vlen as u16).to_le_bytes());
+            buf[4..6].copy_from_slice(&vtype.to_le_bytes());
+            buf[6..6 + name.len()].copy_from_slice(&name);
+            buf[val_off..val_off + value.len()].copy_from_slice(value);
+            let mut pos = child_off;
+            for c in children {
+                buf[pos..pos + c.len()].copy_from_slice(c);
+                pos += align4(c.len());
+            }
+            buf
+        }
+
+        let mut pe = vec![0u8; 0x3800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&3u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0x00e0u16.to_le_bytes());
+        pe[0x96..0x98].copy_from_slice(&0x0102u16.to_le_bytes());
+
+        let opt = 0x98usize;
+        pe[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes());
+        for (at, val) in [
+            (4, 0x1000u32),
+            (8, 0x2000),
+            (16, TEXT_RVA),
+            (20, TEXT_RVA),
+            (24, DATA_RVA),
+            (28, IMAGE_BASE),
+            (32, 0x1000),
+            (36, 0x200),
+            (56, 0x6000),
+            (60, 0x200),
+            (72, 0x10_0000),
+            (76, 0x1000),
+            (80, 0x10_0000),
+            (84, 0x1000),
+            (92, 16),
+        ] {
+            pe[opt + at..opt + at + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        pe[opt + 40..opt + 42].copy_from_slice(&6u16.to_le_bytes());
+        pe[opt + 48..opt + 50].copy_from_slice(&6u16.to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+
+        let sections: [(&[u8], u32, u32, u32, u32); 3] = [
+            (b".text\0\0\0", TEXT_RVA, TEXT_RAW as u32, 0x1000, 0x6000_0020),
+            (b".data\0\0\0", DATA_RVA, DATA_RAW as u32, 0x2000, 0xc000_0040),
+            (b".rsrc\0\0\0", RSRC_RVA, RSRC_RAW as u32, 0x0600, 0x4000_0040),
+        ];
+        for (i, (name, rva, raw, sz, flags)) in sections.into_iter().enumerate() {
+            let at = opt + 0xe0 + i * 40;
+            pe[at..at + 8].copy_from_slice(name);
+            pe[at + 8..at + 12].copy_from_slice(&sz.to_le_bytes());
+            pe[at + 12..at + 16].copy_from_slice(&rva.to_le_bytes());
+            pe[at + 16..at + 20].copy_from_slice(&sz.to_le_bytes());
+            pe[at + 20..at + 24].copy_from_slice(&raw.to_le_bytes());
+            pe[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
+        }
+
+        let va_text = |off: usize| IMAGE_BASE + TEXT_RVA + off as u32;
+        let va_data = |off: usize| IMAGE_BASE + DATA_RVA + off as u32;
+        let emit_call = |pe: &mut [u8], from_off: usize, target_off: usize| {
+            let disp = (target_off as i32) - (from_off as i32 + 5);
+            pe[TEXT_RAW + from_off] = 0xe8;
+            pe[TEXT_RAW + from_off + 1..TEXT_RAW + from_off + 5]
+                .copy_from_slice(&disp.to_le_bytes());
+        };
+
+        // Helpers in .text
+        let stub_ret = 0x00;
+        let push_int = 0x10;
+        let pop_int = 0x20;
+        let pop_ptr = 0x30;
+        let impl_fn = 0x40;
+        for off in [stub_ret, push_int, pop_int, pop_ptr, impl_fn] {
+            pe[TEXT_RAW + off] = 0xc3;
+            pe[TEXT_RAW + off + 1] = 0xcc;
+        }
+
+        // BP handlers
+        let bp_00 = 0x60; // calls push_int
+        emit_call(&mut pe, bp_00, push_int);
+        pe[TEXT_RAW + bp_00 + 5] = 0xc3;
+        pe[TEXT_RAW + bp_00 + 6] = 0xcc;
+
+        let bp_04 = 0x80; // old 0x08000000 pointer tag
+        pe[TEXT_RAW + bp_04..TEXT_RAW + bp_04 + 7]
+            .copy_from_slice(&[0x0d, 0, 0, 0, 8, 0xc3, 0xcc]);
+
+        let bp_11 = 0xa0; // calls pop_int
+        emit_call(&mut pe, bp_11, pop_int);
+        pe[TEXT_RAW + bp_11 + 5] = 0xc3;
+        pe[TEXT_RAW + bp_11 + 6] = 0xcc;
+
+        // Table offsets inside .data (each table = 256*4 = 0x400 bytes)
+        let bp_tbl_off = 0x000usize;
+        let t80_off = 0x400usize;
+        let t81_off = 0x800usize;
+        let t90_off = 0xc00usize;
+        let t91_off = 0x1000usize;
+
+        // Dispatch stubs for groups 0x80, 0x81, 0x90, 0x91 referencing their tables
+        let mut cursor = 0xc0usize;
+        let mut group_stubs = [0usize; 4];
+        for (idx, tbl_off) in [t80_off, t81_off, t90_off, t91_off].into_iter().enumerate() {
+            group_stubs[idx] = cursor;
+            // mov eax, [eax*4 + table_va]; ret; int3
+            pe[TEXT_RAW + cursor..TEXT_RAW + cursor + 3].copy_from_slice(&[0x8b, 0x04, 0x85]);
+            pe[TEXT_RAW + cursor + 3..TEXT_RAW + cursor + 7]
+                .copy_from_slice(&va_data(tbl_off).to_le_bytes());
+            pe[TEXT_RAW + cursor + 7] = 0xc3;
+            pe[TEXT_RAW + cursor + 8] = 0xcc;
+            cursor += 0x10;
+        }
+
+        // Write BP table
+        let bp_required = [
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 16, 17, 20, 21, 22, 23, 0x69, 0x6c, 0x80, 0x81,
+            0x90, 0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xff,
+        ];
+        for id in bp_required {
+            let fn_off = match id {
+                0 => bp_00,
+                4 => bp_04,
+                0x11 => bp_11,
+                0x80 => group_stubs[0],
+                0x81 => group_stubs[1],
+                0x90 => group_stubs[2],
+                0x91 => group_stubs[3],
+                _ => stub_ret,
+            };
+            let p = DATA_RAW + bp_tbl_off + id * 4;
+            pe[p..p + 4].copy_from_slice(&va_text(fn_off).to_le_bytes());
+        }
+
+        let mut emit_handler = |pe: &mut [u8], pops: &[usize], pushes: bool| -> usize {
+            let start = cursor;
+            for &pop_fn in pops {
+                emit_call(pe, cursor, pop_fn);
+                cursor += 5;
+            }
+            emit_call(pe, cursor, impl_fn);
+            cursor += 5;
+            if pushes {
+                emit_call(pe, cursor, push_int);
+                cursor += 5;
+            }
+            pe[TEXT_RAW + cursor] = 0xc3;
+            pe[TEXT_RAW + cursor + 1] = 0xcc;
+            cursor = (cursor + 16) & !0xf;
+            start
+        };
+
+        let set_entry = |pe: &mut [u8], tbl_off: usize, id: usize, fn_off: usize| {
+            let p = DATA_RAW + tbl_off + id * 4;
+            pe[p..p + 4].copy_from_slice(&va_text(fn_off).to_le_bytes());
+        };
+
+        // Populate group 0x80 table (>=3 valid entries)
+        let h80_28 = emit_handler(&mut pe, &[pop_ptr], true);
+        let h80_3a = emit_handler(&mut pe, &[pop_int, pop_ptr], spec.s3a_pushes);
+        let h80_dc = emit_handler(&mut pe, &[pop_ptr, pop_int], spec.dc_pushes);
+        set_entry(&mut pe, t80_off, 0x28, h80_28);
+        set_entry(&mut pe, t80_off, 0x3a, h80_3a);
+        set_entry(&mut pe, t80_off, 0xdc, h80_dc);
+        match spec.ec_mode {
+            1 => {
+                let h_ec = emit_handler(&mut pe, &[], true);
+                let h_ed = emit_handler(&mut pe, &[pop_ptr], true);
+                let h_ee = emit_handler(&mut pe, &[], true);
+                let h_ef = emit_handler(&mut pe, &[pop_int], true);
+                set_entry(&mut pe, t80_off, 0xec, h_ec);
+                set_entry(&mut pe, t80_off, 0xed, h_ed);
+                set_entry(&mut pe, t80_off, 0xee, h_ee);
+                set_entry(&mut pe, t80_off, 0xef, h_ef);
+            }
+            2 => {
+                let h_ec = emit_handler(&mut pe, &[pop_ptr, pop_ptr], true);
+                let h_ed = emit_handler(&mut pe, &[pop_int], true);
+                let h_ee = emit_handler(&mut pe, &[pop_int, pop_int, pop_int, pop_int, pop_int, pop_ptr], true);
+                set_entry(&mut pe, t80_off, 0xec, h_ec);
+                set_entry(&mut pe, t80_off, 0xed, h_ed);
+                set_entry(&mut pe, t80_off, 0xee, h_ee);
+            }
+            _ => {}
+        }
+
+        // Populate group 0x81 table
+        set_entry(&mut pe, t81_off, 0x28, stub_ret);
+        set_entry(&mut pe, t81_off, 0x2a, stub_ret);
+        set_entry(&mut pe, t81_off, 0x30, stub_ret);
+        let h81_29 = if spec.s81_29_pops == 1 {
+            emit_handler(&mut pe, &[pop_int], true)
+        } else {
+            emit_handler(&mut pe, &[pop_int, pop_ptr], true)
+        };
+        set_entry(&mut pe, t81_off, 0x29, h81_29);
+        if spec.s81_80 {
+            set_entry(&mut pe, t81_off, 0x80, stub_ret);
+        }
+        if spec.s81_8c {
+            for id in 0x8c..=0x8f {
+                set_entry(&mut pe, t81_off, id, stub_ret);
+            }
+        }
+
+        // Populate group 0x90 table
+        set_entry(&mut pe, t90_off, 0x00, stub_ret);
+        set_entry(&mut pe, t90_off, 0x01, stub_ret);
+        set_entry(&mut pe, t90_off, 0x02, stub_ret);
+        if spec.s90_cd_pops > 0 {
+            let pops = vec![pop_int; spec.s90_cd_pops];
+            let h90_cd = emit_handler(&mut pe, &pops, false);
+            set_entry(&mut pe, t90_off, 0xcd, h90_cd);
+        }
+
+        // Populate group 0x91 table
+        set_entry(&mut pe, t91_off, 0x03, stub_ret);
+        set_entry(&mut pe, t91_off, 0x06, stub_ret);
+        set_entry(&mut pe, t91_off, 0x0b, stub_ret);
+        if spec.s91_mf {
+            for id in 0xf8..=0xfb {
+                set_entry(&mut pe, t91_off, id, stub_ret);
+            }
+        }
+
+        // Build minimal RT_VERSION resource with InternalName = "Ethornell"
+        let mut fixed = vec![0u8; 52];
+        fixed[0..4].copy_from_slice(&0xfeef_04bdu32.to_le_bytes());
+        fixed[4..8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        fixed[24..28].copy_from_slice(&0x3fu32.to_le_bytes());
+        fixed[32..36].copy_from_slice(&0x0004_0004u32.to_le_bytes());
+        fixed[36..40].copy_from_slice(&1u32.to_le_bytes());
+        let strings = version_block(
+            "StringFileInfo",
+            1,
+            &[],
+            &[version_block(
+                "040904B0",
+                1,
+                &[],
+                &[version_block("InternalName", 1, &wide("Ethornell"), &[])],
+            )],
+        );
+        let vars = version_block(
+            "VarFileInfo",
+            1,
+            &[],
+            &[version_block("Translation", 0, &[9, 4, 0xb0, 4], &[])],
+        );
+        let ver_res = version_block("VS_VERSION_INFO", 0, &fixed, &[strings, vars]);
+
+        for (off, id, tgt) in [
+            (0usize, 16u32, 0x8000_0018u32),
+            (24, 1, 0x8000_0030),
+            (48, 0x409, 80),
+        ] {
+            pe[RSRC_RAW + off + 14..RSRC_RAW + off + 16].copy_from_slice(&1u16.to_le_bytes());
+            pe[RSRC_RAW + off + 16..RSRC_RAW + off + 20].copy_from_slice(&id.to_le_bytes());
+            pe[RSRC_RAW + off + 20..RSRC_RAW + off + 24].copy_from_slice(&tgt.to_le_bytes());
+        }
+        pe[RSRC_RAW + 80..RSRC_RAW + 84].copy_from_slice(&(RSRC_RVA + 96).to_le_bytes());
+        pe[RSRC_RAW + 84..RSRC_RAW + 88].copy_from_slice(&(ver_res.len() as u32).to_le_bytes());
+        pe[RSRC_RAW + 88..RSRC_RAW + 92].copy_from_slice(&1200u32.to_le_bytes());
+        pe[RSRC_RAW + 96..RSRC_RAW + 96 + ver_res.len()].copy_from_slice(&ver_res);
+        pe[opt + 112..opt + 116].copy_from_slice(&RSRC_RVA.to_le_bytes());
+        pe[opt + 116..opt + 120].copy_from_slice(&((96 + ver_res.len()) as u32).to_le_bytes());
+        pe
+    }
+
+    #[test]
+    fn detects_legacy_vs_modern_sys80_ec_void_dc_single_arg_81_29_two_arg_90_cd_and_mf_movies() {
+        // 1.546.7-shaped PE: legacy 80:EC..EF, void 80:DC, 1-arg 81:29, returning 80:3A.
+        let pe_legacy = build_synthetic_pe32(SyntheticPeSpec {
+            dc_pushes: false,
+            s3a_pushes: true,
+            ec_mode: 1,
+            s81_29_pops: 1,
+            s81_80: false,
+            s81_8c: false,
+            s90_cd_pops: 0,
+            s91_mf: false,
+        });
+        let caps = inspect(&pe_legacy).unwrap().expect("synthetic 1.546 PE");
+        assert!(!caps.abi_extensions.sys80_ec);
+        assert!(caps.abi_extensions.sys80_ec_legacy);
+        assert!(caps.abi_extensions.sys80_dc_void);
+        assert!(!caps.abi_extensions.sys80_3a_void);
+        assert!(caps.abi_extensions.sys81_29_single_arg);
+        assert!(!caps.abi_extensions.sys81_80);
+        assert!(!caps.abi_extensions.graph90_cd_two_arg);
+        assert!(!caps.abi_extensions.graph91_mf_movie);
+
+        // 1.614.1-shaped PE: no 80:EC..EF, value-returning 80:DC, 2-arg 81:29, 2-arg 90:CD.
+        let pe_1614 = build_synthetic_pe32(SyntheticPeSpec {
+            dc_pushes: true,
+            s3a_pushes: true,
+            ec_mode: 0,
+            s81_29_pops: 2,
+            s81_80: false,
+            s81_8c: false,
+            s90_cd_pops: 2,
+            s91_mf: false,
+        });
+        let caps = inspect(&pe_1614).unwrap().expect("synthetic 1.614 PE");
+        assert!(!caps.abi_extensions.sys80_ec);
+        assert!(!caps.abi_extensions.sys80_ec_legacy);
+        assert!(!caps.abi_extensions.sys80_dc_void);
+        assert!(!caps.abi_extensions.sys81_29_single_arg);
+        assert!(caps.abi_extensions.graph90_cd_two_arg);
+
+        // 1.660+/1.667-shaped PE: modern 80:EC..EE (no EF), 81:80, 81:8C..8F, 8-arg 90:CD, 91:F8..FB.
+        let pe_1660 = build_synthetic_pe32(SyntheticPeSpec {
+            dc_pushes: true,
+            s3a_pushes: true,
+            ec_mode: 2,
+            s81_29_pops: 2,
+            s81_80: true,
+            s81_8c: true,
+            s90_cd_pops: 8,
+            s91_mf: true,
+        });
+        let caps = inspect(&pe_1660).unwrap().expect("synthetic 1.660 PE");
+        assert!(caps.abi_extensions.sys80_ec);
+        assert!(!caps.abi_extensions.sys80_ec_legacy);
+        assert!(!caps.abi_extensions.sys80_dc_void);
+        assert!(!caps.abi_extensions.sys81_29_single_arg);
+        assert!(caps.abi_extensions.sys81_80);
+        assert!(caps.abi_extensions.sys81_8c);
+        assert!(!caps.abi_extensions.graph90_cd_two_arg);
+        assert!(caps.abi_extensions.graph91_mf_movie);
     }
 }

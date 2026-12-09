@@ -52,30 +52,54 @@ impl NativeAbiProfile {
     }
 }
 
-/// Per-executable ABI extensions observed directly in the PE dispatch tables
-/// of BGI 1.656–1.667 builds that retain the legacy 32-bit pointer tag layout.
+/// Per-executable ABI extensions and cross-generation overrides observed
+/// directly in the PE dispatch tables of 32-bit BGI builds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeAbiExtensions {
     /// BP 0x6C pushes consumed byte width before (code, double, delimiter).
     pub bp6c_pushes_width: bool,
     /// BP 0x69 compares strings after auto-decoding CP932/UTF-8 to Unicode.
     pub bp69_wide_compare: bool,
-    /// Group 80:EC..EE native extension loader/dispatch registered in the executable.
+    /// Group 80:03 frame-history query registered in the executable (1.636+).
+    pub sys80_03: bool,
+    /// Early Group 80:3A GetSpecialFolder returns 0 stack outputs instead of 1.
+    pub sys80_3a_void: bool,
+    /// Legacy Group 80:DC InternStringInNamespace returns 0 stack outputs instead of 1 (<=1.588.3).
+    pub sys80_dc_void: bool,
+    /// Group 80:EC..EE modern DLL extension loader/dispatch registered in the executable (1.636+).
     pub sys80_ec: bool,
+    /// Group 80:EC..EF legacy comap.dat / machine-fingerprint slots registered in the executable (<=1.588.3).
+    pub sys80_ec_legacy: bool,
     /// Group 81 UI language query/setter slots registered in the executable.
     pub sys81_01: bool,
     pub sys81_02: bool,
     pub sys81_03: bool,
+    /// Legacy Group 81:29 CloseResourceStream pops only 1 argument (handle) instead of 2 (1.546.7).
+    pub sys81_29_single_arg: bool,
     /// Group 81:34 ExamineHealthOfFile registered in the executable.
     pub sys81_34: bool,
+    /// Group 81:80 restore_gdb_buffers registered in the executable (1.636+).
+    pub sys81_80: bool,
+    /// Group 81:8C..8F slots registered in the executable (1.667.3+ / ModernFused).
+    pub sys81_8c: bool,
+    /// Group 81:B8 search_native_records registered in the executable (1.636+).
+    pub sys81_b8: bool,
+    /// Legacy Group 90:CD ApplyToneCurveEffect pops 2 arguments (bitmap, lut_id) instead of 8 (1.614.1).
+    pub graph90_cd_two_arg: bool,
     /// Group 91:04 DCProcRegisterBmp registered in the executable.
     pub graph91_04: bool,
+    /// Group 91:0A SetRasterOption registered in the executable (1.636+).
+    pub graph91_0a: bool,
+    /// Group 91:F8..FB Media Foundation movie playback slots registered in the executable (1.658.5+).
+    pub graph91_mf_movie: bool,
     /// Group 92:0E register_named_font_transform registered in the executable.
     pub graph92_0e: bool,
     /// Group 92:94 text_line_height_record registered in the executable.
     pub graph92_94: bool,
     /// Group 92:95 window_last_text_extent registered in the executable.
     pub graph92_95: bool,
+    /// Group B0:2A registered in the executable (1.636+).
+    pub user_b0_2a: bool,
     /// Group B0:C8 font alias update registered in the executable.
     pub user_b0_c8: bool,
 }
@@ -91,17 +115,34 @@ pub fn lookup_profile_with_extensions(
     id: u16,
 ) -> Option<NativeCallAbi> {
     let extra = match (group, id) {
+        (0x80, 0x03) if ext.sys80_03 => Some((2, 1, false)),
+        (0x80, 0x3a) if ext.sys80_3a_void => Some((2, 0, false)),
+        (0x80, 0xdc) if ext.sys80_dc_void => Some((2, 0, false)),
+        (0x80, 0xec) if ext.sys80_ec_legacy => Some((0, 1, false)),
+        (0x80, 0xed) if ext.sys80_ec_legacy => Some((1, 1, false)),
+        (0x80, 0xee) if ext.sys80_ec_legacy => Some((0, 1, false)),
+        (0x80, 0xef) if ext.sys80_ec_legacy => Some((1, 1, false)),
         (0x80, 0xec) if ext.sys80_ec => Some((2, 1, false)),
         (0x80, 0xed) if ext.sys80_ec => Some((1, 1, false)),
         (0x80, 0xee) if ext.sys80_ec => Some((6, 1, false)),
         (0x81, 0x01) if ext.sys81_01 => Some((0, 1, false)),
         (0x81, 0x02) if ext.sys81_02 => Some((1, 1, false)),
         (0x81, 0x03) if ext.sys81_03 => Some((0, 1, false)),
+        (0x81, 0x29) if ext.sys81_29_single_arg => Some((1, 1, false)),
         (0x81, 0x34) if ext.sys81_34 => Some((2, 1, true)),
+        (0x81, 0x80) if ext.sys81_80 => Some((5, 1, false)),
+        (0x81, 0x8c..=0x8f) if ext.sys81_8c => Some((2, 1, false)),
+        (0x81, 0xb8) if ext.sys81_b8 => Some((6, 1, false)),
+        (0x90, 0xcd) if ext.graph90_cd_two_arg => Some((2, 0, false)),
         (0x91, 0x04) if ext.graph91_04 => Some((6, 0, true)),
+        (0x91, 0x0a) if ext.graph91_0a => Some((2, 1, false)),
+        (0x91, 0xf8) if ext.graph91_mf_movie => Some((3, 0, true)),
+        (0x91, 0xf9) | (0x91, 0xfa) if ext.graph91_mf_movie => Some((0, 1, false)),
+        (0x91, 0xfb) if ext.graph91_mf_movie => Some((1, 1, false)),
         (0x92, 0x0e) if ext.graph92_0e => Some((3, 0, false)),
         (0x92, 0x94) if ext.graph92_94 => Some((2, 1, false)),
         (0x92, 0x95) if ext.graph92_95 => Some((1, 1, false)),
+        (0xb0, 0x2a) if ext.user_b0_2a => Some((1, 1, false)),
         (0xb0, 0xc8) if ext.user_b0_c8 => Some((2, 0, false)),
         _ => None,
     };
@@ -646,5 +687,150 @@ mod tests {
         assert_eq!(abi.argc, 1);
         assert_eq!(abi.stack_outputs, 0);
         assert!(!abi.installs_procedure);
+    }
+
+    #[test]
+    fn cross_generation_extensions_override_and_separate_legacy_vs_modern_abis() {
+        let legacy = NativeAbiExtensions {
+            sys80_3a_void: true,
+            sys80_dc_void: true,
+            sys80_ec_legacy: true,
+            sys81_29_single_arg: true,
+            graph90_cd_two_arg: true,
+            ..NativeAbiExtensions::default()
+        };
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x80, 0x3a)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((2, 0))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x80, 0xdc)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((2, 0))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x80, 0xec)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((0, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x80, 0xed)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((1, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x80, 0xee)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((0, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x80, 0xef)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((1, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x81, 0x29)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((1, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(NativeAbiProfile::Tayutama, legacy, 0x90, 0xcd)
+                .map(|a| (a.argc, a.stack_outputs)),
+            Some((2, 0))
+        );
+
+        let modern_legacy_tags = NativeAbiExtensions {
+            sys80_03: true,
+            sys80_ec: true,
+            sys81_80: true,
+            sys81_8c: true,
+            sys81_b8: true,
+            graph91_0a: true,
+            graph91_mf_movie: true,
+            user_b0_2a: true,
+            ..NativeAbiExtensions::default()
+        };
+        assert_eq!(
+            lookup_profile_with_extensions(
+                NativeAbiProfile::Tayutama,
+                modern_legacy_tags,
+                0x80,
+                0xee
+            )
+            .map(|a| (a.argc, a.stack_outputs)),
+            Some((6, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(
+                NativeAbiProfile::Tayutama,
+                modern_legacy_tags,
+                0x80,
+                0xef
+            ),
+            None
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(
+                NativeAbiProfile::Tayutama,
+                modern_legacy_tags,
+                0x81,
+                0x80
+            )
+            .map(|a| (a.argc, a.stack_outputs)),
+            Some((5, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(
+                NativeAbiProfile::Anipani,
+                modern_legacy_tags,
+                0x91,
+                0xf8
+            )
+            .map(|a| (a.argc, a.stack_outputs, a.installs_procedure)),
+            Some((3, 0, true))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(
+                NativeAbiProfile::Anipani,
+                modern_legacy_tags,
+                0x91,
+                0xf9
+            )
+            .map(|a| (a.argc, a.stack_outputs)),
+            Some((0, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(
+                NativeAbiProfile::Anipani,
+                modern_legacy_tags,
+                0x91,
+                0xfa
+            )
+            .map(|a| (a.argc, a.stack_outputs)),
+            Some((0, 1))
+        );
+        assert_eq!(
+            lookup_profile_with_extensions(
+                NativeAbiProfile::Anipani,
+                modern_legacy_tags,
+                0x91,
+                0xfb
+            )
+            .map(|a| (a.argc, a.stack_outputs)),
+            Some((1, 1))
+        );
+        for id in 0x8c..=0x8f {
+            assert_eq!(
+                lookup_profile_with_extensions(
+                    NativeAbiProfile::Anipani,
+                    modern_legacy_tags,
+                    0x81,
+                    id
+                )
+                .map(|a| (a.argc, a.stack_outputs)),
+                Some((2, 1))
+            );
+        }
     }
 }
