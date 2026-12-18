@@ -18148,6 +18148,103 @@ mod input_tests {
     }
 
     #[test]
+    fn graph92_9c_applies_ruby_headroom_margin_and_renders_ruby_records() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        // Graph91:98(layout_advance=0, scale_denom=1, char_spacing=-1, font_percent=43, boundary_offset=16, mode_flag=1)
+        call_graph(
+            &mut api,
+            0x91,
+            0x98,
+            &mut vec![
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(-1),
+                Value::Int(43),
+                Value::Int(16),
+                Value::Int(1),
+            ],
+        )
+        .unwrap();
+
+        let bmp_ruby = 40;
+        let bmp_plain = 41;
+        api.recreate_native_bitmap(bmp_ruby, 320, 64, 2);
+        api.recreate_native_bitmap(bmp_plain, 320, 64, 2);
+
+        let mut render_args = |bitmap: i32, ruby_enabled: i32, ruby_text: &str| {
+            vec![
+                Value::Int(bitmap),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Str("奥兹说".into()),
+                Value::Int(0x00FF_FFFF),
+                Value::Int(ruby_enabled),
+                Value::Str(ruby_text.into()),
+                Value::Int(0x0000_FF00),
+                Value::Int(0),
+                Value::Int(26),
+                Value::Int(100),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(70),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+            ]
+        };
+
+        call_graph(
+            &mut api,
+            0x92,
+            0x9c,
+            &mut render_args(bmp_ruby, 1, "奥兹\\OZ"),
+        )
+        .unwrap();
+        call_graph(&mut api, 0x92, 0x9c, &mut render_args(bmp_plain, 0, "")).unwrap();
+
+        let ruby_img = &api.graph_images[&format!("runtime:bitmap:{bmp_ruby}")];
+        let plain_img = &api.graph_images[&format!("runtime:bitmap:{bmp_plain}")];
+
+        let min_white_xy = |img: &DecodedImage| -> (u32, u32) {
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let at = ((y * img.width + x) * 4) as usize;
+                    let p = &img.rgba[at..at + 4];
+                    if p[3] > 16 && p[0] > 200 && p[2] > 200 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                    }
+                }
+            }
+            (min_x, min_y)
+        };
+        let (rx, ry) = min_white_xy(ruby_img);
+        let (px, py) = min_white_xy(plain_img);
+        // Ruby mode must offset base text by boundary_offset (16px) in X and
+        // ruby_height (26 * 43 / 100 = 11px) in Y.
+        assert_eq!(rx.saturating_sub(px), 16, "rx={rx} px={px}");
+        assert_eq!(ry.saturating_sub(py), 11, "ry={ry} py={py}");
+
+        // Green ruby text ("OZ") must be rendered inside the top 0..11 headroom band.
+        let has_green_ruby = (0..11u32).any(|y| {
+            (16..80u32).any(|x| {
+                let at = ((y * ruby_img.width + x) * 4) as usize;
+                let p = &ruby_img.rgba[at..at + 4];
+                p[3] > 16 && p[1] > 200 && p[0] < 32 && p[2] < 32
+            })
+        });
+        assert!(has_green_ruby, "expected green ruby pixels in 0..11 headroom band");
+    }
+
+    #[test]
     fn a_window_in_a_reused_slot_starts_without_the_old_composite() {
         // Wonderful Everyday's yesnownd._bp creates a Window per question,
         // composites the question image into it (Graph92:89) and releases
@@ -30747,6 +30844,14 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     (packed_color & 0xff) as f32 / 255.0,
                     1.0,
                 ];
+                let ruby_enabled = int(15) != 0;
+                let packed_ruby_color = int(13);
+                let ruby_color = [
+                    ((packed_ruby_color >> 16) & 0xff) as f32 / 255.0,
+                    ((packed_ruby_color >> 8) & 0xff) as f32 / 255.0,
+                    (packed_ruby_color & 0xff) as f32 / 255.0,
+                    1.0,
+                ];
                 let pitch_percent = int(6);
                 let kinsoku = int(7) != 0;
                 self.system92_text_fragment_records.clear();
@@ -30762,6 +30867,9 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                             pitch_percent,
                             kinsoku,
                             color,
+                            ruby_enabled,
+                            auxiliary_text.as_deref(),
+                            ruby_color,
                             shadow,
                             font,
                             text_encoding,

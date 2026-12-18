@@ -378,23 +378,46 @@ impl RuntimeTraceApi {
         pitch_percent: i32,
         kinsoku: bool,
         color: [f32; 4],
+        ruby_enabled: bool,
+        ruby_records: Option<&str>,
+        ruby_color: [f32; 4],
         shadow: Option<crate::snapshot::TextShadow>,
         font: i32,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) -> Option<(i32, (i32, i32))> {
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
+        let mut local_ruby_registry = crate::ruby_registry::RubyRegistry::default();
+        if ruby_enabled {
+            if let Some(records) = ruby_records.filter(|records| !records.is_empty()) {
+                local_ruby_registry.register_records(records);
+            }
+        }
         let parsed = crate::text_anim::parse_message_markup_for_encoding(
             raw_text,
-            &mut self.graph_defaults.ruby_registry,
+            if ruby_enabled {
+                &mut local_ruby_registry
+            } else {
+                &mut self.graph_defaults.ruby_registry
+            },
             link_color,
             self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused,
             encoding,
         );
         let mut image = self.graph_bitmap_image(bitmap)?;
+        let (ruby_height, ruby_margin) = if ruby_enabled {
+            // sub_42DA20 / sub_42C030: ruby headroom is max(size * font_percent / 100, 4)
+            // and boundary_offset reserves horizontal margin for ruby overhang.
+            let height = ((size as i32) * self.graph_defaults.text_layout.font_percent / 100)
+                .max(4) as f32;
+            let margin = self.graph_defaults.text_layout.boundary_offset.max(0) as f32;
+            (height, margin)
+        } else {
+            (0.0, 0.0)
+        };
         let params = crate::text_layout::LayoutParams {
             x: x as f32,
-            y: y as f32,
+            y: y as f32 + ruby_height,
             size,
             bitmap_width: image.width as f32,
             spacing: self.graph_defaults.text_layout.character_spacing as f32,
@@ -403,6 +426,8 @@ impl RuntimeTraceApi {
             kinsoku_margin: self.graph_config.text_kinsoku_margin(size as i32) as f32,
             hanging_ignores_margin: self.graph_config.text_hanging_ignores_margin(),
             indent_brackets: self.graph_defaults.text_layout.mode_flag != 0,
+            left_margin: ruby_margin,
+            right_margin: ruby_margin,
         };
         let transform = self.named_font_transform_for_id(font);
         let advance = transform.map_or(0.0, |t| t.advance_adjustment(size));
@@ -442,6 +467,66 @@ impl RuntimeTraceApi {
             transform,
             &|index| {let style=style_of(index);(size_of(index),width_of(index)/100.,style.bold,style.italic)},
         );
+        // sub_42DA80 / sub_42DBB0: when ruby is enabled, render each ruby run
+        // centered above its base glyphs in the reserved ruby headroom band.
+        if ruby_enabled && !parsed.ruby_spans.is_empty() {
+            let ruby_size = ruby_height.max(4.0);
+            let ruby_cell = (ruby_size * horizontal_scale / 100.0).max(1.0);
+            let ruby_shadow = shadow.map(|s| crate::snapshot::TextShadow {
+                mode: s.mode,
+                dx: ((s.dx as f32) * (ruby_size / size.max(1.0))).round().max(1.0) as i32,
+                dy: ((s.dy as f32) * (ruby_size / size.max(1.0))).round().max(1.0) as i32,
+                rgb: s.rgb,
+                concentration: s.concentration,
+            });
+            let mut ruby_glyphs = Vec::new();
+            for span in &parsed.ruby_spans {
+                let reading_chars: Vec<char> = span.reading.chars().collect();
+                if reading_chars.is_empty() {
+                    continue;
+                }
+                let base_glyphs: Vec<&crate::text_layout::PlacedGlyph> = layout
+                    .glyphs
+                    .iter()
+                    .filter(|g| g.index >= span.start_char && g.index < span.end_char)
+                    .collect();
+                let (Some(first), Some(last)) = (base_glyphs.first(), base_glyphs.last()) else {
+                    continue;
+                };
+                let last_advance = crate::snapshot::glyph_advance(
+                    last.ch,
+                    size_of(last.index),
+                    width_of(last.index),
+                );
+                let run_width = (last.x + last_advance - first.x).max(ruby_cell);
+                let count = reading_chars.len();
+                let step = (run_width / count as f32).max(ruby_cell);
+                let start_x = first.x
+                    + (run_width - step * (count.saturating_sub(1)) as f32 - ruby_cell) * 0.5;
+                let ruby_y = (first.y - ruby_size).max(0.0);
+                for (idx, ch) in reading_chars.into_iter().enumerate() {
+                    ruby_glyphs.push(crate::text_layout::PlacedGlyph {
+                        ch,
+                        index: idx,
+                        x: start_x + idx as f32 * step,
+                        y: ruby_y,
+                    });
+                }
+            }
+            if !ruby_glyphs.is_empty() {
+                crate::snapshot::rasterize_styled_glyph_records(
+                    &mut image,
+                    format,
+                    &ruby_glyphs,
+                    ruby_size,
+                    ruby_color,
+                    &|_| None,
+                    ruby_shadow,
+                    transform,
+                    &|_| (ruby_size, horizontal_scale / 100.0, false, false),
+                );
+            }
+        }
         // `<l>` fragments feed Graph92:9E with the position the layout gave
         // the first glyph of each link.
         self.system92_text_fragment_records = parsed
@@ -530,6 +615,8 @@ impl RuntimeTraceApi {
         // Both 91:9C and 91:9D return the wrapped line count (used directly by
         // backlog scripts such as logwnd._bp: `lines * line_pitch`), matching
         // Graph92:9C (GraphRenderTextBitmap).
+        let ruby_enabled = at(9) != 0;
+        let ruby_records = args.get(8 + shift).and_then(value_to_text_string);
         let lines = match text.as_deref().filter(|text| !text.is_empty()) {
             Some(text) => self
                 .draw_wrapped_bitmap_text(
@@ -541,6 +628,9 @@ impl RuntimeTraceApi {
                     horizontal_scale as f32,
                     at(1),
                     at(2) != 0,
+                    color,
+                    ruby_enabled,
+                    ruby_records.as_deref(),
                     color,
                     None,
                     font,

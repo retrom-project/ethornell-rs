@@ -47,6 +47,10 @@ pub(crate) struct LayoutParams {
     pub(crate) hanging_ignores_margin: bool,
     /// Global `dword_565CF0`: gates only the first-glyph bracket indent.
     pub(crate) indent_brackets: bool,
+    /// Horizontal left/right margins applied when ruby layout is active
+    /// (`boundary_offset` from `Graph91:98`).
+    pub(crate) left_margin: f32,
+    pub(crate) right_margin: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +94,7 @@ pub(crate) fn layout_text_variable(
     let chars = text.chars().collect::<Vec<_>>();
     let pitch = line_pitch(params.size, params.pitch_percent);
     let step = |index:usize,ch: char| advance_of(index,ch) + params.spacing;
-    let right = params.bitmap_width;
+    let right = (params.bitmap_width - params.right_margin).max(params.left_margin);
 
     let indent = if params.kinsoku
         && params.indent_brackets
@@ -100,10 +104,14 @@ pub(crate) fn layout_text_variable(
     } else {
         0.0
     };
-    let line_start = indent;
+    let line_start = params.left_margin + indent;
 
     let mut glyphs = Vec::with_capacity(chars.len());
-    let mut x = params.x;
+    let mut x = if params.x == 0.0 {
+        params.left_margin
+    } else {
+        params.x
+    };
     let mut y = params.y;
     let mut lines = 1;
     let mut at_line_start = true;
@@ -197,6 +205,8 @@ mod tests {
             kinsoku_margin: 10.0,
             hanging_ignores_margin: true,
             indent_brackets: false,
+            left_margin: 0.0,
+            right_margin: 0.0,
         }
     }
 
@@ -350,5 +360,17 @@ mod tests {
             rows(&layout_text("あいうえおか", &p, &full)),
             ["あいうえお", "か"]
         );
+    }
+
+    #[test]
+    fn ruby_margins_offset_initial_x_and_wrap_bounds() {
+        let mut p = params(82.0, false);
+        p.left_margin = 16.0;
+        p.right_margin = 16.0;
+        // Usable width is 82 - 16 - 16 = 50 -> 5 glyphs per line starting at x=16.
+        let layout = layout_text("あいうえおか", &p, &full);
+        assert_eq!(rows(&layout), vec!["あいうえお", "か"]);
+        assert_eq!(layout.glyphs[0].x, 16.0);
+        assert_eq!(layout.glyphs[5].x, 16.0);
     }
 }
