@@ -155,6 +155,8 @@ pub enum RenderCommand {
         /// font height plus its Graph91:89 spacing; `None` for the font's own
         /// line height.
         line_height: Option<f32>,
+        /// Extra horizontal advance per glyph (`Graph91:98` character spacing).
+        character_spacing: f32,
         styles: Vec<TextStyleSpan>,
         glow: Option<TextGlow>,
         clip: Option<[f32; 4]>,
@@ -358,7 +360,9 @@ pub(crate) fn rasterize_text(
     color: [f32; 4],
     styles: &[TextStyleSpan],
 ) -> DecodedImage {
-    rasterize_text_with_cache(font, fallback, text, px_height, line_pitch, color, styles, None)
+    rasterize_text_with_cache(
+        font, fallback, text, px_height, line_pitch, 0.0, color, styles, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -368,6 +372,7 @@ pub(crate) fn rasterize_text_with_cache(
     text: &str,
     px_height: f32,
     line_pitch: Option<f32>,
+    character_spacing: f32,
     color: [f32; 4],
     styles: &[TextStyleSpan],
     mut glyph_cache: Option<&mut GlyphBitmapCache>,
@@ -382,7 +387,7 @@ pub(crate) fn rasterize_text_with_cache(
         .unwrap_or(line_height as f32);
     let widths: Vec<u32> = lines
         .iter()
-        .map(|line| measure_line(font, fallback, line, px_height))
+        .map(|line| measure_line(font, fallback, line, px_height, character_spacing))
         .collect();
     let style_overhang = styles
         .iter()
@@ -438,7 +443,7 @@ pub(crate) fn rasterize_text_with_cache(
             let qx = (cursor_x * 4.0).round() as i32;
             let origin_x = qx.div_euclid(4);
             let sub_x = qx.rem_euclid(4) as u8;
-            let advance = resolved.advance(px_height);
+            let advance = (resolved.advance(px_height) + character_spacing).max(0.0);
             if let Some(cache) = glyph_cache.as_deref_mut() {
                 let cached =
                     cache.get_or_rasterize(&resolved.font, resolved.id, scale, sub_x, sub_y);
@@ -648,12 +653,21 @@ fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyl
         .find(|style| style.start_char <= char_index && char_index < style.end_char)
 }
 
-fn measure_line(font: &FontArc, fallback: &FontFallback, text: &str, px_height: f32) -> u32 {
-    text.chars()
-        .map(|ch| fallback.resolve(font, ch).advance(px_height))
-        .sum::<f32>()
-        .ceil()
-        .max(1.0) as u32
+fn measure_line(
+    font: &FontArc,
+    fallback: &FontFallback,
+    text: &str,
+    px_height: f32,
+    character_spacing: f32,
+) -> u32 {
+    let mut cursor = 0.0f32;
+    let mut max_right = 0.0f32;
+    for ch in text.chars() {
+        let adv = fallback.resolve(font, ch).advance(px_height);
+        max_right = max_right.max(cursor + adv);
+        cursor += (adv + character_spacing).max(0.0);
+    }
+    max_right.max(cursor).ceil().max(1.0) as u32
 }
 
 #[cfg(test)]

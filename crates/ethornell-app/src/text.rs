@@ -113,6 +113,7 @@ pub(crate) struct RuntimeTextNode {
 pub(crate) struct RuntimeFormattedTextLayout {
     pub(crate) body_y_offset: f32,
     pub(crate) line_height: f32,
+    pub(crate) character_spacing: f32,
     ruby_height: f32,
     ruby_x_offset: f32,
     ruby_y_offset: f32,
@@ -124,6 +125,7 @@ impl RuntimeFormattedTextLayout {
         Self {
             body_y_offset: 0.0,
             line_height: node.line_height.max(node.size).max(1.0),
+            character_spacing: 0.0,
             ruby_height: 0.0,
             ruby_x_offset: 0.0,
             ruby_y_offset: 0.0,
@@ -141,6 +143,7 @@ pub(crate) struct TextState {
     pub(crate) font_size: f32,
     pub(crate) color: [f32; 4],
     pub(crate) line_height: f32,
+    pub(crate) character_spacing: f32,
 }
 
 impl Default for TextState {
@@ -153,6 +156,7 @@ impl Default for TextState {
             font_size: 26.0,
             color: [1.0, 1.0, 1.0, 1.0],
             line_height: 32.0,
+            character_spacing: 0.0,
         }
     }
 }
@@ -1245,6 +1249,7 @@ impl RuntimeTraceApi {
             // sub_42C4C0: height + height * spacing / 100 in integers.
             state.line_height =
                 crate::text_layout::line_pitch(state.font_size, surface.line_spacing_percent);
+            state.character_spacing = self.graph_defaults.text_layout.character_spacing as f32;
         }
         if let Some(style) = target_surface
             .and_then(|id| self.surface_text_states.get(&id))
@@ -1417,7 +1422,11 @@ impl RuntimeTraceApi {
             .map(|line| {
                 let width: f32 = line
                     .chars()
-                    .map(|ch| crate::snapshot::glyph_advance(ch, state.font_size, 100.0))
+                    .map(|ch| {
+                        (crate::snapshot::glyph_advance(ch, state.font_size, 100.0)
+                            + state.character_spacing)
+                            .max(0.0)
+                    })
                     .sum();
                 let right = state.x as i32 + width.round() as i32 - 1;
                 let reserve = if cursor.alignment_reserve_cell && right < surface.valid_right {
@@ -1821,6 +1830,7 @@ impl RuntimeTraceApi {
         RuntimeFormattedTextLayout {
             body_y_offset: ruby_height - if apply_y_offset { ruby_y_offset } else { 0.0 },
             line_height: node.line_height.max(node.size).max(1.0),
+            character_spacing: self.graph_defaults.text_layout.character_spacing as f32,
             ruby_height,
             ruby_x_offset,
             ruby_y_offset,
@@ -1992,7 +2002,10 @@ impl RuntimeTraceApi {
         let last = lines.last().copied().unwrap_or_default();
         let advance = last
             .chars()
-            .map(|ch| crate::snapshot::glyph_advance(ch, node.size, 100.0))
+            .map(|ch| {
+                (crate::snapshot::glyph_advance(ch, node.size, 100.0) + layout.character_spacing)
+                    .max(0.0)
+            })
             .sum::<f32>();
         let aligned_x = node.target_surface.and_then(|w| self.message_pages.get(&w))
             .and_then(|page| page.line_offsets.get(lines.len() - 1)).copied().unwrap_or_default();
@@ -2826,7 +2839,9 @@ fn message_end_cursor(text: &str, state: &TextState) -> (i32, i32) {
     let size = state.font_size.max(1.0);
     let advance: f32 = last_line
         .chars()
-        .map(|ch| crate::snapshot::glyph_advance(ch, size, 100.0))
+        .map(|ch| {
+            (crate::snapshot::glyph_advance(ch, size, 100.0) + state.character_spacing).max(0.0)
+        })
         .sum();
     (
         (state.x + advance).round() as i32,
@@ -2885,7 +2900,9 @@ fn wrap_text_to_state_with_map(
 ) -> (String, Vec<usize>) {
     let size = state.font_size.max(1.0);
     let bound = state.width.max(120.0);
-    let advance = |ch: char| crate::snapshot::glyph_advance(ch, size, 100.0);
+    let advance = |ch: char| {
+        (crate::snapshot::glyph_advance(ch, size, 100.0) + state.character_spacing).max(0.0)
+    };
     let max_lines = ((state.height.max(state.line_height) / state.line_height.max(1.0)).floor()
         as usize)
         .max(1);
@@ -3033,28 +3050,28 @@ pub(crate) fn ruby_draw_runs(
             if span.start_char >= span.end_char || span.end_char > chars.len() {
                 return None;
             }
-            let mut x_units = 0.0f32;
+            let mut x_advance = 0.0f32;
             let mut line = 0usize;
             for ch in &chars[..span.start_char] {
                 if *ch == '\n' {
-                    x_units = 0.0;
+                    x_advance = 0.0;
                     line += 1;
                 } else {
-                    x_units += wrap_char_units(*ch);
+                    x_advance +=
+                        (wrap_char_units(*ch) * node.size + layout.character_spacing).max(0.0);
                 }
             }
             if chars[span.start_char..span.end_char].contains(&'\n') {
                 return None;
             }
-            let body_units = chars[span.start_char..span.end_char]
+            let body_width = chars[span.start_char..span.end_char]
                 .iter()
-                .map(|ch| wrap_char_units(*ch))
+                .map(|ch| (wrap_char_units(*ch) * node.size + layout.character_spacing).max(0.0))
                 .sum::<f32>();
             let reading_units = span.reading.chars().map(wrap_char_units).sum::<f32>();
-            let body_width = body_units * node.size;
             let reading_width = reading_units * layout.ruby_height;
             let x = node.x
-                + x_units * node.size
+                + x_advance
                 + (body_width - reading_width) * 0.5
                 + node.size * 0.125
                 + layout.ruby_x_offset
@@ -3138,6 +3155,7 @@ mod tests {
         let base = super::RuntimeFormattedTextLayout {
             body_y_offset: 10.0,
             line_height: 24.0,
+            character_spacing: 0.0,
             ruby_height: 10.0,
             ruby_x_offset: 0.0,
             ruby_y_offset: 0.0,
@@ -3187,6 +3205,7 @@ mod tests {
             font_size: 15.0,
             color: [1.0; 4],
             line_height: 20.0,
+            character_spacing: 0.0,
         }
     }
 
@@ -3360,5 +3379,36 @@ mod tests {
         assert_eq!(records[0].text, "辛壬");
         // The kinsoku reserve moves the fragment to the second row.
         assert_eq!((records[0].x, records[0].y), (0, 20));
+    }
+
+    #[test]
+    fn negative_character_spacing_tightens_message_wrapping_and_end_cursor() {
+        let mut base = TextState {
+            x: 0.0,
+            y: 0.0,
+            width: 280.0,
+            height: 200.0,
+            font_size: 28.0,
+            color: [1.0; 4],
+            line_height: 36.0,
+            character_spacing: 0.0,
+        };
+        // 10 full-width glyphs at 28px = 280px; with 1px spacing = -1 -> 270px,
+        // so 10 glyphs fit comfortably with room to spare, whereas at spacing=0
+        // 11 glyphs (308px) wrap at 10 while at spacing=-1 (10*27=270px) end cursor
+        // lands at 270 instead of 280.
+        let ten = "甲乙丙丁戊己庚辛壬癸";
+        assert_eq!(super::message_end_cursor(ten, &base), (280, 0));
+        base.character_spacing = -1.0;
+        assert_eq!(super::message_end_cursor(ten, &base), (270, 0));
+
+        // With the default one-cell kinsoku margin (28px), usable width at
+        // width=303 is 275px: 10 chars at 28px = 280px wraps when spacing=0,
+        // but fits on one line (10 * 27 = 270px <= 275px) when spacing=-1.
+        base.width = 303.0;
+        base.character_spacing = 0.0;
+        assert!(wrap_text_to_state(ten, &base).contains('\n'));
+        base.character_spacing = -1.0;
+        assert_eq!(wrap_text_to_state(ten, &base), ten);
     }
 }

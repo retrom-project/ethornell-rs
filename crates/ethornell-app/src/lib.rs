@@ -18173,7 +18173,7 @@ mod input_tests {
         api.recreate_native_bitmap(bmp_ruby, 320, 64, 2);
         api.recreate_native_bitmap(bmp_plain, 320, 64, 2);
 
-        let mut render_args = |bitmap: i32, ruby_enabled: i32, ruby_text: &str| {
+        let render_args = |bitmap: i32, ruby_enabled: i32, ruby_text: &str| {
             vec![
                 Value::Int(bitmap),
                 Value::Int(0),

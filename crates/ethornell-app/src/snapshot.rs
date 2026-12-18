@@ -898,11 +898,13 @@ fn draw_transformed_text_node(
         let italic = style.is_some_and(|style| style.style.italic);
         let handled_glyph = crate::glyph_images::handled(ch);
         let resolved = (!handled_glyph).then(|| resolve_glyph(&font, ch));
-        let advance = if handled_glyph {
+        let advance = (if handled_glyph {
             crate::glyph_images::current(ch).map_or(0.0, |image| image.width as f32)
         } else {
             resolved.as_ref().unwrap().advance(size)
-        } + transform.map_or(0.0, |t| t.advance_adjustment(node.size));
+        } + transform.map_or(0.0, |t| t.advance_adjustment(node.size))
+            + layout.character_spacing)
+            .max(0.0);
         if x + advance > max_x {
             x = node.x;
             y += line_height;

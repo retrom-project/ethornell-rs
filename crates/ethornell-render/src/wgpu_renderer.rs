@@ -100,6 +100,7 @@ struct TextCacheKey {
     text: String,
     size_bits: u32,
     line_height_bits: Option<u32>,
+    character_spacing_bits: u32,
     color_bits: [u32; 4],
     styles: Vec<TextStyleSpan>,
     glow: Option<TextGlow>,
@@ -110,6 +111,7 @@ impl TextCacheKey {
         text: &str,
         size: f32,
         line_height: Option<f32>,
+        character_spacing: f32,
         color: [f32; 4],
         styles: &[TextStyleSpan],
         glow: Option<TextGlow>,
@@ -118,6 +120,7 @@ impl TextCacheKey {
             text: text.to_string(),
             size_bits: size.to_bits(),
             line_height_bits: line_height.map(f32::to_bits),
+            character_spacing_bits: character_spacing.to_bits(),
             color_bits: color.map(f32::to_bits),
             styles: styles.to_vec(),
             glow,
@@ -987,6 +990,7 @@ impl<'w> Renderer<'w> {
                     color,
                     size,
                     line_height,
+                    character_spacing,
                     styles,
                     glow,
                     clip,
@@ -1003,8 +1007,15 @@ impl<'w> Renderer<'w> {
                     } else {
                         (color, 1.0)
                     };
-                    let key =
-                        TextCacheKey::new(&text, size, line_height, raster_color, &styles, glow);
+                    let key = TextCacheKey::new(
+                        &text,
+                        size,
+                        line_height,
+                        character_spacing,
+                        raster_color,
+                        &styles,
+                        glow,
+                    );
                     let handle = if let Some(entry) = self.text_cache.get_mut(&key) {
                         entry.last_used_frame = frame_counter;
                         entry.handle.clone()
@@ -1016,6 +1027,7 @@ impl<'w> Renderer<'w> {
                             &text,
                             size,
                             line_height,
+                            character_spacing,
                             raster_color,
                             &styles,
                             None,
