@@ -7021,6 +7021,10 @@ impl RuntimeTraceApi {
             input_enabled,
             input_descriptor,
         );
+        // Native CProcDspObj::Start (sub_428B70) immediately calls
+        // CDspObj::vtable+4(obj, 1), enabling draw on the controlled object
+        // and recursively on any group members and knob targets.
+        self.set_graph_object_draw_enabled(object, true);
         self.register_native_control_input_latch(control_id, input_enabled, input_descriptor);
         trace_graph!(
             self,
@@ -7097,6 +7101,9 @@ impl RuntimeTraceApi {
                 middle_position.0, target_position.0
             )));
         };
+        // Native special-path start (sub_429290) delegates to sub_428B70, which
+        // calls CDspObj::vtable+4(obj, 1) to enable drawing.
+        self.set_graph_object_draw_enabled(object, true);
         self.register_native_control_input_latch(control_id, input_enabled, input_descriptor);
         trace_graph!(
             self,
@@ -18067,6 +18074,77 @@ mod input_tests {
             .find(|node| node.target_surface == Some(other_window))
             .expect("message text node attached to replacement window");
         assert_eq!(node.text, "读档恢复后的对白");
+    }
+
+    #[test]
+    fn graph90_22_enables_draw_recursively_for_group_knob_and_target_sprite() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let bitmap = 32;
+        call_graph(
+            &mut api,
+            0x90,
+            0x11,
+            &mut vec![
+                Value::Int(bitmap),
+                Value::Int(24),
+                Value::Int(48),
+                Value::Int(2),
+            ],
+        )
+        .unwrap();
+        let sprite = match call_graph(&mut api, 0x90, 0x50, &mut vec![Value::Int(bitmap)]).unwrap()
+        {
+            Value::Int(handle) => handle,
+            other => panic!("unexpected sprite handle {other:?}"),
+        };
+        let knob = match call_graph(&mut api, 0x90, 0xd0, &mut vec![Value::Int(sprite)]).unwrap() {
+            Value::Int(handle) => handle,
+            other => panic!("unexpected knob handle {other:?}"),
+        };
+        let group = match call_graph(&mut api, 0x90, 0xe0, &mut Vec::new()).unwrap() {
+            Value::Int(handle) => handle,
+            other => panic!("unexpected group handle {other:?}"),
+        };
+        call_graph(
+            &mut api,
+            0x90,
+            0xe8,
+            &mut vec![
+                Value::Int(group),
+                Value::Int(knob),
+                Value::Int(0),
+                Value::Int(0),
+            ],
+        )
+        .unwrap();
+
+        assert!(!api.graph_object_draw_enabled.get(&group).copied().unwrap_or(false));
+        assert!(!api.graph_object_draw_enabled.get(&knob).copied().unwrap_or(false));
+        assert!(!api.graph_object_draw_enabled.get(&sprite).copied().unwrap_or(false));
+
+        // GraphStartAlphaControlEx(group, target_alpha=0, duration=75, rate=250, 0, 0, 0)
+        // must enable draw on group -> knob -> sprite without explicit 90:54/D4/E4 calls.
+        call_graph(
+            &mut api,
+            0x90,
+            0x22,
+            &mut vec![
+                Value::Int(group),
+                Value::Int(0),
+                Value::Int(75),
+                Value::Int(250),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(api.graph_object_draw_enabled.get(&group), Some(&true));
+        assert_eq!(api.graph_object_draw_enabled.get(&knob), Some(&true));
+        assert_eq!(api.graph_object_draw_enabled.get(&sprite), Some(&true));
     }
 
     #[test]
