@@ -1331,6 +1331,8 @@ mod tests {
             kinsoku_margin: 10.0,
             hanging_ignores_margin: true,
             indent_brackets: false,
+            left_margin: 0.0,
+            right_margin: 0.0,
         };
         let (layout, heights) = crate::text_layout::layout_text_variable(
             &parsed.text,

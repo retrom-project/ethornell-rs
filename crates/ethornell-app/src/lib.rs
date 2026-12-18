@@ -6044,6 +6044,11 @@ impl RuntimeTraceApi {
         self.graph_links.unlink(surface);
         self.display_tree.remove(surface);
         self.remove_surface_control_layers(surface);
+        // Clear the shared message text node while it is still bound to this
+        // surface; detach_graph_surface_relations clears target_surface and
+        // would otherwise leave stale text blocking Graph92:91 on the next
+        // message window (for example after an in-game save reload).
+        self.clear_surface_message_text(surface);
         self.detach_graph_surface_relations(surface);
         self.graph_bindings.remove(&surface);
         // Window backgrounds are private retained copies registered under
@@ -7016,6 +7021,10 @@ impl RuntimeTraceApi {
             input_enabled,
             input_descriptor,
         );
+        // Native CProcDspObj::Start (sub_428B70) immediately calls
+        // CDspObj::vtable+4(obj, 1), enabling draw on the controlled object
+        // and recursively on any group members and knob targets.
+        self.set_graph_object_draw_enabled(object, true);
         self.register_native_control_input_latch(control_id, input_enabled, input_descriptor);
         trace_graph!(
             self,
@@ -7092,6 +7101,9 @@ impl RuntimeTraceApi {
                 middle_position.0, target_position.0
             )));
         };
+        // Native special-path start (sub_429290) delegates to sub_428B70, which
+        // calls CDspObj::vtable+4(obj, 1) to enable drawing.
+        self.set_graph_object_draw_enabled(object, true);
         self.register_native_control_input_latch(control_id, input_enabled, input_descriptor);
         trace_graph!(
             self,
@@ -18027,6 +18039,209 @@ mod input_tests {
         call_graph(&mut api, 0x91, 0x3f, &mut detach).unwrap();
         call_graph(&mut api, 0x90, 0x81, &mut vec![Value::Int(child)]).unwrap();
         assert!(call_graph(&mut api, 0x90, 0x81, &mut vec![Value::Int(child)]).is_err());
+    }
+
+    #[test]
+    fn releasing_message_window_frees_message_text_node_for_replacement_window() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let create_window = |api: &mut super::RuntimeTraceApi| {
+            let mut stack = vec![Value::Int(800), Value::Int(200)];
+            match call_graph(api, 0x90, 0x80, &mut stack).unwrap() {
+                Value::Int(handle) => handle,
+                other => panic!("unexpected window handle {other:?}"),
+            }
+        };
+        let old_window = create_window(&mut api);
+        api.draw_formatted_window_text(old_window, "旧窗口对白", None);
+        let other_window = create_window(&mut api);
+        assert!(
+            !api.message_text_node_is_free_for(other_window),
+            "active window text should reserve the shared message text node"
+        );
+
+        call_graph(&mut api, 0x90, 0x81, &mut vec![Value::Int(old_window)]).unwrap();
+        assert!(
+            api.message_text_node_is_free_for(other_window),
+            "releasing the owning message window must clear its stale message text node"
+        );
+
+        api.draw_formatted_window_text(other_window, "读档恢复后的对白", None);
+        let node = api
+            .text_nodes
+            .values()
+            .find(|node| node.target_surface == Some(other_window))
+            .expect("message text node attached to replacement window");
+        assert_eq!(node.text, "读档恢复后的对白");
+    }
+
+    #[test]
+    fn graph90_22_enables_draw_recursively_for_group_knob_and_target_sprite() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let bitmap = 32;
+        call_graph(
+            &mut api,
+            0x90,
+            0x11,
+            &mut vec![
+                Value::Int(bitmap),
+                Value::Int(24),
+                Value::Int(48),
+                Value::Int(2),
+            ],
+        )
+        .unwrap();
+        let sprite = match call_graph(&mut api, 0x90, 0x50, &mut vec![Value::Int(bitmap)]).unwrap()
+        {
+            Value::Int(handle) => handle,
+            other => panic!("unexpected sprite handle {other:?}"),
+        };
+        let knob = match call_graph(&mut api, 0x90, 0xd0, &mut vec![Value::Int(sprite)]).unwrap() {
+            Value::Int(handle) => handle,
+            other => panic!("unexpected knob handle {other:?}"),
+        };
+        let group = match call_graph(&mut api, 0x90, 0xe0, &mut Vec::new()).unwrap() {
+            Value::Int(handle) => handle,
+            other => panic!("unexpected group handle {other:?}"),
+        };
+        call_graph(
+            &mut api,
+            0x90,
+            0xe8,
+            &mut vec![
+                Value::Int(group),
+                Value::Int(knob),
+                Value::Int(0),
+                Value::Int(0),
+            ],
+        )
+        .unwrap();
+
+        assert!(!api.graph_object_draw_enabled.get(&group).copied().unwrap_or(false));
+        assert!(!api.graph_object_draw_enabled.get(&knob).copied().unwrap_or(false));
+        assert!(!api.graph_object_draw_enabled.get(&sprite).copied().unwrap_or(false));
+
+        // GraphStartAlphaControlEx(group, target_alpha=0, duration=75, rate=250, 0, 0, 0)
+        // must enable draw on group -> knob -> sprite without explicit 90:54/D4/E4 calls.
+        call_graph(
+            &mut api,
+            0x90,
+            0x22,
+            &mut vec![
+                Value::Int(group),
+                Value::Int(0),
+                Value::Int(75),
+                Value::Int(250),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(api.graph_object_draw_enabled.get(&group), Some(&true));
+        assert_eq!(api.graph_object_draw_enabled.get(&knob), Some(&true));
+        assert_eq!(api.graph_object_draw_enabled.get(&sprite), Some(&true));
+    }
+
+    #[test]
+    fn graph92_9c_applies_ruby_headroom_margin_and_renders_ruby_records() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        // Graph91:98(layout_advance=0, scale_denom=1, char_spacing=-1, font_percent=43, boundary_offset=16, mode_flag=1)
+        call_graph(
+            &mut api,
+            0x91,
+            0x98,
+            &mut vec![
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(-1),
+                Value::Int(43),
+                Value::Int(16),
+                Value::Int(1),
+            ],
+        )
+        .unwrap();
+
+        let bmp_ruby = 40;
+        let bmp_plain = 41;
+        api.recreate_native_bitmap(bmp_ruby, 320, 64, 2);
+        api.recreate_native_bitmap(bmp_plain, 320, 64, 2);
+
+        let render_args = |bitmap: i32, ruby_enabled: i32, ruby_text: &str| {
+            vec![
+                Value::Int(bitmap),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Str("奥兹说".into()),
+                Value::Int(0x00FF_FFFF),
+                Value::Int(ruby_enabled),
+                Value::Str(ruby_text.into()),
+                Value::Int(0x0000_FF00),
+                Value::Int(0),
+                Value::Int(26),
+                Value::Int(100),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(70),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+            ]
+        };
+
+        call_graph(
+            &mut api,
+            0x92,
+            0x9c,
+            &mut render_args(bmp_ruby, 1, "奥兹\\OZ"),
+        )
+        .unwrap();
+        call_graph(&mut api, 0x92, 0x9c, &mut render_args(bmp_plain, 0, "")).unwrap();
+
+        let ruby_img = &api.graph_images[&format!("runtime:bitmap:{bmp_ruby}")];
+        let plain_img = &api.graph_images[&format!("runtime:bitmap:{bmp_plain}")];
+
+        let min_white_xy = |img: &DecodedImage| -> (u32, u32) {
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let at = ((y * img.width + x) * 4) as usize;
+                    let p = &img.rgba[at..at + 4];
+                    if p[3] > 16 && p[0] > 200 && p[2] > 200 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                    }
+                }
+            }
+            (min_x, min_y)
+        };
+        let (rx, ry) = min_white_xy(ruby_img);
+        let (px, py) = min_white_xy(plain_img);
+        // Ruby mode must offset base text by boundary_offset (16px) in X and
+        // ruby_height (26 * 43 / 100 = 11px) in Y.
+        assert_eq!(rx.saturating_sub(px), 16, "rx={rx} px={px}");
+        assert_eq!(ry.saturating_sub(py), 11, "ry={ry} py={py}");
+
+        // Green ruby text ("OZ") must be rendered inside the top 0..11 headroom band.
+        let has_green_ruby = (0..11u32).any(|y| {
+            (16..80u32).any(|x| {
+                let at = ((y * ruby_img.width + x) * 4) as usize;
+                let p = &ruby_img.rgba[at..at + 4];
+                p[3] > 16 && p[1] > 200 && p[0] < 32 && p[2] < 32
+            })
+        });
+        assert!(has_green_ruby, "expected green ruby pixels in 0..11 headroom band");
     }
 
     #[test]
@@ -30629,6 +30844,14 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     (packed_color & 0xff) as f32 / 255.0,
                     1.0,
                 ];
+                let ruby_enabled = int(15) != 0;
+                let packed_ruby_color = int(13);
+                let ruby_color = [
+                    ((packed_ruby_color >> 16) & 0xff) as f32 / 255.0,
+                    ((packed_ruby_color >> 8) & 0xff) as f32 / 255.0,
+                    (packed_ruby_color & 0xff) as f32 / 255.0,
+                    1.0,
+                ];
                 let pitch_percent = int(6);
                 let kinsoku = int(7) != 0;
                 self.system92_text_fragment_records.clear();
@@ -30644,6 +30867,9 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                             pitch_percent,
                             kinsoku,
                             color,
+                            ruby_enabled,
+                            auxiliary_text.as_deref(),
+                            ruby_color,
                             shadow,
                             font,
                             text_encoding,
