@@ -1354,7 +1354,7 @@ pub(crate) fn layout_direct_bitmap_text(
                 record_raster_error("direct text cell budget exceeded");
                 return (Vec::new(), 0);
             }
-            let ink = direct_text_glyph_cell(glyph, size, bold);
+            let ink = direct_text_glyph_cell_in_width(glyph, size, width, bold);
             if ink.is_empty() && size != 0 {
                 return (Vec::new(), 0);
             }
@@ -1456,15 +1456,29 @@ pub(crate) fn layout_styled_bitmap_text(
         let mut has_ink = false;
         if let Some(font) = &font {
             let resolved = resolve_glyph(font, ch);
-            let base = resolved.scale(size as f32);
-            let scale = PxScale {
-                x: base.x * width_percent as f32 / 100.0,
-                y: base.y,
-            };
             let baseline = FontProvider::cell_ascent(font, size as f32);
+            let (scale, pen_x) = if proportional {
+                let base = resolved.scale(size as f32);
+                (
+                    PxScale {
+                        x: base.x * width_percent as f32 / 100.0,
+                        y: base.y,
+                    },
+                    0.0,
+                )
+            } else {
+                fit_fixed_pitch_glyph_scale(
+                    &resolved,
+                    size as f32,
+                    width_percent as f32,
+                    (nominal - i32::from(bold)).max(1) as f32,
+                    baseline,
+                    !double,
+                )
+            };
             if let Some(outlined) = resolved
                 .font
-                .outline_glyph(resolved.id.with_scale_and_position(scale, point(0.0, baseline)))
+                .outline_glyph(resolved.id.with_scale_and_position(scale, point(pen_x, baseline)))
             {
                 let bounds = outlined.px_bounds();
                 if valid_glyph_bounds(bounds) {
@@ -1561,12 +1575,71 @@ pub(crate) fn layout_styled_bitmap_text(
     (glyphs, if wrap { result } else { maximum.max(result) })
 }
 
+/// Horizontally fit a fixed-pitch glyph into `target_width` pixels, matching
+/// native GDI `CreateFontA(cHeight, cWidth = full / 2)` instead of clipping
+/// proportional Latin glyphs (for example `'D'` turning into `'C'`).
+fn fit_fixed_pitch_glyph_scale(
+    resolved: &ethornell_render::ResolvedGlyph,
+    size: f32,
+    width_percent: f32,
+    target_width: f32,
+    baseline: f32,
+    center_narrow: bool,
+) -> (PxScale, f32) {
+    let base = resolved.scale(size);
+    let mut scale = PxScale {
+        x: base.x * width_percent / 100.0,
+        y: base.y,
+    };
+    let target_width = target_width.max(1.0);
+    let natural_advance = resolved.advance(size) * width_percent / 100.0;
+    let mut pen_x = 0.0f32;
+    if natural_advance > target_width {
+        scale.x *= target_width / natural_advance;
+    } else if center_narrow && natural_advance > 0.0 && natural_advance < target_width {
+        pen_x = (target_width - natural_advance) * 0.5;
+    }
+    if let Some(outlined) = resolved
+        .font
+        .outline_glyph(resolved.id.with_scale_and_position(scale, point(pen_x, baseline)))
+    {
+        let bounds = outlined.px_bounds();
+        if valid_glyph_bounds(bounds) && bounds.max.x > target_width {
+            let ink_width = (bounds.max.x - bounds.min.x).max(1.0);
+            if ink_width > target_width {
+                scale.x *= target_width / ink_width;
+                if let Some(rescaled) = resolved
+                    .font
+                    .outline_glyph(resolved.id.with_scale_and_position(scale, point(0.0, baseline)))
+                {
+                    let rescaled_bounds = rescaled.px_bounds();
+                    if valid_glyph_bounds(rescaled_bounds) {
+                        pen_x = -rescaled_bounds.min.x;
+                    }
+                }
+            } else {
+                pen_x -= bounds.max.x - target_width;
+            }
+        }
+    }
+    (scale, pen_x)
+}
+
 /// sub_42F790: draw one code at (0, 0) into a `size` x `size` alpha cell.
 /// 0x7F is drawn as U+2014 and 0xEF40 as two U+2014; other codes at or above
 /// 0xEF40 draw nothing. Uses antialiased coverage (with small-size contrast
 /// boost so thin variable-weight CJK fonts stay crisp at 10–16 px) rather than
 /// discarding sub-0.5 pixels.
 fn direct_text_glyph_cell(glyph: BitmapTextGlyph, size: u32, bold: bool) -> Vec<u8> {
+    direct_text_glyph_cell_in_width(glyph, size, size, bold)
+}
+
+fn direct_text_glyph_cell_in_width(
+    glyph: BitmapTextGlyph,
+    size: u32,
+    cell_width: u32,
+    bold: bool,
+) -> Vec<u8> {
     if !valid_text_raster(size as f32, 1) {
         return Vec::new();
     }
@@ -1580,14 +1653,30 @@ fn direct_text_glyph_cell(glyph: BitmapTextGlyph, size: u32, bold: bool) -> Vec<
     let Some(font) = snapshot_font() else {
         return ink;
     };
+    let single_char = text.chars().count() == 1;
+    let baseline = FontProvider::cell_ascent(&font, size as f32);
     let mut pen = 0.0_f32;
     for ch in text.chars() {
         let resolved = resolve_glyph(&font, ch);
-        let glyph = resolved.id.with_scale_and_position(
-            resolved.scale(size as f32),
-            point(pen, FontProvider::cell_ascent(&font, size as f32)),
-        );
-        pen += resolved.advance(size as f32);
+        let (scale, x) = if single_char && cell_width > 0 && cell_width < size {
+            let (s, px) = fit_fixed_pitch_glyph_scale(
+                &resolved,
+                size as f32,
+                100.0,
+                cell_width.saturating_sub(u32::from(bold)).max(1) as f32,
+                baseline,
+                true,
+            );
+            (s, px)
+        } else {
+            let s = resolved.scale(size as f32);
+            let x = pen;
+            pen += resolved.advance(size as f32);
+            (s, x)
+        };
+        let glyph = resolved
+            .id
+            .with_scale_and_position(scale, point(x, baseline));
         let Some(outlined) = resolved.font.outline_glyph(glyph) else {
             continue;
         };
@@ -3937,6 +4026,44 @@ mod direct_bitmap_text_tests {
             [200, 100],
         );
         assert_eq!(literal, 60);
+    }
+
+    #[test]
+    fn fixed_pitch_half_width_ascii_scales_to_fit_without_clipping_d_into_c() {
+        let font = super::load_default_font().expect("test requires session font");
+        let _session = super::enter_font_session(&font);
+        let (glyphs, _) = super::layout_styled_bitmap_text(
+            BitmapText::ShiftJis(b"CD"),
+            [0, 0],
+            14,
+            100,
+            false,
+            false,
+            0xFFFFFF,
+            false,
+            0,
+            [200, 40],
+        );
+        assert_eq!(glyphs.len(), 2);
+        assert_eq!(glyphs[0].cell.width, 7);
+        assert_eq!(glyphs[1].cell.width, 7);
+        // The middle rows at the right side of 'D' must contain the vertical
+        // right stroke, whereas 'C' is open on the right in its middle rows.
+        let right_mid_alpha = |cell: &ethornell_image::DecodedImage| -> u32 {
+            let mut sum = 0u32;
+            for y in 5..10 {
+                for x in (cell.width.saturating_sub(2))..cell.width {
+                    sum += u32::from(cell.rgba[((y * cell.width + x) * 4 + 3) as usize]);
+                }
+            }
+            sum
+        };
+        let c_right = right_mid_alpha(&glyphs[0].cell);
+        let d_right = right_mid_alpha(&glyphs[1].cell);
+        assert!(
+            d_right > c_right + 200,
+            "fixed-pitch 'D' right curve was clipped into 'C' (c_right={c_right}, d_right={d_right})"
+        );
     }
 
     #[test]
