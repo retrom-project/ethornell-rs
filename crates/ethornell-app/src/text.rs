@@ -1814,6 +1814,26 @@ impl RuntimeTraceApi {
         self.message_caret = None;
     }
 
+    pub(crate) fn clear_surface_message_text(&mut self, surface: i32) {
+        let owns_message_node = self
+            .text_nodes
+            .get(&MESSAGE_TEXT_NODE_ID)
+            .is_some_and(|node| {
+                node.target_surface == Some(surface) || node.owner_object == Some(surface)
+            });
+        if owns_message_node || self.native_message_surface_target == Some(surface) {
+            self.reset_native_message_text();
+            if let Some(node) = self.text_nodes.get_mut(&MESSAGE_TEXT_NODE_ID) {
+                node.target_surface = None;
+                node.owner_object = None;
+                node.screen_attached = false;
+            }
+            if self.native_message_surface_target == Some(surface) {
+                self.native_message_surface_target = None;
+            }
+        }
+    }
+
     /// One tick of `sub_433F40` while the message waits at its end: the
     /// first tick shows frame 0 of the Graph90:98 table, every later tick
     /// at least the Graph90:99 delay after the previous frame shows the next

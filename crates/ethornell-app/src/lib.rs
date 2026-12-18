@@ -6044,6 +6044,11 @@ impl RuntimeTraceApi {
         self.graph_links.unlink(surface);
         self.display_tree.remove(surface);
         self.remove_surface_control_layers(surface);
+        // Clear the shared message text node while it is still bound to this
+        // surface; detach_graph_surface_relations clears target_surface and
+        // would otherwise leave stale text blocking Graph92:91 on the next
+        // message window (for example after an in-game save reload).
+        self.clear_surface_message_text(surface);
         self.detach_graph_surface_relations(surface);
         self.graph_bindings.remove(&surface);
         // Window backgrounds are private retained copies registered under
@@ -18027,6 +18032,41 @@ mod input_tests {
         call_graph(&mut api, 0x91, 0x3f, &mut detach).unwrap();
         call_graph(&mut api, 0x90, 0x81, &mut vec![Value::Int(child)]).unwrap();
         assert!(call_graph(&mut api, 0x90, 0x81, &mut vec![Value::Int(child)]).is_err());
+    }
+
+    #[test]
+    fn releasing_message_window_frees_message_text_node_for_replacement_window() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let create_window = |api: &mut super::RuntimeTraceApi| {
+            let mut stack = vec![Value::Int(800), Value::Int(200)];
+            match call_graph(api, 0x90, 0x80, &mut stack).unwrap() {
+                Value::Int(handle) => handle,
+                other => panic!("unexpected window handle {other:?}"),
+            }
+        };
+        let old_window = create_window(&mut api);
+        api.draw_formatted_window_text(old_window, "旧窗口对白", None);
+        let other_window = create_window(&mut api);
+        assert!(
+            !api.message_text_node_is_free_for(other_window),
+            "active window text should reserve the shared message text node"
+        );
+
+        call_graph(&mut api, 0x90, 0x81, &mut vec![Value::Int(old_window)]).unwrap();
+        assert!(
+            api.message_text_node_is_free_for(other_window),
+            "releasing the owning message window must clear its stale message text node"
+        );
+
+        api.draw_formatted_window_text(other_window, "读档恢复后的对白", None);
+        let node = api
+            .text_nodes
+            .values()
+            .find(|node| node.target_surface == Some(other_window))
+            .expect("message text node attached to replacement window");
+        assert_eq!(node.text, "读档恢复后的对白");
     }
 
     #[test]
