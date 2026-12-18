@@ -17,7 +17,7 @@ are included in `ethornell-source.tar.gz`. RETROM.md describes rebuilding the
 combined Wasm, including substituting modified decoder sources. There is no
 restriction on reverse engineering this combined work to debug such changes.
 Unused WMV and Flash implementations are not linked into this browser build.
-The separate default Noto Sans SC font is covered by FONT-OFL.txt.
+The separate default Noto Sans CJK SC (Regular) font is covered by FONT-OFL.txt.
 
 Keep these notices and all license texts with the runtime assets. Corresponding
 source is distributed beside them at immutable fork releases:

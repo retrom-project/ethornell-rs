@@ -14,9 +14,11 @@ import urllib.request
 from retrom_licenses import dependency_graph, write_notices
 
 ROOT = Path(__file__).resolve().parents[1]
-FONT_COMMIT = "a85815a42757630ce188fdad368c2dfc444d4773"
-FONT_SHA = "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da"
-FONT_LICENSE_SHA = "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9"
+# Pinned static Regular-weight Noto Sans CJK SC (usWeightClass=400, non-variable).
+# Variable-weight TTFs default to Thin (100) in ab_glyph because gvar axes are not applied.
+FONT_COMMIT = "f8d157532fbfaeda587e826d4cd5b21a49186f7c"
+FONT_SHA = "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b"
+FONT_LICENSE_SHA = "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
 
 
 def run(*args, **kwargs):
@@ -60,7 +62,7 @@ def tree_digest():
 
 def fetch_verified(url, path, expected):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
+    if not path.exists() or digest(path) != expected:
         with urllib.request.urlopen(url, timeout=60) as response:
             path.write_bytes(response.read())
     if digest(path) != expected:
@@ -128,8 +130,8 @@ def main():
     font_root = ROOT / "dist/retrom-inputs/font"
     font = font_root / "NotoSansSC.ttf"
     font_license = font_root / "OFL.txt"
-    fetch_verified(f"https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf", font, FONT_SHA)
-    fetch_verified(f"https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/OFL.txt", font_license, FONT_LICENSE_SHA)
+    fetch_verified(f"https://raw.githubusercontent.com/notofonts/noto-cjk/{FONT_COMMIT}/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf", font, FONT_SHA)
+    fetch_verified(f"https://raw.githubusercontent.com/notofonts/noto-cjk/{FONT_COMMIT}/Sans/LICENSE", font_license, FONT_LICENSE_SHA)
     cargo_home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))).resolve()
     environment = dict(os.environ, RUSTFLAGS=f'--cfg getrandom_backend="wasm_js" --remap-path-prefix={ROOT}=. --remap-path-prefix={cargo_home}=/cargo')
     run("cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown", "-p", "ethornell-web", "-j", os.environ.get("ETHORNELL_BUILD_JOBS", "6"), env=environment)
