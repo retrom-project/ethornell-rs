@@ -29,8 +29,9 @@ pub enum NativeAbiProfile {
     HoukagoFd,
     HaremKingdom,
     Modern,
-    /// Audited 1.685.3/1.686.4/1.687 fused BP / native ABI generation. The
-    /// version resource's Compatibility 1.72 alone does not select this
+    /// Audited x64 1.683.4/1.685.3/1.686.2/1.686.4/1.687 (and structurally
+    /// verified x64 Compatibility 1.72) ModernFused native ABI generation.
+    /// The version resource's Compatibility 1.72 alone does not select this
     /// profile.
     ModernFused,
 }

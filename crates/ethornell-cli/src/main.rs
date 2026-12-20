@@ -43,6 +43,15 @@ enum Command {
         #[arg(long)]
         game: PathBuf,
     },
+    #[command(about = "Statically audit BGI native executable PE profile and ABI compatibility")]
+    ProfileAudit {
+        #[arg(long)]
+        game: Option<PathBuf>,
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     Info {
         file: PathBuf,
     },
@@ -356,6 +365,7 @@ fn main() -> anyhow::Result<()> {
             let report = scan_game_root(&root)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Command::ProfileAudit { game, exe, json } => run_profile_audit(game, exe, json)?,
         Command::Info { file } => {
             let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
             let metadata = std::fs::metadata(&file)?;
@@ -1765,6 +1775,147 @@ fn print_disasm(
                 inst.offset, inst.opcode_hex(), inst.opcode.name(), operands, inst.raw, known, warning
             );
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct ProfileAuditOutput {
+    target: String,
+    status: &'static str,
+    engine: Option<[u16; 4]>,
+    compatibility: Option<[u16; 2]>,
+    abi: Option<String>,
+    modern_tags: Option<bool>,
+    fused_bp: Option<bool>,
+    regions: Option<(u32, u32)>,
+    sound_channels: Option<usize>,
+    has_display_modes: Option<bool>,
+    legacy_graph_extensions: Option<bool>,
+    unicode_glyph_bridge: Option<bool>,
+    legacy_utf8_strings: Option<bool>,
+    error: Option<String>,
+}
+
+fn run_profile_audit(game: Option<PathBuf>, exe: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
+    let (target, audit) = match (game, exe) {
+        (Some(dir), None) => (
+            dir.display().to_string(),
+            ethornell_app::audit_game_dir(&dir),
+        ),
+        (None, Some(path)) => {
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("read executable {}", path.display()))?;
+            (
+                path.display().to_string(),
+                ethornell_app::audit_executable_bytes(&bytes),
+            )
+        }
+        _ => bail!("specify exactly one of --game <dir> or --exe <file>"),
+    };
+    let output = match audit {
+        Ok(ethornell_app::NativeProfileAudit::Ignored) => ProfileAuditOutput {
+            target,
+            status: "ignored",
+            engine: None,
+            compatibility: None,
+            abi: None,
+            modern_tags: None,
+            fused_bp: None,
+            regions: None,
+            sound_channels: None,
+            has_display_modes: None,
+            legacy_graph_extensions: None,
+            unicode_glyph_bridge: None,
+            legacy_utf8_strings: None,
+            error: None,
+        },
+        Ok(ethornell_app::NativeProfileAudit::Confirmed {
+            engine,
+            compatibility,
+            abi,
+            modern_tags,
+            fused_bp,
+            regions,
+            sound_channels,
+            has_display_modes,
+            legacy_graph_extensions,
+            unicode_glyph_bridge,
+            legacy_utf8_strings,
+            ..
+        }) => ProfileAuditOutput {
+            target,
+            status: "confirmed",
+            engine,
+            compatibility,
+            abi: Some(format!("{abi:?}")),
+            modern_tags: Some(modern_tags),
+            fused_bp: Some(fused_bp),
+            regions,
+            sound_channels,
+            has_display_modes: Some(has_display_modes),
+            legacy_graph_extensions: Some(legacy_graph_extensions),
+            unicode_glyph_bridge: Some(unicode_glyph_bridge),
+            legacy_utf8_strings: Some(legacy_utf8_strings),
+            error: None,
+        },
+        Ok(ethornell_app::NativeProfileAudit::MissingDispatchLayout {
+            engine,
+            compatibility,
+            error,
+            has_display_modes,
+        }) => ProfileAuditOutput {
+            target,
+            status: "missing_dispatch_layout",
+            engine,
+            compatibility,
+            abi: None,
+            modern_tags: None,
+            fused_bp: None,
+            regions: None,
+            sound_channels: None,
+            has_display_modes: Some(has_display_modes),
+            legacy_graph_extensions: None,
+            unicode_glyph_bridge: None,
+            legacy_utf8_strings: None,
+            error: Some(error),
+        },
+        Err(error) => ProfileAuditOutput {
+            target,
+            status: "error",
+            engine: None,
+            compatibility: None,
+            abi: None,
+            modern_tags: None,
+            fused_bp: None,
+            regions: None,
+            sound_channels: None,
+            has_display_modes: None,
+            legacy_graph_extensions: None,
+            unicode_glyph_bridge: None,
+            legacy_utf8_strings: None,
+            error: Some(error.to_string()),
+        },
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!(
+            "{}: status={} engine={:?} compat={:?} abi={:?} modern_tags={:?} fused_bp={:?} sound={:?} display_modes={:?} err={:?}",
+            output.target,
+            output.status,
+            output.engine,
+            output.compatibility,
+            output.abi,
+            output.modern_tags,
+            output.fused_bp,
+            output.sound_channels,
+            output.has_display_modes,
+            output.error,
+        );
+    }
+    if output.status == "error" {
+        bail!("{}", output.error.unwrap_or_else(|| "profile audit failed".into()));
     }
     Ok(())
 }

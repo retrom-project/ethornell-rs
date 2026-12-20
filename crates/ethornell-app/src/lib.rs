@@ -27,6 +27,7 @@ mod effects;
 mod file_policy;
 mod frame_presenter;
 mod native_profile;
+pub use native_profile::{NativeProfileAudit, audit_executable_bytes, audit_game_dir};
 mod presentation;
 mod script_api_profile;
 mod version_graph;
