@@ -24812,6 +24812,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         } else {
             caption.to_string()
         };
+        self.host.record_message(text);
         if !self.native_dialog_presentation {
             tracing::warn!(
                 caption,
