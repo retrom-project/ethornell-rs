@@ -175,3 +175,32 @@ test('rejects invalid traversal overlayRoots before starting worker',async t=>{
   const e=environment(t,async()=>new Uint8Array(4),{overlayRoots:['../escape']});
   await assert.rejects(()=>create(e.options),/BGI_OVERLAY_ROOTS_INVALID/);
 });
+test('early startup failure surfaces readable reason to onFailure and rejects create cleanly',async t=>{
+  const e=environment(t,async()=>new Uint8Array(4));
+  const BaseWorker=globalThis.Worker;
+  class EarlyFailWorker extends BaseWorker {
+    postMessage(message, transfer){
+      this.messages.push(message);
+      this.transfers.push(transfer);
+      if(message.type==='start'){
+        this.shared=message.shared;
+        queueMicrotask(()=>this.onmessage({data:{type:'failure',error:'BGI_EARLY_EXIT: startup script ipl._bp terminated before presenting any frame'}}));
+      }
+    }
+  }
+  Object.defineProperty(globalThis,'Worker',{value:EarlyFailWorker,writable:true,configurable:true});
+  await assert.rejects(()=>create(e.options),/BGI_EARLY_EXIT: startup script ipl\._bp terminated/);
+  assert.equal(e.failures.length,1);
+  assert.match(String(e.failures[0]),/BGI_EARLY_EXIT: startup script ipl\._bp terminated/);
+});
+test('post-start early-exit failure invokes onFailure and normal exit forwards reason to onExit',async t=>{
+  const exits=[];
+  const e=environment(t,async()=>new Uint8Array(4),{onExit:reason=>exits.push(reason)});
+  const game=await create(e.options);
+  e.worker().onmessage({data:{type:'exit',reason:'stop=Some(InterpreterTerminated)'}});
+  assert.deepEqual(exits,['stop=Some(InterpreterTerminated)']);
+  e.worker().onmessage({data:{type:'failure',error:'BGI_EARLY_EXIT: sentinel file present'}});
+  assert.equal(e.failures.length,1);
+  assert.match(String(e.failures[0]),/BGI_EARLY_EXIT: sentinel file present/);
+  await game.close();
+});

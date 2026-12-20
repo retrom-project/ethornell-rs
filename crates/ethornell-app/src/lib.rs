@@ -1597,17 +1597,27 @@ impl RuntimeTraceApi {
     fn new_with_native_root(manager: ResourceManager, native_root: PathBuf) -> Self {
         let (game_id, source) = configured_game_id(&manager);
         tracing::info!(%game_id, source, "configured native game identifier");
+        let mut host = host_runtime::HostServices::default();
         // system.arc:ipl._bp ends the interpreter at once when a file named
         // after the game identifier exists in the game directory, which looks
         // like a window that opens and closes. Say so instead of exiting silently.
-        if native_root.join(&game_id).is_file() {
+        let sentinel_present = if file_policy::active().is_some() {
+            runtime_file_exists_from_root(&manager, &native_root, "", &game_id)
+        } else {
+            native_root.join(&game_id).is_file()
+        };
+        if sentinel_present {
+            let reason = format!(
+                "game directory contains sentinel file named after game id ({game_id}); startup script ipl._bp terminates immediately when this file is present"
+            );
             tracing::warn!(
                 path = %native_root.join(&game_id).display(),
-                "a file named after the game id exists; ipl._bp terminates immediately when it is present"
+                "{reason}"
             );
+            host.record_exit_reason(reason);
         }
         Self {
-            host: host_runtime::HostServices::default(),
+            host,
             manager,
             native_root,
             game_id,
@@ -3028,7 +3038,13 @@ impl RuntimeTraceApi {
 
     fn record_call(&mut self, group: u8, id: u16) {
         self.total_native_calls = self.total_native_calls.wrapping_add(1);
-        self.last_native_call = Some(ethornell_vm::NativeOpcode { group, id });
+        let opcode = ethornell_vm::NativeOpcode { group, id };
+        self.last_native_call = Some(opcode);
+        if self.graph_surfaces.is_empty() {
+            let name = ethornell_vm::native_display_name(opcode);
+            self.host
+                .record_bootstrap_call(format!("{group:02X}:{id:02X}({name})"));
+        }
         if !self.call_coverage_enabled {
             return;
         }
@@ -24512,7 +24528,18 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
 
     fn file_exists(&mut self, archive: &str, file: &str) -> bool {
-        self.cached_file_exists(archive, file)
+        let exists = self.cached_file_exists(archive, file);
+        if self.graph_surfaces.is_empty() {
+            self.host.record_bootstrap_call(format!(
+                "FileExists({archive:?}, {file:?})={exists}"
+            ));
+            if exists && archive.is_empty() && file.eq_ignore_ascii_case(&self.game_id) {
+                self.host.record_exit_reason(format!(
+                    "game directory contains sentinel file named after game id ({file}); startup script ipl._bp terminates immediately when this file is present"
+                ));
+            }
+        }
+        exists
     }
 
     fn read_disk_file(&mut self, path: &str) -> Option<Vec<u8>> {
@@ -26533,6 +26560,16 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                 let file = pop_string_value(stack).unwrap_or_else(|| "<unknown>".into());
                 let archive = pop_string_value(stack).unwrap_or_default();
                 let exists = self.cached_file_exists(&archive, &file);
+                if self.graph_surfaces.is_empty() {
+                    self.host.record_bootstrap_call(format!(
+                        "FileExists({archive:?}, {file:?})={exists}"
+                    ));
+                    if exists && archive.is_empty() && file.eq_ignore_ascii_case(&self.game_id) {
+                        self.host.record_exit_reason(format!(
+                            "game directory contains sentinel file named after game id ({file}); startup script ipl._bp terminates immediately when this file is present"
+                        ));
+                    }
+                }
                 if exists {
                     tracing::info!(archive, file, exists, "FileExists");
                 } else {

@@ -194,6 +194,13 @@ impl RuntimeTraceApi {
             return;
         }
         let text = stack.iter().rev().find_map(value_to_text_string);
+        if let Some(message) = text.as_deref() {
+            self.host.record_message(message);
+            if self.graph_surfaces.is_empty() {
+                self.host
+                    .record_bootstrap_call(format!("UserB0:80({message:?})"));
+            }
+        }
         self.trace_graph(format!("native message box suppressed text={text:?}"));
     }
 

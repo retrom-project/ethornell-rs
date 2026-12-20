@@ -30,7 +30,18 @@ function events() {
     const {kind, requestId, code, text} = event; event.free();
     if (kind === 2 || kind === 5) post({type: "dialog", id: requestId, kind, code, text,
       payload: kind === 5 ? engine.requestPayload(requestId) : null});
-    else if (kind === 3) {console.info("ethornell: engine exited", engine.diagnostics()); stopped = true; closeSyncReaders(); post({type: "exit"});}
+    else if (kind === 3) {
+      const diag = engine.diagnostics();
+      stopped = true;
+      closeSyncReaders();
+      if (code !== 0) {
+        console.error("ethornell: engine terminated during startup", text, diag);
+        post({type: "failure", error: `BGI_EARLY_EXIT: ${text || diag}`});
+      } else {
+        console.info("ethornell: engine exited", diag);
+        post({type: "exit", reason: text || diag});
+      }
+    }
     else if (kind !== 4) console.info("ethornell:", text);
   }
 }
@@ -91,6 +102,7 @@ async function start(message) {
     catch (error) {fail(error);}
   };
   engine.step(performance.now()); frames++; resize(); events();
+  if (stopped) return;
   post({type: "started", ...store.status(), frames});
   if (!stopped) {nextTick = performance.now() + FRAME_MS; scheduleTick(performance.now());}
 }
