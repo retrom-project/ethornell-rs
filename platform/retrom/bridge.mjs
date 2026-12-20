@@ -155,8 +155,13 @@ export async function create(options) {
         } else if (message.type === "result") {
           const call = pending.get(message.id); pending.delete(message.id);
           if (message.error) call?.reject(new Error(message.error)); else call?.resolve(message.value);
-        } else if (message.type === "failure") failure(new Error(message.error));
-        else if (message.type === "exit") onExit?.();
+        } else if (message.type === "failure") {
+          const error = new Error(message.error);
+          const startCall = pending.get(0);
+          if (startCall) {pending.delete(0); startCall.reject(error);}
+          failure(error);
+        }
+        else if (message.type === "exit") onExit?.(message.reason);
         else if (message.type === "dialog") void showDialog(message, command).catch(failure);
       };
     });

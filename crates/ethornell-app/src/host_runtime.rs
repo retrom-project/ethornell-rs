@@ -124,6 +124,8 @@ pub(super) struct HostServices {
     retries: BTreeMap<u64, (String, String)>,
     fatal: Option<String>,
     last_message: Option<String>,
+    exit_reason: Option<String>,
+    recent_bootstrap_calls: VecDeque<String>,
     pub(super) input_trace: bool,
     input_trace_count: u32,
 }
@@ -136,6 +138,28 @@ impl HostServices {
         if !text.trim().is_empty() {
             self.last_message = Some(text.to_string());
         }
+    }
+
+    pub(super) fn record_exit_reason(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if !reason.trim().is_empty() {
+            self.exit_reason = Some(reason);
+        }
+    }
+
+    pub(super) fn record_bootstrap_call(&mut self, entry: impl Into<String>) {
+        const MAX_RECENT_BOOTSTRAP_CALLS: usize = 12;
+        if self.recent_bootstrap_calls.len() >= MAX_RECENT_BOOTSTRAP_CALLS {
+            self.recent_bootstrap_calls.pop_front();
+        }
+        self.recent_bootstrap_calls.push_back(entry.into());
+    }
+
+    pub(super) fn recent_bootstrap_calls(&self) -> Vec<&str> {
+        self.recent_bootstrap_calls
+            .iter()
+            .map(String::as_str)
+            .collect()
     }
 
     #[cfg(target_os = "vita")]
@@ -564,8 +588,15 @@ impl HostRuntime {
     /// engine clock and what the presenter has to draw.
     pub fn diagnostics(&self) -> String {
         let report = self.runtime.last_report.as_ref();
+        let recent: Vec<&str> = match report {
+            Some(r) if !r.recent_trace.is_empty() => {
+                r.recent_trace.iter().rev().take(16).map(String::as_str).collect()
+            }
+            _ => self.runtime.api.host.recent_bootstrap_calls(),
+        };
+        let exit_reason = self.human_exit_reason();
         format!(
-            "stop={:?} pc={} offset={:?} steps={} time_ms={} screen={}x{} abi={:?} last_native={:?} last_message={:?} surfaces={} textures={} renderer={} pending={} program={:?} vm={:?} image_bytes={} blob_bytes={} program_cache={} cached_instructions={} vm_programs={} vm_instructions={} movies={:?} engine_frames={} recent={:?}",
+            "stop={:?} pc={} offset={:?} steps={} time_ms={} screen={}x{} abi={:?} last_native={:?} last_message={:?} exit_reason={:?} surfaces={} textures={} renderer={} pending={} program={:?} vm={:?} image_bytes={} blob_bytes={} program_cache={} cached_instructions={} vm_programs={} vm_instructions={} movies={:?} engine_frames={} recent={:?}",
             report.map(|r| r.stop_reason),
             report.map_or(0, |r| r.pc),
             report.and_then(|r| r.offset),
@@ -576,6 +607,7 @@ impl HostRuntime {
             self.runtime.api.bp_profile,
             self.runtime.api.last_native_call,
             self.runtime.api.host.last_message.as_deref(),
+            exit_reason.as_deref(),
             self.runtime.api.graph_surfaces.len(),
             self.textures.len(),
             self.renderer.is_some(),
@@ -610,7 +642,7 @@ impl HostRuntime {
                 .sum::<usize>(),
             self.runtime.api.graph_effects.movie_diagnostics(),
             self.engine_frames,
-            report.map(|r| r.recent_trace.iter().rev().take(16).collect::<Vec<_>>()),
+            recent,
         )
     }
     /// The game text font, for renderers the host builds itself.
@@ -1006,6 +1038,50 @@ impl HostRuntime {
                 .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
         self.sync_audio()
     }
+    fn is_early_startup_exit(&self) -> bool {
+        !self.runtime.api.quit_requested
+            && self.engine_frames <= 5
+            && self.runtime.api.graph_surfaces.is_empty()
+            && self.runtime.last_report.as_ref().is_some_and(|r| {
+                matches!(
+                    r.stop_reason,
+                    ethornell_vm::VmStopReason::InterpreterTerminated
+                        | ethornell_vm::VmStopReason::Completed
+                )
+            })
+    }
+
+    fn human_exit_reason(&self) -> Option<String> {
+        if let Some(message) = self.runtime.api.host.last_message.as_deref() {
+            return Some(message.to_string());
+        }
+        if let Some(reason) = self.runtime.api.host.exit_reason.as_deref() {
+            return Some(reason.to_string());
+        }
+        if !self.is_early_startup_exit() {
+            return None;
+        }
+        let report = self.runtime.last_report.as_ref();
+        let program = report.map(|r| r.program.as_str()).unwrap_or("<none>");
+        let pc = report.map_or(0, |r| r.pc);
+        let opcode = self
+            .runtime
+            .api
+            .last_native_call
+            .map(|o| format!("{:02X}:{:02X}", o.group, o.id))
+            .unwrap_or_else(|| "none".to_string());
+        let recent = self.runtime.api.host.recent_bootstrap_calls();
+        let trail = if recent.is_empty() {
+            String::new()
+        } else {
+            format!("; recent calls: {}", recent.join(" -> "))
+        };
+        Some(format!(
+            "startup script {program} terminated at pc={pc} before presenting any frame without showing a message (last_native={opcode}, abi={:?}; likely a startup guard check, missing install/media data, or game-id sentinel file){trail}",
+            self.runtime.api.bp_profile,
+        ))
+    }
+
     fn exit_summary(&self) -> String {
         let report = self.runtime.last_report.as_ref();
         let stop = report.map(|r| r.stop_reason);
@@ -1017,13 +1093,17 @@ impl HostRuntime {
             .api
             .last_native_call
             .map(|o| format!("{:02X}:{:02X}", o.group, o.id));
+        let reason = self.human_exit_reason();
+        let recent = self.runtime.api.host.recent_bootstrap_calls();
         format!(
-            "stop={stop:?} program={program} pc={pc} offset={offset:?} abi={:?} frames={} surfaces={} last_native={} last_message={:?}",
+            "stop={stop:?} program={program} pc={pc} offset={offset:?} abi={:?} frames={} surfaces={} last_native={} last_message={:?} reason={:?} recent={:?}",
             self.runtime.api.bp_profile,
             self.engine_frames,
             self.runtime.api.graph_surfaces.len(),
             opcode.as_deref().unwrap_or("none"),
             self.runtime.api.host.last_message.as_deref(),
+            reason.as_deref(),
+            recent,
         )
     }
 
@@ -1032,14 +1112,20 @@ impl HostRuntime {
             return;
         }
         self.closed = true;
+        let early_exit = self.is_early_startup_exit();
+        let reason = self.human_exit_reason();
         let summary = self.exit_summary();
-        if self.runtime.last_report.as_ref().is_some_and(|r| {
-            r.stop_reason == ethornell_vm::VmStopReason::InterpreterTerminated
-        }) && self.engine_frames <= 5
-            && self.runtime.api.graph_surfaces.is_empty()
-        {
+        if early_exit {
             tracing::warn!(%summary, "interpreter terminated before presenting any frame");
         }
+        let text = if early_exit {
+            match reason {
+                Some(reason) => format!("{reason} | {summary}"),
+                None => summary,
+            }
+        } else {
+            summary
+        };
         self.runtime.vm.cancel_host_requests();
         self.runtime.api.host.pending.clear();
         self.runtime.api.host.dialogs.clear();
@@ -1047,8 +1133,8 @@ impl HostRuntime {
         self.runtime.api.host.events.push_back(HostEvent {
             kind: 3,
             request_id: 0,
-            code: 0,
-            text: summary,
+            code: i32::from(early_exit),
+            text,
         });
     }
     pub fn request_close(&mut self) -> Result<()> {
@@ -2247,6 +2333,7 @@ mod tests {
         }
         let exit_event = exit_event
             .unwrap_or_else(|| panic!("expected kind=3 exit event; diag={}", host.diagnostics()));
+        assert_eq!(exit_event.code, 1, "early exit before first frame must set code=1");
         assert!(exit_event.text.contains("InterpreterTerminated"), "{}", exit_event.text);
         assert!(exit_event.text.contains("program=system.arc:ipl._bp"), "{}", exit_event.text);
         assert!(exit_event.text.contains("pc=1"), "{}", exit_event.text);
@@ -2262,6 +2349,160 @@ mod tests {
         assert!(diag.contains("missing install directory"), "{diag}");
 
         drop(host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn silent_early_startup_exit_emits_human_readable_reason_and_recent_calls() {
+        static N: AtomicU64 = AtomicU64::new(0);
+        fn make_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PackFile    ");
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            let mut offset = 0u32;
+            for (name, data) in entries {
+                let mut entry = [0u8; 32];
+                entry[..name.len()].copy_from_slice(name.as_bytes());
+                entry[16..20].copy_from_slice(&offset.to_le_bytes());
+                entry[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&entry);
+                offset += data.len() as u32;
+            }
+            for (_, data) in entries {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+
+        // Case 1: silent early exit (no message_box) synthesizes readable reason + recent calls.
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-silent-early-exit-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let resource = root.join("resource");
+        let user = root.join("user");
+        std::fs::create_dir_all(&resource).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(
+            resource.join("system.arc"),
+            make_pack(&[("ipl._bp", &[0x80, 0x6a, 0x17])]),
+        )
+        .unwrap();
+        let mut host = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: user.clone(),
+            font_path: std::env::var_os("ETHORNELL_FONT").map(PathBuf::from),
+            font_data: None,
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        host.scope(|host| -> Result<()> {
+            host.engine_frames += 1;
+            let mut input = None;
+            let _ = runtime_frontend::drive_runtime_frame_checked(
+                &mut host.runtime,
+                &mut host.input_queue,
+                &mut input,
+                RuntimeFramePacing,
+                16,
+                16,
+                None,
+                "test",
+                false,
+            )?;
+            if host.runtime.api.quit_requested || host.runtime.normal_root_completion() {
+                host.close();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut exit_event = None;
+        while let Some(ev) = host.poll_event() {
+            if ev.kind == 3 {
+                exit_event = Some(ev);
+            }
+        }
+        let exit_event = exit_event.expect("expected kind=3 exit event");
+        assert_eq!(exit_event.code, 1, "silent early exit must set code=1");
+        assert!(
+            exit_event
+                .text
+                .contains("before presenting any frame without showing a message"),
+            "{}",
+            exit_event.text
+        );
+        assert!(
+            exit_event.text.contains("80:6A(Sys80_6A_TerminateInterpreter)"),
+            "{}",
+            exit_event.text
+        );
+        let diag = host.diagnostics();
+        assert!(diag.contains("exit_reason=Some("), "{diag}");
+        assert!(diag.contains("80:6A(Sys80_6A_TerminateInterpreter)"), "{diag}");
+        drop(host);
+
+        // Case 2: game-id sentinel file present records explicit human-readable reason even under FilePolicy.
+        std::fs::write(resource.join("Tayutama2TV"), b"").unwrap();
+        let mut sentinel_host = HostRuntime::create(HostConfig {
+            resource_root: resource,
+            user_root: user,
+            font_path: std::env::var_os("ETHORNELL_FONT").map(PathBuf::from),
+            font_data: None,
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        sentinel_host
+            .scope(|host| -> Result<()> {
+                host.engine_frames += 1;
+                let mut input = None;
+                let _ = runtime_frontend::drive_runtime_frame_checked(
+                    &mut host.runtime,
+                    &mut host.input_queue,
+                    &mut input,
+                    RuntimeFramePacing,
+                    16,
+                    16,
+                    None,
+                    "test",
+                    false,
+                )?;
+                if host.runtime.api.quit_requested || host.runtime.normal_root_completion() {
+                    host.close();
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut sentinel_event = None;
+        while let Some(ev) = sentinel_host.poll_event() {
+            if ev.kind == 3 {
+                sentinel_event = Some(ev);
+            }
+        }
+        let sentinel_event = sentinel_event.expect("expected sentinel kind=3 exit event");
+        assert_eq!(sentinel_event.code, 1);
+        assert!(
+            sentinel_event.text.contains("sentinel file named after game id (Tayutama2TV)"),
+            "{}",
+            sentinel_event.text
+        );
+        drop(sentinel_host);
         let _ = std::fs::remove_dir_all(root);
     }
 }
