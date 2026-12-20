@@ -85,24 +85,26 @@ impl NativeVersion {
         Ok(result)
     }
 
-    fn fused(self, width: usize, complete: bool, compact: bool) -> Result<bool> {
-        // 1.685.3 and NSM 1.686.4 omit D4..DF, unlike Triple Pairing 1.687.
-        // All three have the x64 E2/E8..EA/F0..F2/F4/F5/F7..FB fused family
-        // and the same audited native contracts. No import name or game-name
-        // whitelist.
+    fn fused(self, width: usize, complete: bool, compact: bool, verified_x64_abi: bool) -> Result<bool> {
+        // 1.685.3, 1.686.2 and NSM 1.686.4 omit D4..DF, unlike Triple Pairing
+        // 1.687; pre-compact x64 builds such as 1.683.4 share the exact same
+        // x64 ModernFused syscall dispatch tables (7F/81/90:9A/91/92/B0:C5/D0).
+        // Structural PE table/handler verification confirms the ABI directly
+        // rather than relying on a fragile per-patch allowlist; known audited
+        // versions still enforce layout consistency against version metadata.
         let audited = matches!(
             self.engine,
-            Some([1, 685, 3, 0] | [1, 686, 4, 0] | [1, 687, 0, 0])
+            Some([1, 685, 3, 0] | [1, 686, 2, 0] | [1, 686, 4, 0] | [1, 687, 0, 0])
         );
         if audited && (width != 8 || !compact || self.compatibility.is_some_and(|c| c != [1, 72])) {
             return Err(unsupported(
-                "declared 1.685.3/1.686.4/1.687 conflicts with native dispatch layout",
+                "declared 1.685.3/1.686.2/1.686.4/1.687 conflicts with native dispatch layout",
             ));
         }
-        if width == 8 && compact && !complete && !audited {
+        if width == 8 && compact && !complete && !audited && !verified_x64_abi {
             return Err(unsupported("unreviewed compact native ABI build"));
         }
-        let fused = complete || (audited && compact);
+        let fused = complete || (compact && (audited || verified_x64_abi)) || (width == 8 && verified_x64_abi);
         if fused && self.compatibility.is_some_and(|c| c != [1, 72]) {
             return Err(unsupported("fused dispatch conflicts with declared compatibility"));
         }
@@ -296,11 +298,11 @@ impl<'a> Executable<'a> {
     }
 
     fn read_group_table(&self, va: u64) -> Option<Vec<u64>> {
-        if self.width != 4 {
+        if !matches!(self.width, 4 | 8) {
             return None;
         }
         let rva = u32::try_from(va.checked_sub(self.base)?).ok()?;
-        let size = 256 * 4;
+        let size = 256 * self.width;
         for section in self.pe.section_headers() {
             if section.Characteristics & 0x20000000 != 0 {
                 continue;
@@ -317,8 +319,12 @@ impl<'a> Executable<'a> {
             };
             let mut entries = Vec::with_capacity(256);
             let mut valid = 0usize;
-            for chunk in table.chunks_exact(4) {
-                let ptr = u64::from(u32::from_le_bytes(chunk.try_into().unwrap()));
+            for chunk in table.chunks_exact(self.width) {
+                let ptr = if self.width == 4 {
+                    u64::from(u32::from_le_bytes(chunk.try_into().unwrap()))
+                } else {
+                    u64::from_le_bytes(chunk.try_into().unwrap())
+                };
                 if ptr != 0 {
                     if self.code(ptr).is_none() {
                         return None;
@@ -335,14 +341,149 @@ impl<'a> Executable<'a> {
     fn group_table(&self, bp_table: &[u64], group: usize) -> Option<Vec<u64>> {
         let handler = *bp_table.get(group)?;
         let code = self.code(handler)?;
-        let code = &code[..code.len().min(128)];
-        for bytes in code.windows(4) {
-            let candidate = u64::from(u32::from_le_bytes(bytes.try_into().unwrap()));
-            if let Some(table) = self.read_group_table(candidate) {
-                return Some(table);
+        if self.width == 4 {
+            let code = &code[..code.len().min(128)];
+            for bytes in code.windows(4) {
+                let candidate = u64::from(u32::from_le_bytes(bytes.try_into().unwrap()));
+                if let Some(table) = self.read_group_table(candidate) {
+                    return Some(table);
+                }
+            }
+            return None;
+        }
+        let code = &code[..code.len().min(160)];
+        for (offset, bytes) in code.windows(7).enumerate() {
+            if matches!(bytes[0], 0x48 | 0x4c)
+                && bytes[1] == 0x8d
+                && (bytes[2] & 0xc7) == 0x05
+            {
+                let disp = i32::from_le_bytes(bytes[3..7].try_into().unwrap());
+                let Some(candidate) = handler
+                    .checked_add(offset as u64 + 7)
+                    .and_then(|next| next.checked_add_signed(i64::from(disp)))
+                else {
+                    continue;
+                };
+                if let Some(table) = self.read_group_table(candidate) {
+                    return Some(table);
+                }
             }
         }
         None
+    }
+
+    fn handler_slice(&self, function: u64, table: &[u64], limit: usize) -> Option<&'a [u8]> {
+        let bytes = self.code(function)?;
+        let next_cap = table
+            .iter()
+            .copied()
+            .filter(|&va| va > function)
+            .min()
+            .and_then(|next| usize::try_from(next - function).ok())
+            .unwrap_or(limit);
+        let mut slice = &bytes[..bytes.len().min(limit).min(next_cap)];
+        for i in 0..slice.len().saturating_sub(1) {
+            if slice[i] == 0xc3
+                && (slice[i + 1] == 0xcc
+                    || (i + 2 < slice.len() && slice[i + 1] == 0x90 && slice[i + 2] == 0x90))
+            {
+                slice = &slice[..=i];
+                break;
+            }
+        }
+        Some(slice)
+    }
+
+    /// Structurally verify that an x64 BP dispatch table exposes the audited
+    /// `ModernFused` syscall dispatch tables (secondary `7F` buffer table,
+    /// `81`/`91`/`92`/`B0`/`D0` extension slots, and status-returning `90:9A`),
+    /// and when the 14 compact fused BP opcodes (`E2/E8..EA/F0..F2/F4/F5/F7..FB`)
+    /// are present, verify their x64 frame-tag (`bts reg, 29`), packed width
+    /// (`shr reg, 14` / `& 0x3fff`), and multiply shapes.
+    fn verify_x64_modern_fused(&self, bp_table: &[u64], compact: bool) -> bool {
+        if self.width != 8 {
+            return false;
+        }
+        let has_all = |table: &[u64], slots: &[usize]| slots.iter().all(|&i| table[i] != 0);
+        let Some(push_int) = self
+            .calls_in_table_handler(bp_table[0], bp_table, 64)
+            .last()
+            .copied()
+        else {
+            return false;
+        };
+        let Some(t7f) = self.group_table(bp_table, 0x7f) else {
+            return false;
+        };
+        let Some(t81) = self.group_table(bp_table, 0x81) else {
+            return false;
+        };
+        let Some(t90) = self.group_table(bp_table, 0x90) else {
+            return false;
+        };
+        let Some(t91) = self.group_table(bp_table, 0x91) else {
+            return false;
+        };
+        let Some(t92) = self.group_table(bp_table, 0x92) else {
+            return false;
+        };
+        let Some(tb0) = self.group_table(bp_table, 0xb0) else {
+            return false;
+        };
+        let Some(td0) = self.group_table(bp_table, 0xd0) else {
+            return false;
+        };
+        let tables_ok = has_all(
+            &t7f,
+            &[0x00, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x88, 0x89, 0x8a, 0x8b],
+        ) && has_all(
+            &t81,
+            &[
+                0x00, 0x06, 0x20, 0x21, 0x27, 0x34, 0x48, 0x66, 0x67, 0x6c, 0x80, 0x8c, 0x8d,
+                0x8e, 0x8f, 0xb8, 0xb9, 0xd8, 0xda,
+            ],
+        ) && t90[0x9a] != 0
+            && self
+                .calls_in_table_handler(t90[0x9a], &t90, 256)
+                .contains(&push_int)
+            && has_all(&t91, &[0x04, 0xbc, 0xbd, 0xf8, 0xf9, 0xfa, 0xfb])
+            && has_all(&t92, &[0x94, 0x95])
+            && has_all(
+                &tb0,
+                &[
+                    0x12, 0x1b, 0x1e, 0x1f, 0x2a, 0x60, 0x61, 0x62, 0x63, 0x66, 0x67, 0x68, 0x6a,
+                    0x6c, 0x6d, 0x6f, 0xc5, 0xc8, 0xcf,
+                ],
+            )
+            && has_all(
+                &td0,
+                &[0x62, 0x63, 0x71, 0x7b, 0xc0, 0xc1, 0xc2, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8],
+            );
+        if !tables_ok {
+            return false;
+        }
+        if !compact {
+            return true;
+        }
+        let has_bts29 = |s: &[u8]| {
+            s.windows(4)
+                .any(|w| w[0] == 0x0f && w[1] == 0xba && (0xe8..=0xef).contains(&w[2]) && w[3] == 0x1d)
+        };
+        let has_shr14 = |s: &[u8]| {
+            s.windows(3)
+                .any(|w| w[0] == 0xc1 && (0xe8..=0xef).contains(&w[1]) && w[2] == 0x0e)
+        };
+        let has_mask3fff = |s: &[u8]| s.windows(4).any(|w| w == [0xff, 0x3f, 0x00, 0x00]);
+        let has_imul = |s: &[u8]| s.windows(2).any(|w| w == [0x0f, 0xaf]);
+        let packed_ops = [0xe2, 0xe8, 0xe9, 0xea, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xf7, 0xfa, 0xfb];
+        let mul_ops = [0xf4, 0xf5, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb];
+        packed_ops.iter().all(|&op| {
+            self.handler_slice(bp_table[op], bp_table, 320)
+                .is_some_and(|s| has_bts29(s) && has_shr14(s) && has_mask3fff(s))
+        }) && mul_ops.iter().all(|&op| {
+            self.handler_slice(bp_table[op], bp_table, 320)
+                .is_some_and(|s| has_bts29(s) && has_imul(s))
+        })
     }
 
     fn calls_bounded(&self, function: u64, limit: usize) -> Vec<u64> {
@@ -769,7 +910,10 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     }
     let complete = tables.iter().any(|t| [0xd4,0xd5,0xd6,0xd7,0xd8,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xf4,0xf5,0xfa,0xfb].iter().all(|&i| exe.code(t[i]).is_some()));
     let compact = tables.iter().any(|t| [0xe2,0xe8,0xe9,0xea,0xf0,0xf1,0xf2,0xf4,0xf5,0xf7,0xf8,0xf9,0xfa,0xfb].iter().all(|&i| exe.code(t[i]).is_some()));
-    let fused_bp = version.fused(width, complete, compact)?;
+    let verified_x64_abi = width == 8
+        && modern_tags
+        && matched_bp_table.is_some_and(|table| exe.verify_x64_modern_fused(table, compact));
+    let fused_bp = version.fused(width, complete, compact, verified_x64_abi)?;
     if fused_bp && !modern_tags {
         return Err(unsupported("fused dispatch conflicts with BP pointer layout"));
     }
@@ -912,6 +1056,156 @@ where
 pub(super) enum ProfileInspection {
     Confirmed,
     Unavailable(Option<EthornellError>),
+}
+
+/// Static audit result for a native BGI executable image (read as bounded PE
+/// data without loading or executing it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeProfileAudit {
+    /// Not an Ethornell executable.
+    Ignored,
+    /// Confirmed Ethornell executable and resolved ABI capabilities.
+    Confirmed {
+        engine: Option<[u16; 4]>,
+        compatibility: Option<[u16; 2]>,
+        abi: ethornell_vm::NativeAbiProfile,
+        modern_tags: bool,
+        fused_bp: bool,
+        regions: Option<(u32, u32)>,
+        sound_channels: Option<usize>,
+        has_display_modes: bool,
+        legacy_graph_extensions: bool,
+        unicode_glyph_bridge: bool,
+        legacy_utf8_strings: bool,
+        abi_extensions: ethornell_vm::NativeAbiExtensions,
+    },
+    /// Carries Ethornell's version resource, but its BP dispatch layout cannot
+    /// be confirmed from the on-disk image (for example, packed executable or
+    /// launcher stub).
+    MissingDispatchLayout {
+        engine: Option<[u16; 4]>,
+        compatibility: Option<[u16; 2]>,
+        error: String,
+        has_display_modes: bool,
+    },
+}
+
+fn selected_abi(caps: &Capabilities) -> ethornell_vm::NativeAbiProfile {
+    let mut abi = ethornell_vm::NativeAbiProfile::Tayutama;
+    if caps.legacy_graph_extensions && abi == ethornell_vm::NativeAbiProfile::Tayutama {
+        abi = ethornell_vm::NativeAbiProfile::Anipani;
+    }
+    if caps.legacy_utf8_strings && abi == ethornell_vm::NativeAbiProfile::Tayutama {
+        abi = ethornell_vm::NativeAbiProfile::Amachoco;
+    }
+    if caps.modern_tags {
+        abi = if caps.fused_bp {
+            ethornell_vm::NativeAbiProfile::ModernFused
+        } else {
+            ethornell_vm::NativeAbiProfile::Modern
+        };
+    }
+    abi
+}
+
+/// Inspect raw executable bytes as bounded PE data and return the static
+/// native profile audit result.
+pub fn audit_executable_bytes(bytes: &[u8]) -> Result<NativeProfileAudit> {
+    match inspect_outcome(bytes)? {
+        InspectOutcome::Ignored => Ok(NativeProfileAudit::Ignored),
+        InspectOutcome::Detected(caps) => Ok(NativeProfileAudit::Confirmed {
+            engine: caps.version.engine,
+            compatibility: caps.version.compatibility,
+            abi: selected_abi(&caps),
+            modern_tags: caps.modern_tags,
+            fused_bp: caps.fused_bp,
+            regions: caps.regions,
+            sound_channels: caps.sound,
+            has_display_modes: caps.display_modes.is_some(),
+            legacy_graph_extensions: caps.legacy_graph_extensions,
+            unicode_glyph_bridge: caps.unicode_glyph_bridge,
+            legacy_utf8_strings: caps.legacy_utf8_strings,
+            abi_extensions: caps.abi_extensions,
+        }),
+        InspectOutcome::MissingDispatchLayout {
+            version,
+            error,
+            display_modes,
+        } => Ok(NativeProfileAudit::MissingDispatchLayout {
+            engine: version.engine,
+            compatibility: version.compatibility,
+            error: error.to_string(),
+            has_display_modes: display_modes.is_some(),
+        }),
+    }
+}
+
+/// Inspect all non-installer `.exe` files in a game directory using the same
+/// resolution rules as runtime startup.
+pub fn audit_game_dir(root: &Path) -> Result<NativeProfileAudit> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".exe"))
+        .take(16)
+        .collect();
+    names.retain(|name| {
+        let name = name.to_ascii_lowercase();
+        !(name.contains("uninst")
+            || name.contains("setup")
+            || name == "bhvc.exe"
+            || name == "bgiforinstalling.exe")
+    });
+    names.sort();
+    let mut remaining = 64 * 1024 * 1024u64;
+    let detected = resolve_capabilities(names, |name| {
+        let path = root.join(name);
+        use std::io::Read;
+        let Some(bytes) = std::fs::File::open(path).ok().and_then(|file| {
+            if !file
+                .metadata()
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() <= remaining)
+            {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            file.take(remaining + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 <= remaining).then_some(bytes)
+        }) else {
+            return Ok(InspectOutcome::Ignored);
+        };
+        remaining = remaining.saturating_sub(bytes.len() as u64);
+        inspect_outcome(&bytes)
+    })?;
+    match detected {
+        ExecutableCapabilities::Confirmed(caps) => Ok(NativeProfileAudit::Confirmed {
+            engine: caps.version.engine,
+            compatibility: caps.version.compatibility,
+            abi: selected_abi(&caps),
+            modern_tags: caps.modern_tags,
+            fused_bp: caps.fused_bp,
+            regions: caps.regions,
+            sound_channels: caps.sound,
+            has_display_modes: caps.display_modes.is_some(),
+            legacy_graph_extensions: caps.legacy_graph_extensions,
+            unicode_glyph_bridge: caps.unicode_glyph_bridge,
+            legacy_utf8_strings: caps.legacy_utf8_strings,
+            abi_extensions: caps.abi_extensions,
+        }),
+        ExecutableCapabilities::Unavailable {
+            error: Some(error),
+            display_modes,
+        } => Ok(NativeProfileAudit::MissingDispatchLayout {
+            engine: None,
+            compatibility: None,
+            error: error.to_string(),
+            has_display_modes: display_modes.is_some(),
+        }),
+        ExecutableCapabilities::Unavailable { error: None, .. } => Ok(NativeProfileAudit::Ignored),
+    }
 }
 
 pub(super) fn apply(
@@ -1147,33 +1441,44 @@ mod tests {
     fn compatibility_baseline_does_not_collapse_distinct_builds() {
         let himanatsu = NativeVersion::read(Some([1,571,1,0]), Some("Version : 1.571.1\r\nCompatibility : 1.71")).unwrap();
         assert_eq!(himanatsu.compatibility, Some([1,71]));
-        assert!(!himanatsu.fused(4, false, false).unwrap());
+        assert!(!himanatsu.fused(4, false, false, false).unwrap());
         let pure = NativeVersion::read(Some([1,610,1,0]), Some("Version : 1.610.1\r\nCompatibility : 1.72")).unwrap();
         assert_eq!(pure.compatibility, Some([1,72]));
         let older = NativeVersion::read(Some([1,653,3,0]), Some("Version : 1.653.3 - Compatibility : 1.72")).unwrap();
+        let b1683 = NativeVersion::read(Some([1,683,4,0]), Some("Version : 1.683.4 - Compatibility : 1.72")).unwrap();
         let b1685 = NativeVersion::read(Some([1,685,3,0]), Some("Version : 1.685.3 - Compatibility : 1.72")).unwrap();
+        let b1686_2 = NativeVersion::read(Some([1,686,2,0]), Some("Version : 1.686.2 - Compatibility : 1.72")).unwrap();
         let nsm = NativeVersion::read(Some([1,686,4,0]), Some("Version : 1.686.4 - Compatibility : 1.72")).unwrap();
         let triple = NativeVersion::read(Some([1,687,0,0]), Some("Version : 1.687 - Compatibility : 1.72")).unwrap();
+        let future = NativeVersion::read(Some([1,689,0,0]), Some("Version : 1.689.0 - Compatibility : 1.72")).unwrap();
         assert_eq!(older.compatibility, nsm.compatibility);
         assert_eq!(b1685.compatibility, nsm.compatibility);
-        assert!(!older.fused(4, false, false).unwrap());
-        assert!(b1685.fused(8, false, true).unwrap());
-        assert!(b1685.fused(4, false, true).is_err());
-        assert!(b1685.fused(8, false, false).is_err());
-        assert!(nsm.fused(8, false, true).unwrap());
-        assert!(triple.fused(8, true, true).unwrap());
-        assert!(nsm.fused(4, false, true).is_err());
-        assert!(nsm.fused(8, false, false).is_err());
+        assert!(!older.fused(4, false, false, false).unwrap());
+        assert!(!b1683.fused(8, false, false, false).unwrap());
+        assert!(b1683.fused(8, false, false, true).unwrap());
+        assert!(b1685.fused(8, false, true, false).unwrap());
+        assert!(b1685.fused(4, false, true, false).is_err());
+        assert!(b1685.fused(8, false, false, false).is_err());
+        assert!(b1686_2.fused(8, false, true, true).unwrap());
+        assert!(b1686_2.fused(4, false, true, false).is_err());
+        assert!(b1686_2.fused(8, false, false, false).is_err());
+        assert!(nsm.fused(8, false, true, false).unwrap());
+        assert!(triple.fused(8, true, true, false).unwrap());
+        assert!(nsm.fused(4, false, true, false).is_err());
+        assert!(nsm.fused(8, false, false, false).is_err());
+        // Unreviewed compact x64 build fails unless structurally verified.
+        assert!(future.fused(8, false, true, false).is_err());
+        assert!(future.fused(8, false, true, true).unwrap());
         assert!(NativeVersion::read(Some([1,687,0,0]), Some("Version : 1.686.4 - Compatibility : 1.72")).is_err());
         assert!(NativeVersion::read(None, Some("Version : 1.687 - Compatibility : 1.73")).is_err());
         assert!(NativeVersion::read(None, Some("Version : 1.687 - Compatibility : 1.72.0")).is_err());
         assert_eq!(NativeVersion::read(Some([1,69,444,2]), Some("ver 1.69 ( build : 444.2 )")).unwrap().engine, Some([1,69,444,2]));
         let missing_compat = NativeVersion::read(Some([1,686,4,0]), Some("Version : 1.686.4")).unwrap();
         assert_eq!(missing_compat.compatibility, None);
-        assert!(missing_compat.fused(8, false, true).unwrap());
+        assert!(missing_compat.fused(8, false, true, false).unwrap());
         let missing_metadata = NativeVersion::read(None, None).unwrap();
         assert_eq!(missing_metadata, NativeVersion::default());
-        assert!(!NativeVersion::default().fused(4, false, false).unwrap());
+        assert!(!NativeVersion::default().fused(4, false, false, false).unwrap());
     }
 
     #[test]
@@ -1183,7 +1488,7 @@ mod tests {
         let caps = inspect(&bytes).unwrap().expect("native runtime configuration");
         eprintln!("{caps:?}");
         match caps.version.engine {
-            Some([1,685,3,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
+            Some([1,683,4,0] | [1,685,3,0] | [1,686,2,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
             Some([1,653,3,0] | [1,69,0,0]) => assert!(!caps.fused_bp),
             _ => (),
         }
@@ -1569,5 +1874,371 @@ mod tests {
         assert!(caps.abi_extensions.sys81_8c);
         assert!(!caps.abi_extensions.graph90_cd_two_arg);
         assert!(caps.abi_extensions.graph91_mf_movie);
+    }
+
+    #[derive(Clone, Copy)]
+    struct SyntheticPe64Spec {
+        version: [u16; 4],
+        version_text: &'static str,
+        compact_slots: bool,
+        valid_compact_handlers: bool,
+        verified_x64_tables: bool,
+        g90_9a_pushes: bool,
+    }
+
+    fn build_synthetic_pe64(spec: SyntheticPe64Spec) -> Vec<u8> {
+        const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+        const TEXT_RVA: u32 = 0x1000;
+        const DATA_RVA: u32 = 0x3000;
+        const RSRC_RVA: u32 = 0x9000;
+        const TEXT_RAW: usize = 0x200;
+        const DATA_RAW: usize = 0x2200;
+        const RSRC_RAW: usize = 0x7200;
+
+        fn align4(v: usize) -> usize {
+            (v + 3) & !3
+        }
+        fn wide(s: &str) -> Vec<u8> {
+            s.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        }
+        fn version_block(key: &str, vtype: u16, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+            let name = wide(key);
+            let val_off = align4(6 + name.len());
+            let child_off = align4(val_off + value.len());
+            let total = child_off + children.iter().map(|c| align4(c.len())).sum::<usize>();
+            let mut buf = vec![0u8; total];
+            buf[0..2].copy_from_slice(&(total as u16).to_le_bytes());
+            let vlen = if vtype == 1 { value.len() / 2 } else { value.len() };
+            buf[2..4].copy_from_slice(&(vlen as u16).to_le_bytes());
+            buf[4..6].copy_from_slice(&vtype.to_le_bytes());
+            buf[6..6 + name.len()].copy_from_slice(&name);
+            buf[val_off..val_off + value.len()].copy_from_slice(value);
+            let mut pos = child_off;
+            for c in children {
+                buf[pos..pos + c.len()].copy_from_slice(c);
+                pos += align4(c.len());
+            }
+            buf
+        }
+
+        let mut pe = vec![0u8; 0x7a00];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x86..0x88].copy_from_slice(&3u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0x00f0u16.to_le_bytes()); // PE32+ optional header size
+        pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+
+        let opt = 0x98usize;
+        pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        pe[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        for (at, val) in [
+            (4, 0x2000u32),
+            (8, 0x5000),
+            (16, TEXT_RVA),
+            (20, TEXT_RVA),
+            (32, 0x1000),
+            (36, 0x200),
+            (56, 0xa000),
+            (60, 0x200),
+            (108, 16),
+        ] {
+            pe[opt + at..opt + at + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        pe[opt + 40..opt + 42].copy_from_slice(&6u16.to_le_bytes());
+        pe[opt + 48..opt + 50].copy_from_slice(&6u16.to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+
+        let sections: [(&[u8], u32, u32, u32, u32); 3] = [
+            (b".text\0\0\0", TEXT_RVA, TEXT_RAW as u32, 0x2000, 0x6000_0020),
+            (b".data\0\0\0", DATA_RVA, DATA_RAW as u32, 0x5000, 0xc000_0040),
+            (b".rsrc\0\0\0", RSRC_RVA, RSRC_RAW as u32, 0x0800, 0x4000_0040),
+        ];
+        for (i, (name, rva, raw, sz, flags)) in sections.into_iter().enumerate() {
+            let at = opt + 0xf0 + i * 40;
+            pe[at..at + 8].copy_from_slice(name);
+            pe[at + 8..at + 12].copy_from_slice(&sz.to_le_bytes());
+            pe[at + 12..at + 16].copy_from_slice(&rva.to_le_bytes());
+            pe[at + 16..at + 20].copy_from_slice(&sz.to_le_bytes());
+            pe[at + 20..at + 24].copy_from_slice(&raw.to_le_bytes());
+            pe[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
+        }
+
+        let va_text = |off: usize| IMAGE_BASE + u64::from(TEXT_RVA) + off as u64;
+        let va_data = |off: usize| IMAGE_BASE + u64::from(DATA_RVA) + off as u64;
+        let emit_call = |pe: &mut [u8], from_off: usize, target_off: usize| {
+            let disp = (target_off as i32) - (from_off as i32 + 5);
+            pe[TEXT_RAW + from_off] = 0xe8;
+            pe[TEXT_RAW + from_off + 1..TEXT_RAW + from_off + 5]
+                .copy_from_slice(&disp.to_le_bytes());
+        };
+        let set_entry = |pe: &mut [u8], tbl_off: usize, id: usize, fn_off: usize| {
+            let p = DATA_RAW + tbl_off + id * 8;
+            pe[p..p + 8].copy_from_slice(&va_text(fn_off).to_le_bytes());
+        };
+
+        let stub_ret = 0x00;
+        let push_int = 0x10;
+        let impl_fn = 0x20;
+        for off in [stub_ret, push_int, impl_fn] {
+            pe[TEXT_RAW + off] = 0xc3;
+            pe[TEXT_RAW + off + 1] = 0xcc;
+        }
+        let bp_00 = 0x40;
+        emit_call(&mut pe, bp_00, push_int);
+        pe[TEXT_RAW + bp_00 + 5] = 0xc3;
+        pe[TEXT_RAW + bp_00 + 6] = 0xcc;
+
+        let bp_04 = 0x60; // modern x64 tag: bts eax, 29
+        pe[TEXT_RAW + bp_04..TEXT_RAW + bp_04 + 6]
+            .copy_from_slice(&[0x0f, 0xba, 0xe8, 29, 0xc3, 0xcc]);
+
+        let h90_9a = 0x80;
+        emit_call(&mut pe, h90_9a, impl_fn);
+        if spec.g90_9a_pushes {
+            emit_call(&mut pe, h90_9a + 5, push_int);
+            pe[TEXT_RAW + h90_9a + 10] = 0xc3;
+            pe[TEXT_RAW + h90_9a + 11] = 0xcc;
+        } else {
+            pe[TEXT_RAW + h90_9a + 5] = 0xc3;
+            pe[TEXT_RAW + h90_9a + 6] = 0xcc;
+        }
+
+        // Compact fused handler templates
+        let packed_mul_fn = 0xa0;
+        if spec.valid_compact_handlers {
+            // bts eax, 29; and edx, 0x3fff; shr ebp, 14; imul ecx, edi; ret; int3
+            let seq = [
+                0x0f, 0xba, 0xe8, 0x1d,
+                0x81, 0xe2, 0xff, 0x3f, 0x00, 0x00,
+                0xc1, 0xed, 0x0e,
+                0x0f, 0xaf, 0xcf,
+                0xc3, 0xcc,
+            ];
+            pe[TEXT_RAW + packed_mul_fn..TEXT_RAW + packed_mul_fn + seq.len()]
+                .copy_from_slice(&seq);
+        } else {
+            pe[TEXT_RAW + packed_mul_fn] = 0xc3;
+            pe[TEXT_RAW + packed_mul_fn + 1] = 0xcc;
+        }
+
+        // Table offsets inside .data (each 256*8 = 0x800 bytes)
+        let bp_tbl = 0x0000usize;
+        let t7f = 0x0800usize;
+        let t81 = 0x1000usize;
+        let t90 = 0x1800usize;
+        let t91 = 0x2000usize;
+        let t92 = 0x2800usize;
+        let tb0 = 0x3000usize;
+        let td0 = 0x3800usize;
+
+        let mut cursor = 0x100usize;
+        let mut emit_group_stub = |pe: &mut [u8], tbl_off: usize| -> usize {
+            let start = cursor;
+            let disp = (va_data(tbl_off) as i64 - (va_text(start) as i64 + 7)) as i32;
+            // lea rdx, [rip + disp]; ret; int3
+            pe[TEXT_RAW + start..TEXT_RAW + start + 3].copy_from_slice(&[0x48, 0x8d, 0x15]);
+            pe[TEXT_RAW + start + 3..TEXT_RAW + start + 7].copy_from_slice(&disp.to_le_bytes());
+            pe[TEXT_RAW + start + 7] = 0xc3;
+            pe[TEXT_RAW + start + 8] = 0xcc;
+            cursor += 0x10;
+            start
+        };
+
+        let s7f = emit_group_stub(&mut pe, t7f);
+        let s81 = emit_group_stub(&mut pe, t81);
+        let s90 = emit_group_stub(&mut pe, t90);
+        let s91 = emit_group_stub(&mut pe, t91);
+        let s92 = emit_group_stub(&mut pe, t92);
+        let sb0 = emit_group_stub(&mut pe, tb0);
+        let sd0 = emit_group_stub(&mut pe, td0);
+
+        for id in [
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 16, 17, 20, 21, 22, 23, 0x7f, 0x80, 0x81, 0x90,
+            0x91, 0x92, 0xa0, 0xb0, 0xc0, 0xd0, 0xff,
+        ] {
+            let fn_off = match id {
+                0 => bp_00,
+                4 => bp_04,
+                0x7f => s7f,
+                0x81 => s81,
+                0x90 => s90,
+                0x91 => s91,
+                0x92 => s92,
+                0xb0 => sb0,
+                0xd0 => sd0,
+                _ => stub_ret,
+            };
+            set_entry(&mut pe, bp_tbl, id, fn_off);
+        }
+
+        if spec.compact_slots {
+            for id in [
+                0xe2, 0xe8, 0xe9, 0xea, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb,
+            ] {
+                set_entry(&mut pe, bp_tbl, id, packed_mul_fn);
+            }
+        }
+
+        if spec.verified_x64_tables {
+            for id in [0x00, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x88, 0x89, 0x8a, 0x8b] {
+                set_entry(&mut pe, t7f, id, stub_ret);
+            }
+            for id in [
+                0x00, 0x06, 0x20, 0x21, 0x27, 0x34, 0x48, 0x66, 0x67, 0x6c, 0x80, 0x8c, 0x8d,
+                0x8e, 0x8f, 0xb8, 0xb9, 0xd8, 0xda,
+            ] {
+                set_entry(&mut pe, t81, id, stub_ret);
+            }
+            for id in [0x00, 0x01, 0x02] {
+                set_entry(&mut pe, t90, id, stub_ret);
+            }
+            set_entry(&mut pe, t90, 0x9a, h90_9a);
+            for id in [0x04, 0xbc, 0xbd, 0xf8, 0xf9, 0xfa, 0xfb] {
+                set_entry(&mut pe, t91, id, stub_ret);
+            }
+            for id in [0x00, 0x94, 0x95] {
+                set_entry(&mut pe, t92, id, stub_ret);
+            }
+            for id in [
+                0x12, 0x1b, 0x1e, 0x1f, 0x2a, 0x60, 0x61, 0x62, 0x63, 0x66, 0x67, 0x68, 0x6a,
+                0x6c, 0x6d, 0x6f, 0xc5, 0xc8, 0xcf,
+            ] {
+                set_entry(&mut pe, tb0, id, stub_ret);
+            }
+            for id in [0x62, 0x63, 0x71, 0x7b, 0xc0, 0xc1, 0xc2, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8] {
+                set_entry(&mut pe, td0, id, stub_ret);
+            }
+        }
+
+        // RT_VERSION resource with fixed version, InternalName="Ethornell", FileVersion
+        let mut fixed = vec![0u8; 52];
+        fixed[0..4].copy_from_slice(&0xfeef_04bdu32.to_le_bytes());
+        fixed[4..8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        let ms = (u32::from(spec.version[0]) << 16) | u32::from(spec.version[1]);
+        let ls = (u32::from(spec.version[2]) << 16) | u32::from(spec.version[3]);
+        fixed[8..12].copy_from_slice(&ms.to_le_bytes());
+        fixed[12..16].copy_from_slice(&ls.to_le_bytes());
+        fixed[24..28].copy_from_slice(&0x3fu32.to_le_bytes());
+        fixed[32..36].copy_from_slice(&0x0004_0004u32.to_le_bytes());
+        fixed[36..40].copy_from_slice(&1u32.to_le_bytes());
+        let strings = version_block(
+            "StringFileInfo",
+            1,
+            &[],
+            &[version_block(
+                "040904B0",
+                1,
+                &[],
+                &[
+                    version_block("InternalName", 1, &wide("Ethornell"), &[]),
+                    version_block("FileVersion", 1, &wide(spec.version_text), &[]),
+                ],
+            )],
+        );
+        let vars = version_block(
+            "VarFileInfo",
+            1,
+            &[],
+            &[version_block("Translation", 0, &[9, 4, 0xb0, 4], &[])],
+        );
+        let ver_res = version_block("VS_VERSION_INFO", 0, &fixed, &[strings, vars]);
+
+        for (off, id, tgt) in [
+            (0usize, 16u32, 0x8000_0018u32),
+            (24, 1, 0x8000_0030),
+            (48, 0x409, 80),
+        ] {
+            pe[RSRC_RAW + off + 14..RSRC_RAW + off + 16].copy_from_slice(&1u16.to_le_bytes());
+            pe[RSRC_RAW + off + 16..RSRC_RAW + off + 20].copy_from_slice(&id.to_le_bytes());
+            pe[RSRC_RAW + off + 20..RSRC_RAW + off + 24].copy_from_slice(&tgt.to_le_bytes());
+        }
+        pe[RSRC_RAW + 80..RSRC_RAW + 84].copy_from_slice(&(RSRC_RVA + 96).to_le_bytes());
+        pe[RSRC_RAW + 84..RSRC_RAW + 88].copy_from_slice(&(ver_res.len() as u32).to_le_bytes());
+        pe[RSRC_RAW + 88..RSRC_RAW + 92].copy_from_slice(&1200u32.to_le_bytes());
+        pe[RSRC_RAW + 96..RSRC_RAW + 96 + ver_res.len()].copy_from_slice(&ver_res);
+        // PE32+ DataDirectory[2] (RESOURCE) is at opt + 112 + 2*8 = opt + 128
+        pe[opt + 128..opt + 132].copy_from_slice(&RSRC_RVA.to_le_bytes());
+        pe[opt + 132..opt + 136].copy_from_slice(&((96 + ver_res.len()) as u32).to_le_bytes());
+        pe
+    }
+
+    #[test]
+    fn structurally_verifies_x64_modern_fused_compact_and_precompact_builds() {
+        // 1.686.2 compact fused build with verified tables and handlers.
+        let pe_1686_2 = build_synthetic_pe64(SyntheticPe64Spec {
+            version: [1, 686, 2, 0],
+            version_text: "Version : 1.686.2 - Compatibility : 1.72",
+            compact_slots: true,
+            valid_compact_handlers: true,
+            verified_x64_tables: true,
+            g90_9a_pushes: true,
+        });
+        let caps = inspect(&pe_1686_2).unwrap().expect("1.686.2 PE64");
+        assert!(caps.modern_tags);
+        assert!(caps.fused_bp);
+
+        // Unlisted x64 compact build (1.688.0) succeeds when structurally verified.
+        let pe_1688_ok = build_synthetic_pe64(SyntheticPe64Spec {
+            version: [1, 688, 0, 0],
+            version_text: "Version : 1.688.0 - Compatibility : 1.72",
+            compact_slots: true,
+            valid_compact_handlers: true,
+            verified_x64_tables: true,
+            g90_9a_pushes: true,
+        });
+        let caps = inspect(&pe_1688_ok).unwrap().expect("1.688.0 verified PE64");
+        assert!(caps.fused_bp);
+
+        // Unlisted x64 compact build fails when compact handlers or tables diverge.
+        let pe_1688_bad_handlers = build_synthetic_pe64(SyntheticPe64Spec {
+            version: [1, 688, 0, 0],
+            version_text: "Version : 1.688.0 - Compatibility : 1.72",
+            compact_slots: true,
+            valid_compact_handlers: false,
+            verified_x64_tables: true,
+            g90_9a_pushes: true,
+        });
+        assert!(inspect(&pe_1688_bad_handlers).is_err());
+
+        let pe_1688_void_90_9a = build_synthetic_pe64(SyntheticPe64Spec {
+            version: [1, 688, 0, 0],
+            version_text: "Version : 1.688.0 - Compatibility : 1.72",
+            compact_slots: true,
+            valid_compact_handlers: true,
+            verified_x64_tables: true,
+            g90_9a_pushes: false,
+        });
+        assert!(inspect(&pe_1688_void_90_9a).is_err());
+
+        // 1.683.4 pre-compact x64 build with verified ModernFused syscall tables.
+        let pe_1683_4 = build_synthetic_pe64(SyntheticPe64Spec {
+            version: [1, 683, 4, 0],
+            version_text: "Version : 1.683.4 - Compatibility : 1.72",
+            compact_slots: false,
+            valid_compact_handlers: false,
+            verified_x64_tables: true,
+            g90_9a_pushes: true,
+        });
+        let caps = inspect(&pe_1683_4).unwrap().expect("1.683.4 PE64");
+        assert!(caps.modern_tags);
+        assert!(caps.fused_bp);
+
+        // Older x64 Modern build without ModernFused syscall tables stays Modern.
+        let pe_older_modern = build_synthetic_pe64(SyntheticPe64Spec {
+            version: [1, 680, 0, 0],
+            version_text: "Version : 1.680.0 - Compatibility : 1.72",
+            compact_slots: false,
+            valid_compact_handlers: false,
+            verified_x64_tables: false,
+            g90_9a_pushes: false,
+        });
+        let caps = inspect(&pe_older_modern).unwrap().expect("older Modern PE64");
+        assert!(caps.modern_tags);
+        assert!(!caps.fused_bp);
     }
 }

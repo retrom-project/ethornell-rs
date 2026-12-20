@@ -27,6 +27,7 @@ mod effects;
 mod file_policy;
 mod frame_presenter;
 mod native_profile;
+pub use native_profile::{NativeProfileAudit, audit_executable_bytes, audit_game_dir};
 mod presentation;
 mod script_api_profile;
 mod version_graph;
@@ -24811,6 +24812,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         } else {
             caption.to_string()
         };
+        self.host.record_message(text);
         if !self.native_dialog_presentation {
             tracing::warn!(
                 caption,

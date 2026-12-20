@@ -123,12 +123,19 @@ pub(super) struct HostServices {
     /// Pending Sys80:3C prompts: the message and the file they wait for.
     retries: BTreeMap<u64, (String, String)>,
     fatal: Option<String>,
+    last_message: Option<String>,
     pub(super) input_trace: bool,
     input_trace_count: u32,
 }
 impl HostServices {
     pub(super) fn has_fatal_error(&self) -> bool {
         self.fatal.is_some()
+    }
+
+    pub(super) fn record_message(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.last_message = Some(text.to_string());
+        }
     }
 
     #[cfg(target_os = "vita")]
@@ -203,6 +210,7 @@ impl HostServices {
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
     pub(super) fn request(&mut self, text: String, outputs: usize) -> u64 {
+        self.record_message(&text);
         let id = Self::next_request_id();
         self.pending.insert(id, outputs);
         self.events.push_back(HostEvent {
@@ -557,13 +565,17 @@ impl HostRuntime {
     pub fn diagnostics(&self) -> String {
         let report = self.runtime.last_report.as_ref();
         format!(
-            "stop={:?} pc={} steps={} time_ms={} screen={}x{} surfaces={} textures={} renderer={} pending={} program={:?} vm={:?} image_bytes={} blob_bytes={} program_cache={} cached_instructions={} vm_programs={} vm_instructions={} movies={:?} engine_frames={} recent={:?}",
+            "stop={:?} pc={} offset={:?} steps={} time_ms={} screen={}x{} abi={:?} last_native={:?} last_message={:?} surfaces={} textures={} renderer={} pending={} program={:?} vm={:?} image_bytes={} blob_bytes={} program_cache={} cached_instructions={} vm_programs={} vm_instructions={} movies={:?} engine_frames={} recent={:?}",
             report.map(|r| r.stop_reason),
             report.map_or(0, |r| r.pc),
+            report.and_then(|r| r.offset),
             report.map_or(0, |r| r.steps),
             self.runtime.api.engine_time_ms,
             self.runtime.api.screen_width,
             self.runtime.api.screen_height,
+            self.runtime.api.bp_profile,
+            self.runtime.api.last_native_call,
+            self.runtime.api.host.last_message.as_deref(),
             self.runtime.api.graph_surfaces.len(),
             self.textures.len(),
             self.renderer.is_some(),
@@ -994,11 +1006,40 @@ impl HostRuntime {
                 .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
         self.sync_audio()
     }
+    fn exit_summary(&self) -> String {
+        let report = self.runtime.last_report.as_ref();
+        let stop = report.map(|r| r.stop_reason);
+        let program = report.map(|r| r.program.as_str()).unwrap_or("<none>");
+        let pc = report.map_or(0, |r| r.pc);
+        let offset = report.and_then(|r| r.offset);
+        let opcode = self
+            .runtime
+            .api
+            .last_native_call
+            .map(|o| format!("{:02X}:{:02X}", o.group, o.id));
+        format!(
+            "stop={stop:?} program={program} pc={pc} offset={offset:?} abi={:?} frames={} surfaces={} last_native={} last_message={:?}",
+            self.runtime.api.bp_profile,
+            self.engine_frames,
+            self.runtime.api.graph_surfaces.len(),
+            opcode.as_deref().unwrap_or("none"),
+            self.runtime.api.host.last_message.as_deref(),
+        )
+    }
+
     fn close(&mut self) {
         if self.closed {
             return;
         }
         self.closed = true;
+        let summary = self.exit_summary();
+        if self.runtime.last_report.as_ref().is_some_and(|r| {
+            r.stop_reason == ethornell_vm::VmStopReason::InterpreterTerminated
+        }) && self.engine_frames <= 5
+            && self.runtime.api.graph_surfaces.is_empty()
+        {
+            tracing::warn!(%summary, "interpreter terminated before presenting any frame");
+        }
         self.runtime.vm.cancel_host_requests();
         self.runtime.api.host.pending.clear();
         self.runtime.api.host.dialogs.clear();
@@ -1007,7 +1048,7 @@ impl HostRuntime {
             kind: 3,
             request_id: 0,
             code: 0,
-            text: String::new(),
+            text: summary,
         });
     }
     pub fn request_close(&mut self) -> Result<()> {
@@ -2117,6 +2158,110 @@ mod tests {
         assert_eq!(std::fs::read(user_chs.join("Data_CHS/BGI0000.cad")).unwrap(), b"save-ok");
 
         drop(chs);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn early_interpreter_termination_emits_structured_exit_diagnostic() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        fn make_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PackFile    ");
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            let mut offset = 0u32;
+            for (name, data) in entries {
+                let mut entry = [0u8; 32];
+                entry[..name.len()].copy_from_slice(name.as_bytes());
+                entry[16..20].copy_from_slice(&offset.to_le_bytes());
+                entry[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&entry);
+                offset += data.len() as u32;
+            }
+            for (_, data) in entries {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-early-exit-diag-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let resource = root.join("resource");
+        let user = root.join("user");
+        std::fs::create_dir_all(&resource).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        // Minimal ipl._bp that immediately calls Sys80:6A (TerminateInterpreter).
+        std::fs::write(
+            resource.join("system.arc"),
+            make_pack(&[("ipl._bp", &[0x80, 0x6a, 0x17])]),
+        )
+        .unwrap();
+
+        let mut host = HostRuntime::create(HostConfig {
+            resource_root: resource,
+            user_root: user,
+            font_path: std::env::var_os("ETHORNELL_FONT").map(PathBuf::from),
+            font_data: None,
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        host.runtime.api.host.record_message("missing install directory");
+        host.scope(|host| -> Result<()> {
+            host.engine_frames += 1;
+            let mut input = None;
+            let _ = runtime_frontend::drive_runtime_frame_checked(
+                &mut host.runtime,
+                &mut host.input_queue,
+                &mut input,
+                RuntimeFramePacing,
+                16,
+                16,
+                None,
+                "test",
+                false,
+            )?;
+            if host.runtime.api.quit_requested || host.runtime.normal_root_completion() {
+                host.close();
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let mut exit_event = None;
+        while let Some(ev) = host.poll_event() {
+            if ev.kind == 3 {
+                exit_event = Some(ev);
+            }
+        }
+        let exit_event = exit_event
+            .unwrap_or_else(|| panic!("expected kind=3 exit event; diag={}", host.diagnostics()));
+        assert!(exit_event.text.contains("InterpreterTerminated"), "{}", exit_event.text);
+        assert!(exit_event.text.contains("program=system.arc:ipl._bp"), "{}", exit_event.text);
+        assert!(exit_event.text.contains("pc=1"), "{}", exit_event.text);
+        assert!(exit_event.text.contains("last_native=80:6A"), "{}", exit_event.text);
+        assert!(
+            exit_event.text.contains("missing install directory"),
+            "{}",
+            exit_event.text
+        );
+        let diag = host.diagnostics();
+        assert!(diag.contains("abi="), "{diag}");
+        assert!(diag.contains("last_native="), "{diag}");
+        assert!(diag.contains("missing install directory"), "{diag}");
+
+        drop(host);
         let _ = std::fs::remove_dir_all(root);
     }
 }

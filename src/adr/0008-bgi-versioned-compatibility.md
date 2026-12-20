@@ -92,10 +92,13 @@ for the script analysis described in ADR 0010.
 
 [Native profile detection](../../crates/ethornell-app/src/native_profile.rs)
 reads and checks the declarations, inspects embedded executables and verifies
-dispatch layouts. The current compact-family recognition explicitly covers
-the inspected 1.685.3, 1.686.4 and 1.687 builds; that does not certify all
-later builds declaring 1.72. Existing structural matchers and legacy resource
-fallback remain implementation boundaries to refine under this policy.
+dispatch layouts. The x64 `ModernFused` recognizer covers the inspected
+1.683.4, 1.685.3, 1.686.2, 1.686.4 and 1.687 builds and structurally verifies
+the x64 `7F`/`81`/`90:9A`/`91`/`92`/`B0`/`D0` dispatch tables (plus compact
+fused handler shapes when `E2..FB` are present); that does not certify
+unverified layouts declaring 1.72. Existing structural matchers and legacy
+resource fallback remain implementation boundaries to refine under this
+policy.
 
 [Native ABI contracts](../../crates/ethornell-script/src/native_abi.rs)
 keep common contracts and profile overrides separate. For example, `80:41`
