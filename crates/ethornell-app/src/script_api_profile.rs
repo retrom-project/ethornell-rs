@@ -292,6 +292,40 @@ pub(super) fn detect(
     )))
 }
 
+/// Check whether a candidate `(abi, ext)` profile is structurally compatible
+/// with the game's bootstrap and `._bp` modules (zero unknown/incompatible
+/// instructions or stack underflows). Used to disambiguate directories that
+/// ship multiple Ethornell executables (for example, original + backported or
+/// localized launchers).
+pub(super) fn is_profile_compatible_with_scripts(
+    manager: &ResourceManager,
+    bootstrap_name: &str,
+    bootstrap: &[u8],
+    abi: NativeAbiProfile,
+    ext: NativeAbiExtensions,
+) -> Result<bool> {
+    let mut candidates = vec![("candidate", abi, ext)];
+    retain_candidates(&mut candidates, bootstrap_name, bootstrap, true);
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let mut scripts = manager
+        .entries_matching(|name| {
+            name.rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("_bp"))
+        })
+        .collect::<Vec<_>>();
+    scripts.sort_by(|a, b| (&a.archive_path, &a.entry_name).cmp(&(&b.archive_path, &b.entry_name)));
+    for script in scripts {
+        let bytes = manager.read_by_entry_decoded(&script)?;
+        retain_candidates(&mut candidates, &script.entry_name, &bytes, false);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn retain_candidates(
     candidates: &mut Vec<(&'static str, NativeAbiProfile, NativeAbiExtensions)>,
     script: &str,

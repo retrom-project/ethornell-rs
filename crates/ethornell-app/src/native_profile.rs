@@ -1006,6 +1006,7 @@ fn inspect(bytes: &[u8]) -> Result<Option<Capabilities>> {
 
 enum ExecutableCapabilities {
     Confirmed(Capabilities),
+    MultipleConfirmed(Vec<(String, Capabilities)>),
     Unavailable {
         error: Option<EthornellError>,
         display_modes: Option<[(i32, i32); 16]>,
@@ -1017,35 +1018,46 @@ where
     I: IntoIterator<Item = String>,
     F: FnMut(&str) -> Result<InspectOutcome>,
 {
-    let mut detected = None;
+    let mut confirmed: Vec<(String, Capabilities)> = Vec::new();
     let mut deferred_missing = Vec::new();
     for name in names {
         match inspect_name(&name)? {
             InspectOutcome::Ignored => continue,
             InspectOutcome::Detected(caps) => {
-                if detected.is_some_and(|previous| previous != caps) {
-                    return Err(unsupported("conflicting native executable configurations"));
+                if !confirmed.iter().any(|(_, existing)| *existing == caps) {
+                    confirmed.push((name, caps));
                 }
-                detected = Some(caps);
             }
             InspectOutcome::MissingDispatchLayout { version, error, display_modes } => {
                 deferred_missing.push((name, version, error, display_modes));
             }
         }
     }
-    if let Some(caps) = detected {
+    if !confirmed.is_empty() {
         for (name, version, error, _) in deferred_missing {
-            if !versions_compatible(caps.version, version) {
-                return Err(unsupported("conflicting native executable configurations"));
+            let matches_any = confirmed
+                .iter()
+                .any(|(_, caps)| versions_compatible(caps.version, version));
+            if matches_any {
+                tracing::warn!(
+                    executable = %name,
+                    ?version,
+                    %error,
+                    "could not confirm Ethornell BP layout; using sibling runtime executable"
+                );
+            } else {
+                tracing::warn!(
+                    executable = %name,
+                    ?version,
+                    %error,
+                    "ignoring unconfirmed/packed companion executable with different version in favor of confirmed runtime executable"
+                );
             }
-            tracing::warn!(
-                executable = %name,
-                ?version,
-                %error,
-                "could not confirm Ethornell BP layout; using sibling runtime executable"
-            );
         }
-        return Ok(ExecutableCapabilities::Confirmed(caps));
+        if confirmed.len() == 1 {
+            return Ok(ExecutableCapabilities::Confirmed(confirmed.remove(0).1));
+        }
+        return Ok(ExecutableCapabilities::MultipleConfirmed(confirmed));
     }
     let mut identity = NativeVersion::default();
     let mut error = None;
@@ -1065,6 +1077,61 @@ where
         error.get_or_insert(missing);
     }
     Ok(ExecutableCapabilities::Unavailable { error, display_modes })
+}
+
+fn disambiguate_confirmed_capabilities(
+    candidates: Vec<(String, Capabilities)>,
+    manager: &ResourceManager,
+    bootstrap_name: &str,
+    bootstrap: &[u8],
+) -> Result<Capabilities> {
+    let mut compatible = Vec::new();
+    for (name, caps) in &candidates {
+        let abi = selected_abi(caps);
+        if script_api_profile::is_profile_compatible_with_scripts(
+            manager,
+            bootstrap_name,
+            bootstrap,
+            abi,
+            caps.abi_extensions,
+        )? {
+            compatible.push((name.clone(), *caps));
+        } else {
+            tracing::info!(
+                executable = %name,
+                engine = ?caps.version.engine,
+                ?abi,
+                "excluding coexisting Ethornell executable incompatible with game BP scripts"
+            );
+        }
+    }
+    let mut pool = if !compatible.is_empty() {
+        compatible
+    } else {
+        candidates
+    };
+    // When multiple coexisting executables are all compatible with the active
+    // BP scripts (for example, original executable alongside a newer localized
+    // engine backport), prefer the earliest engine version (the original game
+    // executable), breaking ties by filename.
+    pool.sort_by(|(name_a, caps_a), (name_b, caps_b)| {
+        let key = |c: &Capabilities| {
+            (
+                c.version.engine.is_none(),
+                c.version.engine.unwrap_or([u16::MAX; 4]),
+                c.version.compatibility.unwrap_or([u16::MAX; 2]),
+            )
+        };
+        key(caps_a).cmp(&key(caps_b)).then_with(|| name_a.cmp(name_b))
+    });
+    let (chosen_name, chosen) = pool.remove(0);
+    tracing::info!(
+        executable = %chosen_name,
+        engine = ?chosen.version.engine,
+        abi = ?selected_abi(&chosen),
+        "selected native BGI profile among multiple coexisting executables"
+    );
+    Ok(chosen)
 }
 
 pub(super) enum ProfileInspection {
@@ -1209,6 +1276,47 @@ pub fn audit_game_dir(root: &Path) -> Result<NativeProfileAudit> {
             legacy_utf8_strings: caps.legacy_utf8_strings,
             abi_extensions: caps.abi_extensions,
         }),
+        ExecutableCapabilities::MultipleConfirmed(candidates) => {
+            let chosen = if let Ok(manager) = ResourceManager::open_game(root)
+                && let Ok(bootstrap) = manager.read_decoded_from_archive("system.arc", "ipl._bp")
+            {
+                disambiguate_confirmed_capabilities(
+                    candidates,
+                    &manager,
+                    "system.arc:ipl._bp",
+                    &bootstrap,
+                )?
+            } else {
+                let mut pool = candidates;
+                pool.sort_by(|(name_a, caps_a), (name_b, caps_b)| {
+                    (
+                        caps_a.version.engine.is_none(),
+                        caps_a.version.engine.unwrap_or([u16::MAX; 4]),
+                        name_a,
+                    )
+                        .cmp(&(
+                            caps_b.version.engine.is_none(),
+                            caps_b.version.engine.unwrap_or([u16::MAX; 4]),
+                            name_b,
+                        ))
+                });
+                pool.remove(0).1
+            };
+            Ok(NativeProfileAudit::Confirmed {
+                engine: chosen.version.engine,
+                compatibility: chosen.version.compatibility,
+                abi: selected_abi(&chosen),
+                modern_tags: chosen.modern_tags,
+                fused_bp: chosen.fused_bp,
+                regions: chosen.regions,
+                sound_channels: chosen.sound,
+                has_display_modes: chosen.display_modes.is_some(),
+                legacy_graph_extensions: chosen.legacy_graph_extensions,
+                unicode_glyph_bridge: chosen.unicode_glyph_bridge,
+                legacy_utf8_strings: chosen.legacy_utf8_strings,
+                abi_extensions: chosen.abi_extensions,
+            })
+        }
         ExecutableCapabilities::Unavailable {
             error: Some(error),
             display_modes,
@@ -1224,6 +1332,8 @@ pub fn audit_game_dir(root: &Path) -> Result<NativeProfileAudit> {
 
 pub(super) fn apply(
     manager: &ResourceManager,
+    bootstrap_name: &str,
+    bootstrap: &[u8],
     profile: &mut NativeRuntimeProfile,
 ) -> Result<ProfileInspection> {
     let policy = file_policy::active();
@@ -1279,6 +1389,9 @@ pub(super) fn apply(
     })?;
     let caps = match detected {
         ExecutableCapabilities::Confirmed(caps) => caps,
+        ExecutableCapabilities::MultipleConfirmed(candidates) => {
+            disambiguate_confirmed_capabilities(candidates, manager, bootstrap_name, bootstrap)?
+        }
         ExecutableCapabilities::Unavailable { error, display_modes } => {
             profile.display_modes = display_modes;
             return Ok(ProfileInspection::Unavailable(error));
@@ -1410,21 +1523,22 @@ mod tests {
                 if sizes == display_modes && error.to_string().contains("unrecognized BP pointer layout")
         ));
 
-        // A companion without a dispatch table that declares a conflicting version must error
-        assert!(
-            resolve_capabilities(
-                ["BGI.exe".to_string(), "Other.exe".to_string()],
-                |name| match name {
-                    "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
-                    _ => Ok(InspectOutcome::MissingDispatchLayout {
-                        version: v1687,
-                        error: unsupported("unrecognized BP pointer layout"),
-                        display_modes: None,
-                    }),
-                },
-            )
-            .is_err()
-        );
+        // A packed/unconfirmed companion with a different version (for example,
+        // a localized PE-overlay wrapper shipped alongside the original engine)
+        // defers to the confirmed unpacked runtime rather than blocking startup.
+        let resolved = resolve_capabilities(
+            ["BGI.exe".to_string(), "Other.exe".to_string()],
+            |name| match name {
+                "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
+                _ => Ok(InspectOutcome::MissingDispatchLayout {
+                    version: v1687,
+                    error: unsupported("unrecognized BP pointer layout"),
+                    display_modes: None,
+                }),
+            },
+        )
+        .unwrap();
+        assert!(matches!(resolved, ExecutableCapabilities::Confirmed(caps) if caps == caps_169));
 
         // Hard errors (e.g. malformed declaration) must not be masked by a sibling runtime
         assert!(
@@ -1438,17 +1552,20 @@ mod tests {
             .is_err()
         );
 
-        // Two distinct unpacked runtimes must still conflict
-        assert!(
-            resolve_capabilities(
-                ["BGI.exe".to_string(), "Modern.exe".to_string()],
-                |name| match name {
-                    "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
-                    _ => Ok(InspectOutcome::Detected(caps_modern)),
-                },
-            )
-            .is_err()
-        );
+        // Multiple distinct unpacked runtimes are returned for BP-script disambiguation
+        let resolved = resolve_capabilities(
+            ["BGI.exe".to_string(), "Modern.exe".to_string()],
+            |name| match name {
+                "BGI.exe" => Ok(InspectOutcome::Detected(caps_169)),
+                _ => Ok(InspectOutcome::Detected(caps_modern)),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            resolved,
+            ExecutableCapabilities::MultipleConfirmed(ref list)
+                if list.len() == 2 && list[0].1 == caps_169 && list[1].1 == caps_modern
+        ));
     }
 
     #[test]

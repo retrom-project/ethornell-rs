@@ -283,7 +283,7 @@ fn confirmed_native_profile(
 ) -> Result<(NativeRuntimeProfile, Option<script_api_profile::PendingProfile>)> {
     let resource_profile = resource_native_profile(manager, bootstrap);
     let mut profile = resource_profile.unwrap_or_default();
-    let unavailable = match native_profile::apply(manager, &mut profile)? {
+    let unavailable = match native_profile::apply(manager, script, bootstrap, &mut profile)? {
         native_profile::ProfileInspection::Confirmed => return Ok((profile, None)),
         native_profile::ProfileInspection::Unavailable(error) => error,
     };
