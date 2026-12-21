@@ -79,6 +79,10 @@ pub struct NativeAbiExtensions {
     pub sys81_29_single_arg: bool,
     /// Group 81:34 ExamineHealthOfFile registered in the executable.
     pub sys81_34: bool,
+    /// Group 81:66/67/6C window resize/identity/client-size slots registered in the executable.
+    pub sys81_window_geometry: bool,
+    /// Group 81:20/21/27/D8/DA encoding & sentence-table slots registered in the executable.
+    pub sys81_sentences: bool,
     /// Group 81:80 restore_gdb_buffers registered in the executable (1.636+).
     pub sys81_80: bool,
     /// Group 81:8C..8F slots registered in the executable (1.667.3+ / ModernFused).
@@ -101,6 +105,12 @@ pub struct NativeAbiExtensions {
     pub graph92_95: bool,
     /// Group B0:2A registered in the executable (1.636+).
     pub user_b0_2a: bool,
+    /// Group B0:60..63/66..68/6A/6C/6D/6F inspector UI slots registered in the executable.
+    pub user_b0_inspector: bool,
+    /// Group B0:C5 charset-filtered font enumeration registered in the executable.
+    pub user_b0_c5: bool,
+    /// Group B0:C6 font pitch lookup registered in the executable.
+    pub user_b0_c6: bool,
     /// Group B0:C8 font alias update registered in the executable.
     pub user_b0_c8: bool,
 }
@@ -131,6 +141,13 @@ pub fn lookup_profile_with_extensions(
         (0x81, 0x03) if ext.sys81_03 => Some((0, 1, false)),
         (0x81, 0x29) if ext.sys81_29_single_arg => Some((1, 1, false)),
         (0x81, 0x34) if ext.sys81_34 => Some((2, 1, true)),
+        (0x81, 0x20 | 0xda) if ext.sys81_sentences => Some((3, 1, false)),
+        (0x81, 0x21) if ext.sys81_sentences => Some((2, 0, false)),
+        (0x81, 0x27) if ext.sys81_sentences => Some((1, 1, false)),
+        (0x81, 0xd8) if ext.sys81_sentences => Some((2, 1, false)),
+        (0x81, 0x66) if ext.sys81_window_geometry => Some((1, 0, false)),
+        (0x81, 0x67) if ext.sys81_window_geometry => Some((1, 0, false)),
+        (0x81, 0x6c) if ext.sys81_window_geometry => Some((2, 1, false)),
         (0x81, 0x80) if ext.sys81_80 => Some((5, 1, false)),
         (0x81, 0x8c..=0x8f) if ext.sys81_8c => Some((2, 1, false)),
         (0x81, 0xb8) if ext.sys81_b8 => Some((6, 1, false)),
@@ -144,6 +161,14 @@ pub fn lookup_profile_with_extensions(
         (0x92, 0x94) if ext.graph92_94 => Some((2, 1, false)),
         (0x92, 0x95) if ext.graph92_95 => Some((1, 1, false)),
         (0xb0, 0x2a) if ext.user_b0_2a => Some((1, 1, false)),
+        (0xb0, 0x60) if ext.user_b0_inspector => Some((1, 1, false)),
+        (0xb0, 0x61) if ext.user_b0_inspector => Some((1, 0, false)),
+        (0xb0, 0x62 | 0x63 | 0x68 | 0x6c | 0x6d) if ext.user_b0_inspector => Some((2, 1, false)),
+        (0xb0, 0x66) if ext.user_b0_inspector => Some((2, 0, false)),
+        (0xb0, 0x67) if ext.user_b0_inspector => Some((3, 1, false)),
+        (0xb0, 0x6a | 0x6f) if ext.user_b0_inspector => Some((3, 0, false)),
+        (0xb0, 0xc5) if ext.user_b0_c5 => Some((2, 1, false)),
+        (0xb0, 0xc6) if ext.user_b0_c6 => Some((2, 1, false)),
         (0xb0, 0xc8) if ext.user_b0_c8 => Some((2, 0, false)),
         _ => None,
     };

@@ -382,7 +382,9 @@ impl Vm {
         let extension_dispatch = match (group, id) {
             (0x80, 0x03) => self.native_abi_extensions.sys80_03,
             (0x80, 0xec..=0xee) => self.native_abi_extensions.sys80_ec,
+            (0x81, 0x20 | 0x21 | 0x27 | 0xd8 | 0xda) => self.native_abi_extensions.sys81_sentences,
             (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x81, 0x66 | 0x67 | 0x6c) => self.native_abi_extensions.sys81_window_geometry,
             (0x81, 0x80) => self.native_abi_extensions.sys81_80,
             (0x81, 0x8c..=0x8f) => self.native_abi_extensions.sys81_8c,
             _ => false,
@@ -425,18 +427,18 @@ impl Vm {
                     }
                 }
             }
-            (0x81, 0x66) if modern => {
+            (0x81, 0x66) if modern || self.native_abi_extensions.sys81_window_geometry => {
                 // B6880 / B68F0: WS_SIZEBOX is the only differing style bit.
                 let enabled=self.pop_int()?!=0;api.configure_window_resizable(enabled);Value::None
             }
-            (0x81, 0x67) if modern => {
+            (0x81, 0x67) if modern || self.native_abi_extensions.sys81_window_geometry => {
                 let output=self.pop_ptr()?;
                 let token=api.portable_window_identity();
                 self.resolve_write_range(output,8)?;
                 self.write_int(output,2,token as u32)?;
                 self.write_int(output.wrapping_add(4),2,(token>>32) as u32)?;Value::None
             }
-            (0x81, 0x6c) if modern => {
+            (0x81, 0x6c) if modern || self.native_abi_extensions.sys81_window_geometry => {
                 // FFF60 validates the ratio, then updates the output client size.
                 let height=self.pop_int()?;let width=self.pop_int()?;
                 let (native_width,native_height)=api.runtime_screen_dimensions();

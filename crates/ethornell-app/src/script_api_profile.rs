@@ -30,6 +30,8 @@ const LEGACY_SYS80_EXTENSIONS: NativeAbiExtensions = NativeAbiExtensions {
     sys81_03: false,
     sys81_29_single_arg: false,
     sys81_34: false,
+    sys81_window_geometry: false,
+    sys81_sentences: false,
     sys81_80: false,
     sys81_8c: false,
     sys81_b8: false,
@@ -41,6 +43,9 @@ const LEGACY_SYS80_EXTENSIONS: NativeAbiExtensions = NativeAbiExtensions {
     graph92_94: false,
     graph92_95: false,
     user_b0_2a: false,
+    user_b0_inspector: false,
+    user_b0_c5: false,
+    user_b0_c6: false,
     user_b0_c8: false,
 };
 

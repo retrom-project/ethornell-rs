@@ -12150,6 +12150,11 @@ mod input_tests {
         assert!(args.is_empty());
         assert_eq!(ethornell_vm::SoundApi::user_font_families(&api), families);
         assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 0), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 1), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 128), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 134), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 136), families);
+        assert!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 2).is_empty());
     }
 
     #[test]
@@ -31835,6 +31840,14 @@ impl ethornell_vm::SoundApi for RuntimeTraceApi {
                 charsets: vec![0, 128, 134, 136],
                 pitch_and_family: 2,
             })
+            .collect()
+    }
+
+    fn user_font_families_for_charset(&self, charset: u8) -> Vec<String> {
+        ethornell_vm::SoundApi::user_font_catalog(self)
+            .into_iter()
+            .filter(|font| charset == 1 || font.charsets.contains(&charset))
+            .map(|font| font.name)
             .collect()
     }
 

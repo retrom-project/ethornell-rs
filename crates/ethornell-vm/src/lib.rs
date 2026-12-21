@@ -6323,19 +6323,24 @@ impl Vm {
                 let id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
                 self.note_call("user", code, id);
                 api.observe_dispatch(NativeOpcode { group: code, id });
-                if ((code, id) == (0xb0, 0xc5)
-                    && !matches!(
-                        self.native_abi_profile,
-                        NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
-                    ))
+                let supports_b0_c5 = matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
+                ) || self.native_abi_extensions.user_b0_c5;
+                let supports_b0_c6_catalog = self.native_abi_profile == NativeAbiProfile::Anipani
+                    || self.native_abi_extensions.user_b0_c6;
+                if ((code, id) == (0xb0, 0xc5) && !supports_b0_c5)
                     || (fail_on_stub
                         && !self.effective_strict_support(NativeOpcode { group: code, id }))
                 {
                     self.note_stub("user", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
-                let vm_owned_extension = self.native_abi_profile == NativeAbiProfile::Anipani
-                    && matches!((code, id), (0xb0, 0xc5 | 0xc6));
+                let use_catalog_font_enum = (self.native_abi_profile == NativeAbiProfile::Anipani
+                    || self.native_abi_extensions.user_b0_c5)
+                    && matches!((code, id), (0xb0, 0xc4 | 0xc5));
+                let vm_owned_extension = (use_catalog_font_enum && (code, id) == (0xb0, 0xc5))
+                    || (supports_b0_c6_catalog && (code, id) == (0xb0, 0xc6));
                 if api.host_requests_enabled()
                     && !vm_owned_extension
                     && self.intercept_native_host_request(api, NativeOpcode { group: code, id })?
@@ -6343,9 +6348,7 @@ impl Vm {
                     self.pc = next_pc;
                     return Ok(());
                 }
-                if !(self.native_abi_profile == NativeAbiProfile::Anipani
-                    && (code, id) == (0xb0, 0xc6))
-                {
+                if !(supports_b0_c6_catalog && (code, id) == (0xb0, 0xc6)) {
                     self.normalize_user_string_args(code, id)?;
                 }
                 let inspector_result = if code == 0xb0 && !vm_owned_extension {
@@ -6372,9 +6375,7 @@ impl Vm {
                             )));
                         }
                     }
-                } else if self.native_abi_profile == NativeAbiProfile::Anipani
-                    && matches!((code, id), (0xb0, 0xc4 | 0xc5))
-                {
+                } else if use_catalog_font_enum {
                     let charset = if id == 0xc5 { self.pop_int()? } else { 128 };
                     let destination = self.pop_ptr()?;
                     let records = api
@@ -6395,9 +6396,7 @@ impl Vm {
                         count
                     };
                     Some(Value::Int(result as i32))
-                } else if self.native_abi_profile == NativeAbiProfile::Anipani
-                    && (code, id) == (0xb0, 0xc6)
-                {
+                } else if supports_b0_c6_catalog && (code, id) == (0xb0, 0xc6) {
                     let name = self.pop_value()?;
                     let destination = self.pop_ptr()?;
                     let name = self.native_auto_string(name)?.to_lowercase();
@@ -6428,7 +6427,7 @@ impl Vm {
                     let families=charset.map(|c|api.user_font_families_for_charset(c)).unwrap_or_else(||api.user_font_families());
                     let mut bytes = Vec::new();
                     for family in &families {
-                        bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(family).0);
+                        bytes.extend_from_slice(&self.encode_native_string(family));
                         bytes.push(0);
                     }
                     let result = if destination == 0 {
@@ -7627,6 +7626,8 @@ impl Vm {
             (0x81, 0x02) => self.native_abi_extensions.sys81_02,
             (0x81, 0x03) => self.native_abi_extensions.sys81_03,
             (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x81, 0x20 | 0x21 | 0x27 | 0xd8 | 0xda) => self.native_abi_extensions.sys81_sentences,
+            (0x81, 0x66 | 0x67 | 0x6c) => self.native_abi_extensions.sys81_window_geometry,
             (0x81, 0x80) => self.native_abi_extensions.sys81_80,
             (0x81, 0x8c..=0x8f) => self.native_abi_extensions.sys81_8c,
             (0x81, 0xb8) => self.native_abi_extensions.sys81_b8,
@@ -7637,6 +7638,11 @@ impl Vm {
             (0x92, 0x94) => self.native_abi_extensions.graph92_94,
             (0x92, 0x95) => self.native_abi_extensions.graph92_95,
             (0xb0, 0x2a) => self.native_abi_extensions.user_b0_2a,
+            (0xb0, 0x60..=0x63 | 0x66..=0x68 | 0x6a | 0x6c | 0x6d | 0x6f) => {
+                self.native_abi_extensions.user_b0_inspector
+            }
+            (0xb0, 0xc5) => self.native_abi_extensions.user_b0_c5,
+            (0xb0, 0xc6) => self.native_abi_extensions.user_b0_c6,
             (0xb0, 0xc8) => self.native_abi_extensions.user_b0_c8,
             _ => false,
         } {
@@ -19582,6 +19588,18 @@ mod tests {
         vm.dispatch(&enumerate, &mut api).unwrap();
         assert_eq!(vm.stack, [Value::Int(12345), Value::Int(expected as i32)]);
         assert!(api.user_font_families_for_charset(134).is_empty());
+
+        // 32-bit Modern builds with PE-verified B0:C5 dispatch also enumerate
+        // via the font catalog instead of failing with UnknownDispatch.
+        let mut modern = Vm::new();
+        modern.set_native_abi_profile(super::NativeAbiProfile::Modern);
+        modern.set_native_abi_extensions(super::NativeAbiExtensions {
+            user_b0_c5: true,
+            ..Default::default()
+        });
+        modern.stack.extend([Value::Int(0), Value::Int(128)]);
+        modern.dispatch(&enumerate, &mut api).unwrap();
+        assert_eq!(modern.stack, [Value::Int(expected as i32)]);
     }
 
     #[test]

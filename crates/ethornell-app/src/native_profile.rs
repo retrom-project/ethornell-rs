@@ -230,9 +230,9 @@ impl<'a> Executable<'a> {
         }
         // Confirm the old extended Graph91 table's two actual algorithms,
         // independently of IPL/title bytes (translations can change those).
-        // Slot 4 (DCProcRegisterBmp) was added in BGI 1.658+ while preserving
-        // the exact same Graph91:09/0A algorithms and table layout.
-        self.tables(&[0, 3, 6, 9, 10, 11, 12, 13, 14, 15], &[1, 2, 5, 7, 8])
+        // Slot 4 (DCProcRegisterBmp) was added in BGI 1.658+ and slot 5 in
+        // BGI 1.669+ while preserving the exact same Graph91:09/0A algorithms.
+        self.tables(&[0, 3, 6, 9, 10, 11, 12, 13, 14, 15], &[1, 2, 7, 8])
             .iter()
             .any(|table| {
                 let mode = self.calls(table[9]);
@@ -627,6 +627,13 @@ impl<'a> Executable<'a> {
             ext.sys81_29_single_arg =
                 table[0x29] != 0 && pop_int.is_some() && count_pops(table[0x29], &table, 128) == 1;
             ext.sys81_34 = table[0x34] != 0;
+            ext.sys81_window_geometry =
+                table[0x66] != 0 && table[0x67] != 0 && table[0x6c] != 0;
+            ext.sys81_sentences = table[0x20] != 0
+                && table[0x21] != 0
+                && table[0x27] != 0
+                && table[0xd8] != 0
+                && table[0xda] != 0;
             ext.sys81_80 = table[0x80] != 0;
             ext.sys81_8c = table[0x8c] != 0
                 && table[0x8d] != 0
@@ -653,6 +660,13 @@ impl<'a> Executable<'a> {
         }
         if let Some(table) = self.group_table(bp_table, 0xb0) {
             ext.user_b0_2a = table[0x2a] != 0;
+            ext.user_b0_inspector = [
+                0x60, 0x61, 0x62, 0x63, 0x66, 0x67, 0x68, 0x6a, 0x6c, 0x6d, 0x6f,
+            ]
+            .iter()
+            .all(|&slot| table[slot] != 0);
+            ext.user_b0_c5 = table[0xc5] != 0;
+            ext.user_b0_c6 = table[0xc6] != 0;
             ext.user_b0_c8 = table[0xc8] != 0;
         }
         ext
@@ -919,7 +933,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
     }
     let legacy_graph_extensions = exe.legacy_graph_extensions();
     let legacy_utf8_strings = exe.legacy_utf8_strings();
-    let abi_extensions = if !modern_tags {
+    let abi_extensions = if width == 4 {
         matched_bp_table
             .map(|table| exe.detect_abi_extensions(table))
             .unwrap_or_default()
