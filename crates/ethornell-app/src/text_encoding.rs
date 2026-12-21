@@ -300,11 +300,42 @@ fn has_excluded_script_extension(name_lower: &str) -> bool {
     EXCLUDED.iter().any(|ext| name_lower.ends_with(ext))
 }
 
+fn is_predominantly_utf8(sample: &[u8]) -> bool {
+    if sample.is_ascii() {
+        return false;
+    }
+    if std::str::from_utf8(sample).is_ok() {
+        return true;
+    }
+    let mut valid_utf8_bytes = 0usize;
+    let mut invalid_utf8_bytes = 0usize;
+    for line in sample.split(|byte| *byte == b'\n') {
+        if line.is_ascii() {
+            continue;
+        }
+        let non_ascii = line.iter().filter(|byte| **byte >= 0x80).count();
+        match std::str::from_utf8(line) {
+            Ok(text) => {
+                // Require at least one 3-byte+ Unicode character (CJK / fullwidth
+                // punctuation) so accidental 2-byte Shift-JIS/GBK sequences do not
+                // count as UTF-8 evidence.
+                if text.chars().any(|ch| ch >= '\u{0800}') {
+                    valid_utf8_bytes += non_ascii;
+                }
+            }
+            Err(_) => {
+                invalid_utf8_bytes += non_ascii;
+            }
+        }
+    }
+    valid_utf8_bytes >= 24 && valid_utf8_bytes >= invalid_utf8_bytes.saturating_mul(3)
+}
+
 fn is_decisive_sample(sample: &[u8], sjis_tunnel: Option<&SjisTunnelTable>) -> bool {
     if sample.is_empty() {
         return false;
     }
-    if !sample.is_ascii() && std::str::from_utf8(sample).is_ok() {
+    if is_predominantly_utf8(sample) {
         return true;
     }
     if sjis_tunnel.is_some_and(|tunnel| tunnel.contains_tunnel_pairs(sample)) {
@@ -662,9 +693,100 @@ fn probe_root_loose_scripts(
     }
 }
 
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+/// Extract non-ASCII string literals from legacy headerless BGI scenario
+/// binaries (e.g. older `PackFile` `data010.arc` scripts starting directly with
+/// the `load_base; push_int <frame>; add; store_base` prologue rather than the
+/// `BurikoCompiledScriptVer1.00\0` header).
+fn append_headerless_scenario_text(bytes: &[u8], sample: &mut Vec<u8>) -> bool {
+    if bytes.len() < 32 {
+        return false;
+    }
+    let Some(w0) = read_u32_le(bytes, 0) else {
+        return false;
+    };
+    let Some(w1) = read_u32_le(bytes, 4) else {
+        return false;
+    };
+    let Some(frame_size) = read_u32_le(bytes, 8) else {
+        return false;
+    };
+    let Some(w3) = read_u32_le(bytes, 12) else {
+        return false;
+    };
+    let Some(w4) = read_u32_le(bytes, 16) else {
+        return false;
+    };
+    if w0 != 0x10 || w1 != 0x00 || frame_size > 0x10000 || frame_size % 4 != 0 || w3 != 0x20 || w4 != 0x11
+    {
+        return false;
+    }
+
+    let limit = (sample.len() + MAX_SCRIPT_SAMPLE_BYTES).min(MAX_SAMPLE_BYTES);
+    let mut seen = BTreeSet::new();
+    let mut pos = 0usize;
+    let mut data_start = bytes.len();
+    while pos + 4 <= data_start {
+        let Some(opcode) = read_u32_le(bytes, pos) else {
+            break;
+        };
+        if opcode > 0x3ff {
+            break;
+        }
+        pos += 4;
+        match opcode {
+            0x03 => {
+                let Some(offset) = read_u32_le(bytes, pos) else {
+                    break;
+                };
+                pos += 4;
+                let str_offset = offset as usize;
+                if str_offset < pos || str_offset >= bytes.len() {
+                    continue;
+                }
+                data_start = data_start.min(str_offset);
+                if !seen.insert(offset) {
+                    continue;
+                }
+                let rest = &bytes[str_offset..];
+                let Some(end) = rest.iter().position(|byte| *byte == 0) else {
+                    continue;
+                };
+                let text = &rest[..end];
+                if text.is_ascii() || sample.len() + text.len() + 1 > limit {
+                    continue;
+                }
+                sample.extend_from_slice(text);
+                sample.push(b'\n');
+            }
+            0x00 | 0x01 | 0x02 | 0x08 | 0x09 | 0x0a | 0x17 | 0x19 | 0x3f | 0x7e => {
+                pos = pos.saturating_add(4);
+            }
+            0x7f => {
+                if let Some(offset) = read_u32_le(bytes, pos) {
+                    let str_offset = offset as usize;
+                    if str_offset >= pos + 8 && str_offset < bytes.len() {
+                        data_start = data_start.min(str_offset);
+                    }
+                }
+                pos = pos.saturating_add(8);
+            }
+            0x7b => {
+                pos = pos.saturating_add(12);
+            }
+            _ => {}
+        }
+    }
+    !seen.is_empty()
+}
+
 fn append_scenario_text(bytes: &[u8], sample: &mut Vec<u8>) -> bool {
     if !bytes.starts_with(BCS_MAGIC) {
-        return false;
+        return append_headerless_scenario_text(bytes, sample);
     }
     let Some(program) = ethornell_script::bcs::parse_bcs(bytes) else {
         return false;
@@ -698,10 +820,9 @@ fn append_scenario_text(bytes: &[u8], sample: &mut Vec<u8>) -> bool {
 }
 
 fn detect_sample(sample: &[u8], sjis_tunnel: Option<&SjisTunnelTable>) -> &'static Encoding {
-    // Localized BCS may be mostly ASCII with only a few UTF-8 quotation
-    // marks. Do not require the legacy detector's 64 non-ASCII byte minimum
-    // before recognizing an otherwise fully valid Unicode sample.
-    if !sample.is_ascii() && std::str::from_utf8(sample).is_ok() {
+    // Localized BCS may be pure UTF-8 or predominantly UTF-8 dialogue mixed
+    // with a handful of untranslated Shift-JIS internal/error strings.
+    if is_predominantly_utf8(sample) {
         return UTF_8;
     }
     // Shift-JIS tunnel pairs use low trail bytes (0x01..=0x3F) that are invalid
@@ -714,10 +835,12 @@ fn detect_sample(sample: &[u8], sjis_tunnel: Option<&SjisTunnelTable>) -> &'stat
     }
     let mut detector = EncodingDetector::new();
     detector.feed(sample, true);
-    // Supported legacy display code pages. A weak or unrelated guess retains
+    // Supported display code pages. A weak or unrelated guess retains
     // the original Japanese default.
     let guess = detector.guess(None, false);
-    if guess == GBK {
+    if guess == UTF_8 {
+        UTF_8
+    } else if guess == GBK {
         GBK
     } else if guess == BIG5 {
         BIG5
@@ -972,6 +1095,150 @@ mod tests {
         let manager = policy.open_manager_with_encoding(SHIFT_JIS).unwrap();
         let resolved = select_with_policy(&manager, Some(&policy), None, None);
         assert_eq!(resolved, BIG5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_arc_v1(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PackFile    ");
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        let mut offset = 0u32;
+        for (name, data) in entries {
+            let mut rec = [0u8; 32];
+            rec[..name.len()].copy_from_slice(name.as_bytes());
+            rec[16..20].copy_from_slice(&offset.to_le_bytes());
+            rec[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&rec);
+            offset += data.len() as u32;
+        }
+        for (_, data) in entries {
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    fn synthetic_headerless_scenario(strings: &[&[u8]]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // Legacy headerless BGI frame-setup prologue:
+        // load_base; push_int 4; add; store_base
+        for word in [0x10u32, 0x00, 0x04, 0x20, 0x11] {
+            buf.extend_from_slice(&word.to_le_bytes());
+        }
+        let code_len = buf.len() + strings.len() * 8 + 4;
+        let mut pool = Vec::new();
+        let mut offsets = Vec::with_capacity(strings.len());
+        for s in strings {
+            offsets.push((code_len + pool.len()) as u32);
+            pool.extend_from_slice(s);
+            pool.push(0);
+        }
+        for offset in offsets {
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+        }
+        buf.extend_from_slice(&0x1bu32.to_le_bytes());
+        buf.extend_from_slice(&pool);
+        buf
+    }
+
+    #[test]
+    fn auto_detect_recognizes_utf8_overlay_scripts_with_untranslated_sjis_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "ethornell-auto-overlay-utf8-mixed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game_dir = dir.join("game");
+        let user_dir = dir.join("user");
+        let overlay = game_dir.join(".retrom/patches/utf8");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let jp_line = SHIFT_JIS
+            .encode("これは日本語のベースシナリオテキストです。テスト用の文章を十分に長くしています。")
+            .0
+            .into_owned();
+        std::fs::write(
+            game_dir.join("data01000.arc"),
+            build_arc_v2(&[("00com_01", &synthetic_bcs(&[&jp_line]))]),
+        )
+        .unwrap();
+
+        let untranslated_sjis = SHIFT_JIS
+            .encode("指定されたラベルは見つかりませんでした。")
+            .0
+            .into_owned();
+        let utf8_line_a = "「——我喜欢你！」教室里突然响起了清脆的声音，打破了午后的宁静。".as_bytes();
+        let utf8_line_b = "政治家站在演讲台上，面向台下的人群缓缓开口说道。".as_bytes();
+        std::fs::write(
+            overlay.join("00com_01"),
+            synthetic_bcs(&[&untranslated_sjis, utf8_line_a, utf8_line_b]),
+        )
+        .unwrap();
+
+        let policy = FilePolicy::new_with_overlays(
+            &game_dir,
+            &user_dir,
+            &[".retrom/patches/utf8".to_string()],
+        )
+        .unwrap();
+        let manager = policy.open_manager_with_encoding(SHIFT_JIS).unwrap();
+        let resolved = select_with_policy(&manager, Some(&policy), None, None);
+        assert_eq!(resolved, UTF_8);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_detect_recognizes_legacy_headerless_gbk_scenario_in_overlay_packfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "ethornell-auto-overlay-headerless-gbk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game_dir = dir.join("game");
+        let user_dir = dir.join("user");
+        let overlay = game_dir.join(".retrom/patches/legacy");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let jp_line = SHIFT_JIS
+            .encode("これは旧形式の日本語シナリオデータです。テスト用に十分な長さを持たせています。")
+            .0
+            .into_owned();
+        std::fs::write(
+            game_dir.join("data010.arc"),
+            build_arc_v1(&[("Scenario0002", &synthetic_headerless_scenario(&[&jp_line]))]),
+        )
+        .unwrap();
+
+        let cn_line_a = GBK
+            .encode("　──那个时候，我只能带着这样的心情仰望夜空。")
+            .0
+            .into_owned();
+        let cn_line_b = GBK
+            .encode("　在这座城市之上所能看到的天空，就算退一万步也无法称其为美丽。")
+            .0
+            .into_owned();
+        std::fs::write(
+            overlay.join("data010.arc"),
+            build_arc_v1(&[(
+                "Scenario0002",
+                &synthetic_headerless_scenario(&[&cn_line_a, &cn_line_b]),
+            )]),
+        )
+        .unwrap();
+
+        let policy = FilePolicy::new_with_overlays(
+            &game_dir,
+            &user_dir,
+            &[".retrom/patches/legacy".to_string()],
+        )
+        .unwrap();
+        let manager = policy.open_manager_with_encoding(SHIFT_JIS).unwrap();
+        let resolved = select_with_policy(&manager, Some(&policy), None, None);
+        assert_eq!(resolved, GBK);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
