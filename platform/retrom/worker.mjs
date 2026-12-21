@@ -1,6 +1,7 @@
 // Retrom additions: MPL-2.0. Range transport only; no downloader or resource cache.
 import init, {WebEngine, createRenderer, renderAudio, setAudioSampleRate} from "../../build/retrom/pkg/ethornell_web.js";
 import {SaveStore} from "./save-store.mjs";
+import {readDirectChunked} from "./direct-read.mjs";
 const FRAME_MS = 1000 / 60;
 let engine, canvas, store, state, data, stopped = false, paused = false, frames = 0;
 let request = 0, nextTick = 0;
@@ -12,7 +13,7 @@ function closeSyncReaders() {
 }
 globalThis.ethornellReadAt = (id, offset, out) => {
   const direct = syncByFile.get(id);
-  if (direct) return direct.reader.readInto(direct.fileId, offset, out);
+  if (direct) return readDirectChunked(direct.reader, direct.fileId, offset, out);
   for (let copied = 0; copied < out.length;) {
     if (Atomics.load(state, 0) === -2) throw new Error("BGI_READ_ABORTED");
     const length = Math.min(out.length - copied, data.length);

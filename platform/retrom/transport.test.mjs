@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {create} from './bridge.mjs';
 import {attachInput} from './input.mjs';
+import {MAX_DIRECT_READ_BYTES, readDirectChunked} from './direct-read.mjs';
 
 function environment(t, readFile, extraOptions = {}) {
   const saved = new Map();
@@ -203,4 +204,28 @@ test('post-start early-exit failure invokes onFailure and normal exit forwards r
   assert.equal(e.failures.length,1);
   assert.match(String(e.failures[0]),/BGI_EARLY_EXIT: sentinel file present/);
   await game.close();
+});
+test('readDirectChunked splits >16 MiB direct sync reads into bounded chunks without exceeding MAX_DIRECT_READ_BYTES',()=>{
+  const calls=[];
+  const total=20*1024*1024+123;
+  const reader={
+    readInto(fileId,offset,dest){
+      assert.equal(fileId,7);
+      assert.ok(dest.length<=MAX_DIRECT_READ_BYTES);
+      calls.push({offset,length:dest.length});
+      dest[0]=(offset>>16)&0xff;
+      dest[dest.length-1]=(offset+dest.length-1)&0xff;
+      return dest.length;
+    },
+  };
+  const out=new Uint8Array(total);
+  const read=readDirectChunked(reader,7,1024,out);
+  assert.equal(read,total);
+  assert.deepEqual(calls,[
+    {offset:1024,length:8*1024*1024},
+    {offset:1024+8*1024*1024,length:8*1024*1024},
+    {offset:1024+16*1024*1024,length:4*1024*1024+123},
+  ]);
+  assert.equal(out[0],(1024>>16)&0xff);
+  assert.equal(out[total-1],(1024+total-1)&0xff);
 });
