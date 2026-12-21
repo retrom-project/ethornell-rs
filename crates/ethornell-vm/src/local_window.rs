@@ -196,6 +196,9 @@ impl VmMemory {
         self.bytes.copy_within(src, dest);
         self.mark_written_range(dest, dest.saturating_add(len));
     }
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.bytes.reserve_exact(additional);
+    }
     pub fn resize(&mut self, len: usize, value: u8) {
         let old_len = self.bytes.len();
         // Growing with zero bytes leaves every byte outside existing dirty spans zero.

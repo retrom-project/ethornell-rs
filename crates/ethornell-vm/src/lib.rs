@@ -99,7 +99,7 @@ const CODE_WINDOW_SIZE: u32 = 0x0080_0000;
 const HEAP_OFFSET_BASE: u32 = CODE_WINDOW_OFFSET + CODE_WINDOW_SIZE;
 const HEAP_MEMORY_BASE: usize = (LOCAL_MEMORY_BASE + HEAP_OFFSET_BASE) as usize;
 const INITIAL_MEMORY_SIZE: usize = 32 * 1024 * 1024;
-const MAX_MEMORY_SIZE: usize = 256 * 1024 * 1024;
+const MAX_MEMORY_SIZE: usize = 640 * 1024 * 1024;
 const OPERAND_STACK_CAPACITY: usize = 4096;
 
 /// Where an operand found by `Vm::operand_from_top` is held.
@@ -8482,10 +8482,15 @@ impl Vm {
             return Err(VmError::MemoryOutOfBounds { addr, size });
         }
         if end > self.memory.len() {
-            let grown = end
-                .next_power_of_two()
-                .max(INITIAL_MEMORY_SIZE)
-                .min(MAX_MEMORY_SIZE);
+            let grown = if end <= 128 * 1024 * 1024 {
+                end.next_power_of_two().max(INITIAL_MEMORY_SIZE)
+            } else {
+                end.next_multiple_of(32 * 1024 * 1024)
+            }
+            .min(MAX_MEMORY_SIZE);
+            if grown > self.memory.capacity() {
+                self.memory.reserve_exact(grown - self.memory.len());
+            }
             self.memory.resize(grown, 0);
         }
         Ok(start..end)
@@ -18443,6 +18448,38 @@ mod tests {
             LOCAL_MEMORY_BASE + AUX_MEMORY_SEGMENT_SIZE
         );
         assert!(vm.free_heap(ptr));
+    }
+
+    #[test]
+    fn native_heap_supports_simultaneous_multi_50mib_save_buffers_within_budget() {
+        // BGI save-load managers (e.g. Sekachu userdata._bp) allocate a 25 MiB
+        // staging buffer plus 5x 50.45 MiB page buffers concurrently.
+        let mut vm = Vm::new();
+        let staging = vm.alloc_heap(26_374_509);
+        assert_ne!(staging, 0);
+        let mut pages = Vec::new();
+        for _ in 0..5 {
+            let ptr = vm.alloc_heap(201 * 263_200);
+            assert_ne!(ptr, 0, "simultaneous 50 MiB save buffer allocation failed");
+            pages.push(ptr);
+        }
+        // Stepped 32 MiB growth keeps backing capacity compact instead of doubling to 1 GiB.
+        assert!(vm.memory.capacity() <= 512 * 1024 * 1024);
+        for ptr in pages.drain(..) {
+            assert!(vm.free_heap(ptr));
+        }
+        assert!(vm.free_heap(staging));
+        // Freed large blocks are reused without growing backing capacity further.
+        let cap_before = vm.memory.capacity();
+        let staging2 = vm.alloc_heap(26_374_509);
+        assert_ne!(staging2, 0);
+        let pages2: Vec<_> = (0..5).map(|_| vm.alloc_heap(201 * 263_200)).collect();
+        assert!(pages2.iter().all(|&p| p != 0));
+        assert_eq!(vm.memory.capacity(), cap_before);
+        for ptr in pages2 {
+            assert!(vm.free_heap(ptr));
+        }
+        assert!(vm.free_heap(staging2));
     }
 
     #[test]
