@@ -306,9 +306,14 @@ impl HostRuntime {
         let manager = policy
             .open_manager_with_encoding(encoding.system())?
             .for_native_bootstrap(None)?;
+        encoding = encoding.load_sjis_tunnel(&manager, Some(&policy));
         if let Some(selected) = config.text_encoding {
             if encoding.nls.is_none() || selected != TextEncoding::Auto {
-                encoding.nls = Some(TextEncoding::from_encoding(selected.resolve(&manager)));
+                encoding.nls = Some(TextEncoding::from_encoding(selected.resolve_with_policy(
+                    &manager,
+                    Some(&policy),
+                    encoding.sjis_tunnel.as_deref(),
+                )));
             }
         } else if config.gbk && encoding.nls.is_none() {
             encoding.nls = Some(TextEncoding::Gbk);

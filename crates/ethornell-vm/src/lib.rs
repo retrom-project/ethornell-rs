@@ -2551,6 +2551,7 @@ pub struct Vm {
     pass_yields: usize,
     graph_text_encoding: Option<&'static encoding_rs::Encoding>,
     game_encodings: Option<(&'static encoding_rs::Encoding, &'static encoding_rs::Encoding)>,
+    sjis_tunnel: Option<Arc<ethornell_script::sjis_tunnel::SjisTunnelTable>>,
     /// Code pages of BCS strings and derived buffers, including their NUL terminators.
     guest_strings: BTreeMap<u32, (u32, &'static encoding_rs::Encoding)>,
     pub stack: Vec<Value>,
@@ -2936,6 +2937,22 @@ impl Vm {
         for task in &mut self.async_tasks {
             task.vm.set_game_encodings(system, scenario);
         }
+    }
+
+    /// Configure an optional Shift-JIS tunnel character table (`sjis_ext.bin`)
+    /// used when decoding or encoding Shift-JIS display and scenario text.
+    pub fn set_sjis_tunnel(
+        &mut self,
+        tunnel: Option<Arc<ethornell_script::sjis_tunnel::SjisTunnelTable>>,
+    ) {
+        self.sjis_tunnel = tunnel.clone();
+        for task in &mut self.async_tasks {
+            task.vm.set_sjis_tunnel(tunnel.clone());
+        }
+    }
+
+    pub fn sjis_tunnel(&self) -> Option<&ethornell_script::sjis_tunnel::SjisTunnelTable> {
+        self.sjis_tunnel.as_deref()
     }
 
     pub fn system_encoding(&self) -> &'static encoding_rs::Encoding {
@@ -4267,8 +4284,8 @@ impl Vm {
                         (std::mem::take(&mut haystack.bytes), 0)
                     }
                 } else {
-                    let is_gbk = haystack.encoding.unwrap_or(self.graph_text_encoding())
-                        == encoding_rs::GBK;
+                    let enc = haystack.encoding.unwrap_or(self.graph_text_encoding());
+                    let is_gbk = enc == encoding_rs::GBK || enc == encoding_rs::BIG5;
                     target_strreplace_for_encoding(
                         &haystack.bytes,
                         &needle.bytes,
@@ -5965,7 +5982,7 @@ impl Vm {
                             let encoding = record
                                 .encoding
                                 .unwrap_or_else(|| self.active_display_encoding());
-                            let encoded = Self::bounded_string_bytes(&record.text, 95, encoding);
+                            let encoded = self.bounded_string_bytes(&record.text, 95, encoding);
                             self.memory[base..base + encoded.len()].copy_from_slice(&encoded);
                             self.memory[base + 120..base + 124]
                                 .copy_from_slice(&record.x.to_le_bytes());
@@ -9408,20 +9425,42 @@ impl Vm {
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
         if let Some(encoding) = self.guest_string_encoding(ptr) {
-            return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
+            return Ok(self.decode_bytes_with_encoding(&bytes, encoding));
         }
         if self.native_utf8_enabled() {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 return Ok(text.to_owned());
             }
         }
-        let bytes = if encoding == encoding_rs::SHIFT_JIS {
-            engine_shift_jis_bytes(&bytes)
-        } else {
-            Cow::Borrowed(bytes.as_slice())
-        };
-        let (text, _) = encoding.decode_without_bom_handling(&bytes);
-        Ok(text.into_owned())
+        Ok(self.decode_bytes_with_encoding(&bytes, encoding))
+    }
+
+    pub(crate) fn decode_bytes_with_encoding(
+        &self,
+        bytes: &[u8],
+        encoding: &'static encoding_rs::Encoding,
+    ) -> String {
+        if encoding == encoding_rs::SHIFT_JIS {
+            let bytes = engine_shift_jis_bytes(bytes);
+            if let Some(tunnel) = &self.sjis_tunnel {
+                return tunnel.decode(&bytes);
+            }
+            return encoding.decode_without_bom_handling(&bytes).0.into_owned();
+        }
+        encoding.decode_without_bom_handling(bytes).0.into_owned()
+    }
+
+    pub(crate) fn encode_text_with_encoding<'a>(
+        &self,
+        text: &'a str,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> Cow<'a, [u8]> {
+        if encoding == encoding_rs::SHIFT_JIS {
+            if let Some(tunnel) = &self.sjis_tunnel {
+                return Cow::Owned(tunnel.encode(text));
+            }
+        }
+        version_system::encode_text(text, encoding)
     }
 
     fn read_c_string_bytes(&self, ptr: u32) -> VmResult<Vec<u8>> {
@@ -9518,7 +9557,7 @@ impl Vm {
         let text = if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes)
         } else {
-            self.system_encoding().decode_without_bom_handling(bytes).0
+            Cow::Owned(self.decode_bytes_with_encoding(bytes, self.system_encoding()))
         };
         if self.encode_native_string(&text).as_ref() == bytes {
             return self.write_c_string(ptr, &text);
@@ -9557,7 +9596,7 @@ impl Vm {
     }
 
     pub(crate) fn encode_display_string<'a>(&self, text: &'a str) -> Cow<'a, [u8]> {
-        version_system::encode_text(text, self.active_display_encoding())
+        self.encode_text_with_encoding(text, self.active_display_encoding())
     }
 
     fn native_string_encoding(&self) -> &'static encoding_rs::Encoding {
@@ -9569,14 +9608,14 @@ impl Vm {
     }
 
     fn encode_native_string<'a>(&self, text: &'a str) -> Cow<'a, [u8]> {
-        version_system::encode_text(text, self.native_string_encoding())
+        self.encode_text_with_encoding(text, self.native_string_encoding())
     }
 
     fn decode_native_string_lossy(&self, bytes: &[u8]) -> String {
         if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes).into_owned()
         } else {
-            self.system_encoding().decode_without_bom_handling(bytes).0.into_owned()
+            self.decode_bytes_with_encoding(bytes, self.system_encoding())
         }
     }
 
@@ -9605,14 +9644,19 @@ impl Vm {
     }
 
     fn bounded_native_string_bytes(&self, text: &str, max_bytes: usize) -> Vec<u8> {
-        Self::bounded_string_bytes(text, max_bytes, self.native_string_encoding())
+        self.bounded_string_bytes(text, max_bytes, self.native_string_encoding())
     }
 
-    fn bounded_string_bytes(text: &str, max_bytes: usize, encoding: &'static encoding_rs::Encoding) -> Vec<u8> {
+    fn bounded_string_bytes(
+        &self,
+        text: &str,
+        max_bytes: usize,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> Vec<u8> {
         let mut bytes = Vec::new();
         for ch in text.chars().take_while(|&ch| ch != '\0') {
             let mut character = [0; 4];
-            let encoded = version_system::encode_text(ch.encode_utf8(&mut character), encoding);
+            let encoded = self.encode_text_with_encoding(ch.encode_utf8(&mut character), encoding);
             if encoded.len() > max_bytes.saturating_sub(bytes.len()) {
                 break;
             }
@@ -13102,6 +13146,11 @@ impl Vm {
         {
             return Ok(utf8.to_owned());
         }
+        if let Some(tunnel) = &self.sjis_tunnel
+            && tunnel.contains_tunnel_pairs(&raw)
+        {
+            return Ok(tunnel.decode(&raw));
+        }
         let (sjis, _, sjis_err) = encoding_rs::SHIFT_JIS.decode(&raw);
         let (gbk, _, gbk_err) = encoding_rs::GBK.decode(&raw);
         let has_halfwidth_kana = sjis
@@ -13808,12 +13857,27 @@ impl Vm {
         let target = if native == UTF_8 { UTF_8 } else { source_encoding.unwrap_or(native) };
         if source_encoding.is_none() {
             return version_system::GuestStringBytes {
-                bytes: version_system::encode_text(text, target).into_owned(),
+                bytes: self.encode_text_with_encoding(text, target).into_owned(),
                 encoding: None,
             };
         }
         // A format can mix BCS text and system strings. Retain Unicode if
         // one of the fields cannot be represented in the selected code page.
+        if target == encoding_rs::SHIFT_JIS {
+            if let Some(tunnel) = &self.sjis_tunnel {
+                let (encoded, errors) = tunnel.try_encode(text);
+                if errors {
+                    return version_system::GuestStringBytes {
+                        bytes: text.as_bytes().to_vec(),
+                        encoding: Some(UTF_8),
+                    };
+                }
+                return version_system::GuestStringBytes {
+                    bytes: encoded,
+                    encoding: Some(target),
+                };
+            }
+        }
         let (encoded, _, errors) = target.encode(text);
         if errors {
             version_system::GuestStringBytes { bytes: text.as_bytes().to_vec(), encoding: Some(UTF_8) }
@@ -13833,7 +13897,7 @@ impl Vm {
         let mut encoding = format.encoding;
         let decoded_format;
         let fmt = if wide {
-            decoded_format = format.decode(6, self.system_encoding());
+            decoded_format = format.decode_with_tunnel(6, self.system_encoding(), self.sjis_tunnel());
             decoded_format.as_bytes()
         } else { &format.bytes };
         let mut byte_characters = VecDeque::new();
@@ -22882,6 +22946,54 @@ mod tests {
             .unwrap();
         assert_eq!(written, comment_gbk.len());
         assert_eq!(vm.read_c_string_bytes(0x5300).unwrap(), comment_gbk);
+    }
+
+    #[test]
+    fn sjis_tunnel_decodes_bcs_dialogue_and_save_slot_preview_without_replacement() {
+        let mut table_bytes = Vec::new();
+        for ch in ['门', '临', '时', '课', '这', '里', '还', '当', '鵺'] {
+            table_bytes.extend_from_slice(&(ch as u16).to_le_bytes());
+        }
+        let tunnel = Arc::new(
+            ethornell_script::sjis_tunnel::SjisTunnelTable::from_utf16le_bytes(&table_bytes)
+                .expect("valid tunnel table"),
+        );
+
+        let mut vm = Vm::new();
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::SHIFT_JIS);
+        vm.set_graph_text_encoding(encoding_rs::SHIFT_JIS);
+        vm.set_sjis_tunnel(Some(Arc::clone(&tunnel)));
+
+        // Encode "朝着校门走去" where '门' uses tunnel index 0 -> (0x81, 0x01).
+        let text = "朝着校门走去，这里临时停课";
+        let raw = tunnel.encode(text);
+        assert!(tunnel.contains_tunnel_pairs(&raw));
+
+        // 1. Raw guest memory read (save-slot preview & graph text normalization path).
+        vm.memory[0x4000..0x4000 + raw.len()].copy_from_slice(&raw);
+        vm.memory[0x4000 + raw.len()] = 0;
+        let decoded = vm
+            .read_c_string_with_encoding(0x4000, vm.graph_text_encoding())
+            .unwrap();
+        assert_eq!(decoded, text);
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // 2. Remembered guest string encoding (BCS shadow & derived buffer path).
+        vm.remember_guest_string(0x4000, raw.len() + 1, encoding_rs::SHIFT_JIS);
+        let decoded_remembered = vm
+            .read_c_string_with_encoding(0x4000, vm.graph_text_encoding())
+            .unwrap();
+        assert_eq!(decoded_remembered, text);
+
+        // 3. Edit control / save comment round-trip via display bounded writer.
+        let written = vm.write_c_string_display_bounded(0x4200, text, 255).unwrap();
+        assert_eq!(written, raw.len());
+        assert_eq!(vm.read_c_string_bytes(0x4200).unwrap(), raw);
+        assert_eq!(
+            vm.read_c_string_with_encoding(0x4200, vm.graph_text_encoding())
+                .unwrap(),
+            text
+        );
     }
 }
 

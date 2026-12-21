@@ -93,6 +93,7 @@ impl Vm {
         vm.unicode_glyph_bridge = self.unicode_glyph_bridge;
         vm.graph_text_encoding = self.graph_text_encoding;
         vm.game_encodings = self.game_encodings;
+        vm.sjis_tunnel = self.sjis_tunnel.clone();
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
         vm.memory_guard_enabled = Arc::clone(&self.memory_guard_enabled);

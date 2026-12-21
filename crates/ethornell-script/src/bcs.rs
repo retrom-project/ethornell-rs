@@ -1,3 +1,4 @@
+use crate::sjis_tunnel::SjisTunnelTable;
 use encoding_rs::{Encoding, SHIFT_JIS};
 use serde::Serialize;
 
@@ -60,13 +61,22 @@ pub enum BcsValue {
 }
 
 pub fn parse_bcs(buf: &[u8]) -> Option<BcsProgram> {
-    parse_bcs_with_encoding(buf, SHIFT_JIS, SHIFT_JIS)
+    parse_bcs_with_tunnel(buf, SHIFT_JIS, SHIFT_JIS, None)
 }
 
 pub fn parse_bcs_with_encoding(
     buf: &[u8],
     system_encoding: &'static Encoding,
     string_encoding: &'static Encoding,
+) -> Option<BcsProgram> {
+    parse_bcs_with_tunnel(buf, system_encoding, string_encoding, None)
+}
+
+pub fn parse_bcs_with_tunnel(
+    buf: &[u8],
+    system_encoding: &'static Encoding,
+    string_encoding: &'static Encoding,
+    sjis_tunnel: Option<&SjisTunnelTable>,
 ) -> Option<BcsProgram> {
     if !buf.starts_with(MAGIC) || buf.len() < MAGIC.len() + 4 {
         return None;
@@ -79,9 +89,16 @@ pub fn parse_bcs_with_encoding(
     }
 
     let (namespaces, subs, mut warnings) = parse_symbol_header(buf, header_size, system_encoding);
-    let (commands, code_end, executable_end) =
-        parse_commands(buf, body_start, &subs, &mut warnings, string_encoding);
-    let (symbols, resolver_end) = parse_resolver_table(buf, body_start, string_encoding);
+    let (commands, code_end, executable_end) = parse_commands(
+        buf,
+        body_start,
+        &subs,
+        &mut warnings,
+        string_encoding,
+        sjis_tunnel,
+    );
+    let (symbols, resolver_end) =
+        parse_resolver_table(buf, body_start, string_encoding, sjis_tunnel);
 
     Some(BcsProgram {
         header_size,
@@ -102,7 +119,12 @@ pub fn parse_bcs_with_encoding(
 /// offset with a string; F9/F4 terminates the table. The final record is the
 /// localized "label not found" diagnostic, so only label-shaped names are
 /// exported.
-fn parse_resolver_table(buf: &[u8], body_start: usize, encoding: &'static Encoding) -> (Vec<BcsSymbol>, Option<usize>) {
+fn parse_resolver_table(
+    buf: &[u8],
+    body_start: usize,
+    encoding: &'static Encoding,
+    sjis_tunnel: Option<&SjisTunnelTable>,
+) -> (Vec<BcsSymbol>, Option<usize>) {
     const RECORD_SIZE: usize = 7 * 4;
     let mut best = Vec::new();
     let mut best_end = None;
@@ -136,7 +158,7 @@ fn parse_resolver_table(buf: &[u8], body_start: usize, encoding: &'static Encodi
             else {
                 break;
             };
-            let Some((name, _)) = read_string_z(buf, string_offset, encoding) else {
+            let Some((name, _)) = read_string_z(buf, string_offset, encoding, sjis_tunnel) else {
                 break;
             };
             if name.starts_with("__") {
@@ -168,7 +190,7 @@ fn parse_symbol_header(buf: &[u8], header_size: usize, encoding: &'static Encodi
     };
     let mut pos = MAGIC.len() + 8;
     for _ in 0..count.min(4096) {
-        let Some((name, next)) = read_string_z(buf, pos, encoding) else {
+        let Some((name, next)) = read_string_z(buf, pos, encoding, None) else {
             warnings.push("truncated namespace table".into());
             return (namespaces, subs, warnings);
         };
@@ -180,7 +202,7 @@ fn parse_symbol_header(buf: &[u8], header_size: usize, encoding: &'static Encodi
     };
     pos += 4;
     for _ in 0..sub_count.min(65536) {
-        let Some((name, next)) = read_string_z(buf, pos, encoding) else {
+        let Some((name, next)) = read_string_z(buf, pos, encoding, None) else {
             warnings.push("truncated sub table".into());
             return (namespaces, subs, warnings);
         };
@@ -205,6 +227,7 @@ fn parse_commands(
     subs: &[BcsSub],
     warnings: &mut Vec<String>,
     encoding: &'static Encoding,
+    sjis_tunnel: Option<&SjisTunnelTable>,
 ) -> (Vec<BcsCommand>, usize, usize) {
     let mut commands = Vec::new();
     let mut queued_starts = vec![body_start];
@@ -226,7 +249,8 @@ fn parse_commands(
         {
             continue;
         }
-        let (chunk, chunk_end) = parse_command_chunk(buf, start, body_start, warnings, encoding);
+        let (chunk, chunk_end) =
+            parse_command_chunk(buf, start, body_start, warnings, encoding, sjis_tunnel);
         let scanned_end = chunk
             .last()
             .map(|command| command.file_offset.saturating_add(4))
@@ -284,6 +308,7 @@ fn parse_command_chunk(
     body_start: usize,
     warnings: &mut Vec<String>,
     encoding: &'static Encoding,
+    sjis_tunnel: Option<&SjisTunnelTable>,
 ) -> (Vec<BcsCommand>, usize) {
     let mut pos = start;
     let mut data_start = buf.len();
@@ -352,7 +377,9 @@ fn parse_command_chunk(
                     let offset = read_u32(buf, pos).unwrap_or_default();
                     pos += 4;
                     let string_file_offset = body_start.saturating_add(offset as usize);
-                    if let Some((text, _)) = read_string_z(buf, string_file_offset, encoding) {
+                    if let Some((text, _)) =
+                        read_string_z(buf, string_file_offset, encoding, sjis_tunnel)
+                    {
                         string_refs.push(BcsStringRef {
                             offset: string_file_offset as u32,
                             text: text.clone(),
@@ -402,7 +429,7 @@ fn parse_command_chunk(
                     let line = read_i32(buf, pos + 4).unwrap_or_default();
                     pos += 8;
                     let file_offset = body_start.saturating_add(offset as usize);
-                    if let Some((file, _)) = read_string_z(buf, file_offset, encoding) {
+                    if let Some((file, _)) = read_string_z(buf, file_offset, encoding, None) {
                         args.push(BcsValue::Line { file, line });
                         data_start = data_start.min(file_offset);
                     } else {
@@ -639,11 +666,25 @@ fn read_int_args(
     }
 }
 
-fn read_string_z(buf: &[u8], offset: usize, encoding: &'static Encoding) -> Option<(String, usize)> {
+fn read_string_z(
+    buf: &[u8],
+    offset: usize,
+    encoding: &'static Encoding,
+    sjis_tunnel: Option<&SjisTunnelTable>,
+) -> Option<(String, usize)> {
     let rest = buf.get(offset..)?;
     let len = rest.iter().position(|byte| *byte == 0)?;
-    let (text, _) = encoding.decode_without_bom_handling(&rest[..len]);
-    Some((text.into_owned(), offset + len + 1))
+    let raw = &rest[..len];
+    let text = if encoding == SHIFT_JIS {
+        if let Some(tunnel) = sjis_tunnel {
+            tunnel.decode(raw)
+        } else {
+            encoding.decode_without_bom_handling(raw).0.into_owned()
+        }
+    } else {
+        encoding.decode_without_bom_handling(raw).0.into_owned()
+    };
+    Some((text, offset + len + 1))
 }
 
 fn value_address(value: &BcsValue) -> Option<i32> {

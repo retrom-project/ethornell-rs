@@ -470,7 +470,7 @@ pub fn run(config: AppConfig) -> Result<()> {
     } else {
         manager
     };
-    let encoding = encoding.resolve_auto(&manager);
+    let encoding = encoding.resolve_auto(&manager, None);
     tracing::info!(
         archives = manager.archives().archives.len(),
         resources = manager.resource_count(),
@@ -10982,7 +10982,7 @@ impl RuntimeEngine {
             self.options.trace,
             self.options.fail_on_stub,
             self.api.native_dialog_presentation,
-            self.encoding,
+            self.encoding.clone(),
         )
         .map_err(|error| tracing::warn!(%error, "bootstrap native profile rejected"))
         .ok()?;

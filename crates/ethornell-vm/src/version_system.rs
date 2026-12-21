@@ -1,7 +1,7 @@
 //! BGI 1.653 / 1.687 system-table extensions. Native buffers remain guest
 //! memory; strings are converted without exposing host pointers.
 use crate::*;
-use encoding_rs::{Encoding, GBK, SHIFT_JIS, UTF_8};
+use encoding_rs::{BIG5, Encoding, GBK, SHIFT_JIS, UTF_8};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct GuestStringBytes {
@@ -35,8 +35,22 @@ impl GuestStringBytes {
     }
 
     pub(super) fn decode(&self, limit: usize, system: &'static Encoding) -> String {
-        self.character_encoding(Some(limit), system)
-            .encoding()
+        self.decode_with_tunnel(limit, system, None)
+    }
+
+    pub(super) fn decode_with_tunnel(
+        &self,
+        limit: usize,
+        system: &'static Encoding,
+        sjis_tunnel: Option<&ethornell_script::sjis_tunnel::SjisTunnelTable>,
+    ) -> String {
+        let encoding = self.character_encoding(Some(limit), system).encoding();
+        if encoding == SHIFT_JIS {
+            if let Some(tunnel) = sjis_tunnel {
+                return tunnel.decode(&self.bytes);
+            }
+        }
+        encoding
             .decode_without_bom_handling(&self.bytes)
             .0
             .into_owned()
@@ -193,10 +207,17 @@ pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<
         CharacterEncoding::Ascii => Ok((1, u32::from(first), false)),
         CharacterEncoding::Legacy(encoding) => {
             let double = is_legacy_lead(first, encoding)
-                && (encoding != GBK
-                    || bytes
+                && if encoding == GBK {
+                    bytes
                         .get(1)
-                        .is_some_and(|&trail| (0x40..=0xfe).contains(&trail) && trail != 0x7f));
+                        .is_some_and(|&trail| (0x40..=0xfe).contains(&trail) && trail != 0x7f)
+                } else if encoding == BIG5 {
+                    bytes.get(1).is_some_and(|&trail| {
+                        (0x40..=0x7e).contains(&trail) || (0xa1..=0xfe).contains(&trail)
+                    })
+                } else {
+                    true
+                };
             let value = if double {
                 (u32::from(first) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0))
             } else {
@@ -208,7 +229,7 @@ pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<
 }
 
 pub(super) fn is_legacy_lead(byte: u8, encoding: &'static Encoding) -> bool {
-    if encoding == GBK {
+    if encoding == GBK || encoding == BIG5 {
         (0x81..=0xfe).contains(&byte)
     } else {
         // The native CP932 lead test includes FF, but excludes FD/FE.
@@ -511,7 +532,11 @@ impl Vm {
                 if !matches!(mode, -1..=1) && !(modern && mode == 2) {
                     Value::Int(0)
                 } else {
-                    let text = source.decode(probe_limit, self.system_encoding());
+                    let text = source.decode_with_tunnel(
+                        probe_limit,
+                        self.system_encoding(),
+                        self.sjis_tunnel(),
+                    );
                     let target = match mode {
                         2 => None,
                         1 => Some(UTF_8),
@@ -524,7 +549,7 @@ impl Vm {
                         let mut encoded = if kind == CharacterEncoding::Ascii || kind.encoding() == target {
                             source.bytes
                         } else {
-                            encode_text(&text, target).into_owned()
+                            self.encode_text_with_encoding(&text, target).into_owned()
                         };
                         let length = encoded.len();
                         encoded.push(0);
@@ -556,11 +581,10 @@ impl Vm {
                 // 494E20 -> 49ECC0 / 1400EC6B0 -> F7D30 explicitly converts legacy text to UTF-8.
                 let source = self.pop_guest_string()?;
                 let output = self.pop_ptr()?;
-                let text = source
-                    .encoding
-                    .unwrap_or(self.system_encoding())
-                    .decode_without_bom_handling(&source.bytes)
-                    .0;
+                let text = self.decode_bytes_with_encoding(
+                    &source.bytes,
+                    source.encoding.unwrap_or(self.system_encoding()),
+                );
                 if output != 0 {
                     self.write_version_utf8(output, &text)?;
                 }

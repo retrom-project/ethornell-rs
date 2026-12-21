@@ -1,5 +1,5 @@
 use crate::{Value, Vm, VmResult};
-use ethornell_script::bcs::{BcsCommand, BcsProgram, BcsValue, parse_bcs_with_encoding};
+use ethornell_script::bcs::{BcsCommand, BcsProgram, BcsValue, parse_bcs_with_tunnel};
 
 const BCS_MAGIC: &[u8] = b"BurikoCompiledScriptVer1.00\0";
 const BCS_RET_OPCODE: u32 = 0x1b;
@@ -191,7 +191,12 @@ impl Vm {
     }
 
     fn parse_scenario(&self, bytes: &[u8]) -> Option<BcsProgram> {
-        parse_bcs_with_encoding(bytes, self.system_encoding(), self.scenario_encoding())
+        parse_bcs_with_tunnel(
+            bytes,
+            self.system_encoding(),
+            self.scenario_encoding(),
+            self.sjis_tunnel(),
+        )
     }
 
     fn shadow_bcs_string_refs(
