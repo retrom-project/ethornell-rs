@@ -142,6 +142,20 @@ pub struct FastRawBgiHeader {
     pub embedded_point: Option<[i32; 2]>,
 }
 
+/// Maximum single-axis dimension admitted for 16-byte Raw BGI images.
+/// Sprite strips (such as animated carets) can exceed 8192 px along one axis
+/// while staying small in total pixel count.
+const MAX_RAW_BGI_DIMENSION: u32 = 32_768;
+const MAX_RAW_BGI_PIXELS: u64 = 64 * 1024 * 1024;
+
+fn valid_raw_bgi_dimensions(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_RAW_BGI_DIMENSION
+        && height <= MAX_RAW_BGI_DIMENSION
+        && u64::from(width) * u64::from(height) <= MAX_RAW_BGI_PIXELS
+}
+
 /// Validate and extract the 16-byte Raw BGI header from a decoded prefix + known
 /// total uncompressed byte length without decompressing the pixel payload.
 pub fn probe_raw_bgi_header(prefix: &[u8], total_len: usize) -> Option<FastRawBgiHeader> {
@@ -157,7 +171,7 @@ pub fn probe_raw_bgi_header(prefix: &[u8], total_len: usize) -> Option<FastRawBg
     let height = u16::from_le_bytes([prefix[2], prefix[3]]) as u32;
     let bpp = u16::from_le_bytes([prefix[4], prefix[5]]);
     let flags = u16::from_le_bytes([prefix[6], prefix[7]]);
-    if width == 0 || height == 0 || width > 8192 || height > 8192 || flags > 1 {
+    if !valid_raw_bgi_dimensions(width, height) || flags > 1 {
         return None;
     }
     let (pixel_bytes, native_bitmap_format) = match bpp {
@@ -456,7 +470,7 @@ fn looks_like_raw_bgi_image(buf: &[u8]) -> bool {
     let Ok(flags) = cursor.read_u16::<LittleEndian>() else {
         return false;
     };
-    if width == 0 || height == 0 || width > 8192 || height > 8192 || flags > 1 {
+    if !valid_raw_bgi_dimensions(u32::from(width), u32::from(height)) || flags > 1 {
         return false;
     }
     let pixel_bytes = match bpp {
@@ -929,6 +943,21 @@ mod tests {
         let data = raw_bgi_image(1, 1, 8, 2, &[1]);
         assert_eq!(detect_image_format(&data), ImageFormat::Unknown);
         assert!(decode_raw_bgi_image(&data).is_err());
+    }
+
+    #[test]
+    fn raw_bgi_accepts_wide_sprite_strips_within_pixel_budget() {
+        let width = 12_048u16;
+        let height = 2u16;
+        let pixels = vec![0x80u8; usize::from(width) * usize::from(height) * 4];
+        let data = raw_bgi_image(width, height, 32, 0, &pixels);
+        assert_eq!(detect_image_format(&data), ImageFormat::RawBgiImage);
+        let fast = probe_raw_bgi_header(&data[..16], data.len()).expect("wide strip header");
+        assert_eq!(fast.width, 12_048);
+        assert_eq!(fast.height, 2);
+        assert_eq!(fast.native_bitmap_format, 2);
+        let decoded = decode_image(&data).unwrap();
+        assert_eq!((decoded.width, decoded.height), (12_048, 2));
     }
 
     #[test]
