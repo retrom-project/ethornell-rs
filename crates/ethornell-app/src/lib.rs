@@ -5463,7 +5463,7 @@ impl RuntimeTraceApi {
         };
         let x = (destination_width as i32 - scaled.width as i32) / 2;
         let y = (destination_height as i32 - scaled.height as i32) / 2;
-        blit_decoded_image(&mut output, &scaled, x, y, 128);
+        blit_decoded_image_raw_copy(&mut output, &scaled, x, y);
         let format = self.bitmap_formats.get(&destination).copied().unwrap_or(2);
         self.store_runtime_bitmap(destination, output, format);
         true
@@ -8651,6 +8651,14 @@ impl RuntimeTraceApi {
         )
     }
 
+    fn detach_graph_input_control_layers(&mut self, object: i32) {
+        self.release_icon_input_chain(object);
+        for layer in self.surface_controls.detach_input_owner_to_surface(object) {
+            self.graph_layers.remove(&layer);
+            self.release_screen_text_node(layer);
+        }
+    }
+
     fn remove_graph_input_control_layers(&mut self, object: i32) {
         self.release_icon_input_chain(object);
         for layer in self
@@ -9757,7 +9765,7 @@ impl RuntimeTraceApi {
                 continue;
             }
             items.push(RuntimeGraphDrawItem {
-                owner_object: None,
+                owner_object: Some(rain.handle),
                 key: key.to_string(),
                 x: rain.x + self.screen_shake_offset.0,
                 y: rain.y + self.screen_shake_offset.1,
@@ -9934,17 +9942,21 @@ impl RuntimeTraceApi {
         // Destination-reading effects depend on the layers before them.
         // Keep those effects in their original priority order.
         for (index, item) in raw.into_iter().enumerate() {
-            let projected_sprite_behind_background = index < background_index
+            let foreground_scene_behind_background = index < background_index
                 && item.z < background_z
                 && item.owner_object.is_some_and(|owner| {
-                    self.graph_object_properties
+                    matches!(
+                        self.display_tree.kind(owner),
+                        Some(NativeDisplayKind::ParticleScreen | NativeDisplayKind::RainScreen)
+                    ) || self
+                        .graph_object_properties
                         .get(&owner)
                         .and_then(|properties| {
                             properties.named_properties.get("target-object-mode")
                         })
                         .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
                 });
-            if projected_sprite_behind_background {
+            if foreground_scene_behind_background {
                 foreground_projected.push(item);
                 continue;
             }
@@ -29760,7 +29772,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let object_id = object.as_ref().map(value_to_i32).unwrap_or_default();
                 let removed = self.graph_input_objects.remove(&object_id);
                 if removed.is_some() {
-                    self.remove_graph_input_control_layers(object_id);
+                    self.detach_graph_input_control_layers(object_id);
                     self.display_changes += 1;
                 }
                 tracing::info!(?object, "GraphReleaseIconInputProcessor");

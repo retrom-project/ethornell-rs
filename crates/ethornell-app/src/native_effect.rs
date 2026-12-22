@@ -1106,4 +1106,82 @@ mod tests {
         assert_eq!(state.release_spline(handle), 0);
         assert_eq!(state.release_spline(handle), 1);
     }
+
+    #[test]
+    fn particle_screen_at_scene_priority_renders_in_front_of_settled_backf() {
+        use crate::{DecodedImage, RuntimeGraphResource, RuntimeTraceApi};
+        use ethornell_vm::{GraphApi, NativeCallFrame, NativeOpcode, Value};
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+
+        // Configure a real settled BackF background at priority 1152 via 0x90:0x4c + 0x90:0x43.
+        let mut active = NativeCallFrame::new(
+            NativeOpcode {
+                group: 0x90,
+                id: 0x4c,
+            },
+            vec![Value::Int(1), Value::Int(1)],
+        );
+        GraphApi::call_graph(&mut api, &mut active).unwrap();
+        let bitmap = 128;
+        let key = "test:ocean-bg".to_string();
+        api.store_graph_image(
+            key.clone(),
+            DecodedImage {
+                width: 64,
+                height: 64,
+                rgba: vec![255; 64 * 64 * 4],
+            },
+        );
+        api.graph_resources
+            .insert(bitmap, RuntimeGraphResource::whole(key));
+        api.bitmap_formats.insert(bitmap, 1);
+        api.graph_default_priority = 1152;
+        let mut configure = NativeCallFrame::new(
+            NativeOpcode {
+                group: 0x90,
+                id: 0x43,
+            },
+            vec![
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(bitmap),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(-1),
+                Value::Int(-1),
+                Value::Int(0),
+                Value::Int(256),
+            ],
+        );
+        GraphApi::call_graph(&mut api, &mut configure).unwrap();
+
+        // Create a particle screen at priority 258 (< BackF 1152), matching prtclctrl._bp.
+        let mut stack = vec![Value::Int(64), Value::Int(64)];
+        let handle = api.dispatch_particle_native(0, &mut stack).unwrap().as_i32();
+        let mut cfg = vec![
+            Value::Int(handle),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(32),
+            Value::Int(140),
+            Value::Int(258),
+        ];
+        api.dispatch_particle_native(5, &mut cfg).unwrap();
+
+        let items = api.graph_output_draw_items();
+        let bg_pos = items
+            .iter()
+            .position(|item| item.key == "runtime:backf:0:primary")
+            .expect("BackF background present");
+        let particle_pos = items
+            .iter()
+            .position(|item| item.key.starts_with("runtime:particle:"))
+            .expect("ParticleScreen layer present");
+        assert!(
+            particle_pos > bg_pos,
+            "ParticleScreen at z=258 must composite in front of settled BackF (z=1152), got bg={bg_pos} particle={particle_pos}"
+        );
+    }
 }
