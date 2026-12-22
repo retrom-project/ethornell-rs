@@ -14,6 +14,7 @@ pub mod calls;
 pub mod decompile;
 pub mod native_abi;
 pub mod native_contract_reference;
+pub mod sjis_tunnel;
 pub mod vm_opcode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

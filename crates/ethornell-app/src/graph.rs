@@ -579,7 +579,11 @@ pub(crate) fn fit_decoded_image_canvas(
         height,
         rgba: vec![0; width as usize * height as usize * 4],
     };
-    blit_decoded_image(&mut fitted, image, 0, 0, 128);
+    // Native mode-128 surface copy (`sub_42B2A0` / `sub_40ADF0`) copies raw
+    // straight-alpha RGBA bytes without alpha-blending over transparent black;
+    // blending here premultiplied RGB while preserving A, causing GPU alpha
+    // compositing to darken semi-transparent window backings twice.
+    blit_decoded_image_raw_copy(&mut fitted, image, 0, 0);
     fitted
 }
 
@@ -1742,6 +1746,22 @@ mod tests {
         assert_eq!(target.rgba, [20, 40, 60, 255]);
         blit_decoded_image(&mut target, &overlay, 0, 0, 1);
         assert_eq!(target.rgba, [120, 90, 60, 255]);
+    }
+
+    #[test]
+    fn fit_decoded_image_canvas_preserves_straight_alpha_when_cropping() {
+        let source = DecodedImage {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                135, 182, 233, 230, 158, 201, 238, 230, // row 0
+                10, 20, 30, 128, 40, 50, 60, 64, // row 1 (cropped)
+            ],
+        };
+        let fitted = super::fit_decoded_image_canvas(&source, 2, 1);
+        assert_eq!(fitted.width, 2);
+        assert_eq!(fitted.height, 1);
+        assert_eq!(fitted.rgba, vec![135, 182, 233, 230, 158, 201, 238, 230]);
     }
 
     #[test]

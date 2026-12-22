@@ -39,9 +39,15 @@ struct JsFile {
     position: u64,
 }
 
+// Keep each host read safely below retrom-runtime's 16 MiB Content I/O read cap.
+// `std::io::Read::read_exact` loops over partial reads automatically.
+const MAX_JS_READ_BYTES: usize = 8 * 1024 * 1024;
+
 impl Read for JsFile {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let count = (out.len() as u64).min(self.len.saturating_sub(self.position)) as usize;
+        let count = (out.len() as u64)
+            .min(self.len.saturating_sub(self.position))
+            .min(MAX_JS_READ_BYTES as u64) as usize;
         if count == 0 {
             return Ok(0);
         }

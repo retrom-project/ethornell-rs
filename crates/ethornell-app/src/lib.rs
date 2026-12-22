@@ -283,7 +283,7 @@ fn confirmed_native_profile(
 ) -> Result<(NativeRuntimeProfile, Option<script_api_profile::PendingProfile>)> {
     let resource_profile = resource_native_profile(manager, bootstrap);
     let mut profile = resource_profile.unwrap_or_default();
-    let unavailable = match native_profile::apply(manager, &mut profile)? {
+    let unavailable = match native_profile::apply(manager, script, bootstrap, &mut profile)? {
         native_profile::ProfileInspection::Confirmed => return Ok((profile, None)),
         native_profile::ProfileInspection::Unavailable(error) => error,
     };
@@ -470,7 +470,7 @@ pub fn run(config: AppConfig) -> Result<()> {
     } else {
         manager
     };
-    let encoding = encoding.resolve_auto(&manager);
+    let encoding = encoding.resolve_auto(&manager, None);
     tracing::info!(
         archives = manager.archives().archives.len(),
         resources = manager.resource_count(),
@@ -5463,7 +5463,7 @@ impl RuntimeTraceApi {
         };
         let x = (destination_width as i32 - scaled.width as i32) / 2;
         let y = (destination_height as i32 - scaled.height as i32) / 2;
-        blit_decoded_image(&mut output, &scaled, x, y, 128);
+        blit_decoded_image_raw_copy(&mut output, &scaled, x, y);
         let format = self.bitmap_formats.get(&destination).copied().unwrap_or(2);
         self.store_runtime_bitmap(destination, output, format);
         true
@@ -8651,6 +8651,14 @@ impl RuntimeTraceApi {
         )
     }
 
+    fn detach_graph_input_control_layers(&mut self, object: i32) {
+        self.release_icon_input_chain(object);
+        for layer in self.surface_controls.detach_input_owner_to_surface(object) {
+            self.graph_layers.remove(&layer);
+            self.release_screen_text_node(layer);
+        }
+    }
+
     fn remove_graph_input_control_layers(&mut self, object: i32) {
         self.release_icon_input_chain(object);
         for layer in self
@@ -9757,7 +9765,7 @@ impl RuntimeTraceApi {
                 continue;
             }
             items.push(RuntimeGraphDrawItem {
-                owner_object: None,
+                owner_object: Some(rain.handle),
                 key: key.to_string(),
                 x: rain.x + self.screen_shake_offset.0,
                 y: rain.y + self.screen_shake_offset.1,
@@ -9934,17 +9942,21 @@ impl RuntimeTraceApi {
         // Destination-reading effects depend on the layers before them.
         // Keep those effects in their original priority order.
         for (index, item) in raw.into_iter().enumerate() {
-            let projected_sprite_behind_background = index < background_index
+            let foreground_scene_behind_background = index < background_index
                 && item.z < background_z
                 && item.owner_object.is_some_and(|owner| {
-                    self.graph_object_properties
+                    matches!(
+                        self.display_tree.kind(owner),
+                        Some(NativeDisplayKind::ParticleScreen | NativeDisplayKind::RainScreen)
+                    ) || self
+                        .graph_object_properties
                         .get(&owner)
                         .and_then(|properties| {
                             properties.named_properties.get("target-object-mode")
                         })
                         .is_some_and(|mode| matches!(*mode, 3 | 5 | 6))
                 });
-            if projected_sprite_behind_background {
+            if foreground_scene_behind_background {
                 foreground_projected.push(item);
                 continue;
             }
@@ -10851,6 +10863,7 @@ struct RuntimeFrameReport {
 /// iterations the target's main loop runs in one 60 Hz frame period.
 const MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME: usize = 15;
 const MAX_EXTRA_PASS_PIXEL_WORK: u64 = 800_000;
+const MAX_EXTRA_PASS_STEPS: usize = 262_144;
 
 #[derive(Clone)]
 struct CachedGraphTexture {
@@ -10982,7 +10995,7 @@ impl RuntimeEngine {
             self.options.trace,
             self.options.fail_on_stub,
             self.api.native_dialog_presentation,
-            self.encoding,
+            self.encoding.clone(),
         )
         .map_err(|error| tracing::warn!(%error, "bootstrap native profile rejected"))
         .ok()?;
@@ -11180,8 +11193,15 @@ impl RuntimeEngine {
         // scene transitions yield cleanly to the browser presenter.
         let mut extra_passes = 0;
         while report.yields > 0
+            && !self.vm.halted
+            && !self.api.host.has_fatal_error()
+            && !report
+                .last_report
+                .as_ref()
+                .is_some_and(|r| r.stop_reason.is_fatal())
             && self.api.display_changes != changes
             && self.api.frame_pixel_work < MAX_EXTRA_PASS_PIXEL_WORK
+            && report.total_steps < MAX_EXTRA_PASS_STEPS
             && extra_passes < MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME
         {
             changes = self.api.display_changes;
@@ -12052,6 +12072,137 @@ mod input_tests {
         assert!(runtime.api.graph_input_objects.is_empty());
     }
 
+    #[test]
+    fn fatal_vm_error_after_yield_and_display_change_is_not_overwritten_by_extra_pass() {
+        let instruction = |offset: u64,
+                           name: &'static str,
+                           raw: Vec<u8>,
+                           operands: Vec<BpOperand>| BpInstruction {
+            offset,
+            opcode: BpOpcode::Known { code: raw[0], name },
+            operands: operands.into_boxed_slice(),
+            known_call: None,
+            raw: raw.into(),
+            warning: None,
+        };
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(388, 800).unwrap();
+        // Yield after building a display object, then trigger a fatal 80:20 Alloc(0) error
+        // in the extra pass (or in a pass that also yielded). Even if display_changes
+        // advanced again before the error, the frame must report Error, never Completed.
+        let program = BpProgram {
+            script_name: Some("yield-then-error".into()),
+            functions: Vec::new().into(),
+            strings: Vec::new().into(),
+            instructions: std::sync::Arc::new(vec![
+                instruction(
+                    0x10,
+                    "push_dword",
+                    [vec![0x02], (window as u32).to_le_bytes().to_vec()].concat(),
+                    vec![BpOperand::U32(window as u32)],
+                ),
+                instruction(0x15, "grp2", vec![0x91, 0xB8], Vec::new()),
+                instruction(0x17, "sys1", vec![0x80, 0x5F], Vec::new()),
+                instruction(0x19, "grp1", vec![0x90, 0xB9], Vec::new()),
+                instruction(0x1B, "push_byte", vec![0x00, 0], vec![BpOperand::U8(0)]),
+                instruction(0x1D, "sys1", vec![0x80, 0x20], Vec::new()),
+            ]),
+            labels: std::sync::Arc::new(std::collections::HashMap::new()),
+            warnings: Vec::new(),
+            module_size: 0,
+            code: std::sync::Arc::new(Vec::new()),
+        };
+        let mut vm = ethornell_vm::Vm::new();
+        vm.start(&program);
+        let mut runtime = super::RuntimeEngine {
+            encoding: Default::default(),
+            pending_api_profile: None,
+            vm,
+            api,
+            options: ethornell_vm::VmRunOptions::default(),
+            last_report: None,
+        };
+        let report = runtime.run_frame(super::RuntimeFramePacing, 16, 16);
+        assert_eq!(
+            report.last_report.unwrap().stop_reason,
+            ethornell_vm::VmStopReason::Error
+        );
+    }
+
+    #[test]
+    fn extra_scheduler_passes_stop_once_step_budget_is_filled() {
+        let instruction = |offset: u64,
+                           name: &'static str,
+                           raw: Vec<u8>,
+                           operands: Vec<BpOperand>| BpInstruction {
+            offset,
+            opcode: BpOpcode::Known { code: raw[0], name },
+            operands: operands.into_boxed_slice(),
+            known_call: None,
+            raw: raw.into(),
+            warning: None,
+        };
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(388, 800).unwrap();
+        // Run enough cheap VM instructions before the display change + Sys80:5F yield
+        // to exceed MAX_EXTRA_PASS_STEPS in pass 1. The frame must yield to the presenter
+        // instead of stacking extra scheduler passes in the same frame.
+        let mut instructions = Vec::with_capacity(super::MAX_EXTRA_PASS_STEPS + 16);
+        let mut offset = 0x10u64;
+        for _ in 0..(super::MAX_EXTRA_PASS_STEPS / 2 + 16) {
+            instructions.push(instruction(offset, "push_byte", vec![0x00, 0], vec![BpOperand::U8(0)]));
+            offset += 2;
+            instructions.push(instruction(offset, "pop", vec![0x05], Vec::new()));
+            offset += 1;
+        }
+        instructions.push(instruction(
+            offset,
+            "push_dword",
+            [vec![0x02], (window as u32).to_le_bytes().to_vec()].concat(),
+            vec![BpOperand::U32(window as u32)],
+        ));
+        offset += 5;
+        instructions.push(instruction(offset, "grp2", vec![0x91, 0xB8], Vec::new()));
+        offset += 2;
+        instructions.push(instruction(offset, "sys1", vec![0x80, 0x5F], Vec::new()));
+        offset += 2;
+        instructions.push(instruction(offset, "grp1", vec![0x90, 0xB9], Vec::new()));
+        let program = BpProgram {
+            script_name: Some("heavy-yield".into()),
+            functions: Vec::new().into(),
+            strings: Vec::new().into(),
+            instructions: std::sync::Arc::new(instructions),
+            labels: std::sync::Arc::new(std::collections::HashMap::new()),
+            warnings: Vec::new(),
+            module_size: 0,
+            code: std::sync::Arc::new(Vec::new()),
+        };
+        let mut vm = ethornell_vm::Vm::new();
+        vm.start(&program);
+        let mut runtime = super::RuntimeEngine {
+            encoding: Default::default(),
+            pending_api_profile: None,
+            vm,
+            api,
+            options: ethornell_vm::VmRunOptions {
+                max_steps: ethornell_vm::DEFAULT_COOPERATIVE_WATCHDOG_STEPS,
+                ..ethornell_vm::VmRunOptions::default()
+            },
+            last_report: None,
+        };
+        let report = runtime.run_frame(super::RuntimeFramePacing, 16, 16);
+        assert_eq!(report.scheduler_passes, 1);
+        assert!(report.total_steps >= super::MAX_EXTRA_PASS_STEPS);
+        assert_eq!(
+            report.last_report.unwrap().stop_reason,
+            ethornell_vm::VmStopReason::Yielded
+        );
+    }
+
     fn test_call_frame(
         group: u8,
         id: u16,
@@ -12150,6 +12301,11 @@ mod input_tests {
         assert!(args.is_empty());
         assert_eq!(ethornell_vm::SoundApi::user_font_families(&api), families);
         assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 0), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 1), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 128), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 134), families);
+        assert_eq!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 136), families);
+        assert!(ethornell_vm::SoundApi::user_font_families_for_charset(&api, 2).is_empty());
     }
 
     #[test]
@@ -15025,6 +15181,65 @@ mod input_tests {
         assert_eq!(generated[3], 128);
         assert_eq!(generated[7], 253);
         assert_eq!(api.graph_layers[&0].x, 1.0);
+    }
+
+    #[test]
+    fn graph90_43_backf_mask_samples_grayscale_channel_when_alpha_is_opaque() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.store_graph_image(
+            "test:backf-gray-mask-primary".to_string(),
+            DecodedImage {
+                width: 3,
+                height: 1,
+                rgba: vec![
+                    200, 100, 50, 255, // x=0
+                    120, 80, 40, 255, // x=1
+                    20, 40, 60, 255, // x=2
+                ],
+            },
+        );
+        api.graph_resources.insert(
+            423,
+            RuntimeGraphResource::whole("test:backf-gray-mask-primary".to_string()),
+        );
+        api.bitmap_formats.insert(423, 1);
+        // Decoded 8-bit CBG/BMP/raw/PNG grayscale masks store [g, g, g, 255].
+        api.store_graph_image(
+            "test:backf-gray-mask".to_string(),
+            DecodedImage {
+                width: 3,
+                height: 1,
+                rgba: vec![
+                    0, 0, 0, 255, // mask=0
+                    128, 128, 128, 255, // mask=128
+                    255, 255, 255, 255, // mask=255
+                ],
+            },
+        );
+        api.graph_resources.insert(
+            424,
+            RuntimeGraphResource::whole("test:backf-gray-mask".to_string()),
+        );
+        api.bitmap_formats.insert(424, 3);
+
+        let mut configure = vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(423),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(-1),
+            Value::Int(424),
+            Value::Int(0),
+            Value::Int(128),
+        ];
+        call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
+        let generated = &api.graph_images["runtime:backf:0:primary"].rgba;
+        assert_eq!(generated[3], 0);
+        assert_eq!(generated[7], 128);
+        assert_eq!(generated[11], 253);
     }
 
     #[test]
@@ -29690,7 +29905,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let object_id = object.as_ref().map(value_to_i32).unwrap_or_default();
                 let removed = self.graph_input_objects.remove(&object_id);
                 if removed.is_some() {
-                    self.remove_graph_input_control_layers(object_id);
+                    self.detach_graph_input_control_layers(object_id);
                     self.display_changes += 1;
                 }
                 tracing::info!(?object, "GraphReleaseIconInputProcessor");
@@ -31835,6 +32050,14 @@ impl ethornell_vm::SoundApi for RuntimeTraceApi {
                 charsets: vec![0, 128, 134, 136],
                 pitch_and_family: 2,
             })
+            .collect()
+    }
+
+    fn user_font_families_for_charset(&self, charset: u8) -> Vec<String> {
+        ethornell_vm::SoundApi::user_font_catalog(self)
+            .into_iter()
+            .filter(|font| charset == 1 || font.charsets.contains(&charset))
+            .map(|font| font.name)
             .collect()
     }
 

@@ -1152,11 +1152,15 @@ impl RuntimeTraceApi {
                     let dst_h = out.height as usize;
                     let mask_w = mask_image.width as usize;
                     let mask_h = mask_image.height as usize;
+                    // Format-3 grayscale bitmaps from CBG/BMP/raw/PNG decoders store
+                    // `[gray, gray, gray, 255]`, while runtime gray generators store
+                    // `[gray, gray, gray, gray]`. Sample channel 0 (`m[0]`) so real
+                    // 8-bit wipe masks are not collapsed to constant 255 alpha.
                     if primary_x == 0 && primary_y == 0 && mask_w == dst_w && mask_h == dst_h {
                         let dst_px = out.rgba.as_chunks_mut::<4>().0;
                         let mask_px = mask_image.rgba.as_chunks::<4>().0;
                         for (dst, m) in dst_px.iter_mut().zip(mask_px.iter()) {
-                            dst[3] = alpha_lut[usize::from(m[3])];
+                            dst[3] = alpha_lut[usize::from(m[0])];
                         }
                     } else {
                         let dst_px = out.rgba.as_chunks_mut::<4>().0;
@@ -1179,7 +1183,7 @@ impl RuntimeTraceApi {
                                     &mask_row[mask_x_start..mask_x_start + (x_hi - x_lo)];
                                 for (dst, m) in dst_row[x_lo..x_hi].iter_mut().zip(mask_slice.iter())
                                 {
-                                    dst[3] = alpha_lut[usize::from(m[3])];
+                                    dst[3] = alpha_lut[usize::from(m[0])];
                                 }
                                 for dst in &mut dst_row[x_hi..] {
                                     dst[3] = 0;

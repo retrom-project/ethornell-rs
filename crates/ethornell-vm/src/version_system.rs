@@ -1,7 +1,7 @@
 //! BGI 1.653 / 1.687 system-table extensions. Native buffers remain guest
 //! memory; strings are converted without exposing host pointers.
 use crate::*;
-use encoding_rs::{Encoding, GBK, SHIFT_JIS, UTF_8};
+use encoding_rs::{BIG5, Encoding, GBK, SHIFT_JIS, UTF_8};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct GuestStringBytes {
@@ -23,7 +23,13 @@ impl GuestStringBytes {
         system: &'static Encoding,
     ) -> CharacterEncoding {
         match self.encoding {
-            Some(encoding) if encoding == UTF_8 => CharacterEncoding::Utf8,
+            Some(encoding) if encoding == UTF_8 => {
+                if std::str::from_utf8(&self.bytes).is_ok() {
+                    CharacterEncoding::Utf8
+                } else {
+                    CharacterEncoding::Legacy(system)
+                }
+            }
             Some(encoding) => CharacterEncoding::Legacy(encoding),
             None => match limit.map_or(0, |limit| encoding_kind(&self.bytes, limit)) {
                 1 => CharacterEncoding::Utf8,
@@ -35,8 +41,22 @@ impl GuestStringBytes {
     }
 
     pub(super) fn decode(&self, limit: usize, system: &'static Encoding) -> String {
-        self.character_encoding(Some(limit), system)
-            .encoding()
+        self.decode_with_tunnel(limit, system, None)
+    }
+
+    pub(super) fn decode_with_tunnel(
+        &self,
+        limit: usize,
+        system: &'static Encoding,
+        sjis_tunnel: Option<&ethornell_script::sjis_tunnel::SjisTunnelTable>,
+    ) -> String {
+        let encoding = self.character_encoding(Some(limit), system).encoding();
+        if encoding == SHIFT_JIS {
+            if let Some(tunnel) = sjis_tunnel {
+                return tunnel.decode(&self.bytes);
+            }
+        }
+        encoding
             .decode_without_bom_handling(&self.bytes)
             .0
             .into_owned()
@@ -193,10 +213,17 @@ pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<
         CharacterEncoding::Ascii => Ok((1, u32::from(first), false)),
         CharacterEncoding::Legacy(encoding) => {
             let double = is_legacy_lead(first, encoding)
-                && (encoding != GBK
-                    || bytes
+                && if encoding == GBK {
+                    bytes
                         .get(1)
-                        .is_some_and(|&trail| (0x40..=0xfe).contains(&trail) && trail != 0x7f));
+                        .is_some_and(|&trail| (0x40..=0xfe).contains(&trail) && trail != 0x7f)
+                } else if encoding == BIG5 {
+                    bytes.get(1).is_some_and(|&trail| {
+                        (0x40..=0x7e).contains(&trail) || (0xa1..=0xfe).contains(&trail)
+                    })
+                } else {
+                    true
+                };
             let value = if double {
                 (u32::from(first) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0))
             } else {
@@ -208,7 +235,7 @@ pub(super) fn character_info(bytes: &[u8], kind: CharacterEncoding) -> VmResult<
 }
 
 pub(super) fn is_legacy_lead(byte: u8, encoding: &'static Encoding) -> bool {
-    if encoding == GBK {
+    if encoding == GBK || encoding == BIG5 {
         (0x81..=0xfe).contains(&byte)
     } else {
         // The native CP932 lead test includes FF, but excludes FD/FE.
@@ -382,7 +409,9 @@ impl Vm {
         let extension_dispatch = match (group, id) {
             (0x80, 0x03) => self.native_abi_extensions.sys80_03,
             (0x80, 0xec..=0xee) => self.native_abi_extensions.sys80_ec,
+            (0x81, 0x20 | 0x21 | 0x27 | 0xd8 | 0xda) => self.native_abi_extensions.sys81_sentences,
             (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x81, 0x66 | 0x67 | 0x6c) => self.native_abi_extensions.sys81_window_geometry,
             (0x81, 0x80) => self.native_abi_extensions.sys81_80,
             (0x81, 0x8c..=0x8f) => self.native_abi_extensions.sys81_8c,
             _ => false,
@@ -425,18 +454,18 @@ impl Vm {
                     }
                 }
             }
-            (0x81, 0x66) if modern => {
+            (0x81, 0x66) if modern || self.native_abi_extensions.sys81_window_geometry => {
                 // B6880 / B68F0: WS_SIZEBOX is the only differing style bit.
                 let enabled=self.pop_int()?!=0;api.configure_window_resizable(enabled);Value::None
             }
-            (0x81, 0x67) if modern => {
+            (0x81, 0x67) if modern || self.native_abi_extensions.sys81_window_geometry => {
                 let output=self.pop_ptr()?;
                 let token=api.portable_window_identity();
                 self.resolve_write_range(output,8)?;
                 self.write_int(output,2,token as u32)?;
                 self.write_int(output.wrapping_add(4),2,(token>>32) as u32)?;Value::None
             }
-            (0x81, 0x6c) if modern => {
+            (0x81, 0x6c) if modern || self.native_abi_extensions.sys81_window_geometry => {
                 // FFF60 validates the ratio, then updates the output client size.
                 let height=self.pop_int()?;let width=self.pop_int()?;
                 let (native_width,native_height)=api.runtime_screen_dimensions();
@@ -509,7 +538,11 @@ impl Vm {
                 if !matches!(mode, -1..=1) && !(modern && mode == 2) {
                     Value::Int(0)
                 } else {
-                    let text = source.decode(probe_limit, self.system_encoding());
+                    let text = source.decode_with_tunnel(
+                        probe_limit,
+                        self.system_encoding(),
+                        self.sjis_tunnel(),
+                    );
                     let target = match mode {
                         2 => None,
                         1 => Some(UTF_8),
@@ -522,7 +555,7 @@ impl Vm {
                         let mut encoded = if kind == CharacterEncoding::Ascii || kind.encoding() == target {
                             source.bytes
                         } else {
-                            encode_text(&text, target).into_owned()
+                            self.encode_text_with_encoding(&text, target).into_owned()
                         };
                         let length = encoded.len();
                         encoded.push(0);
@@ -552,13 +585,24 @@ impl Vm {
             }
             (0x81, 0x21) => {
                 // 494E20 -> 49ECC0 / 1400EC6B0 -> F7D30 explicitly converts legacy text to UTF-8.
+                // Localized UTF-8 overlays pass already-UTF-8 BCS strings through `0x00F9` ->
+                // `scrctrl._bp` -> `81:21`; avoid double-decoding valid UTF-8 bytes as CP932.
                 let source = self.pop_guest_string()?;
                 let output = self.pop_ptr()?;
-                let text = source
-                    .encoding
-                    .unwrap_or(self.system_encoding())
-                    .decode_without_bom_handling(&source.bytes)
-                    .0;
+                let encoding = match source.encoding {
+                    Some(enc) if enc == UTF_8 && std::str::from_utf8(&source.bytes).is_err() => {
+                        self.system_encoding()
+                    }
+                    Some(enc) => enc,
+                    None if (self.scenario_encoding() == UTF_8 || self.native_utf8_enabled())
+                        && !source.bytes.is_ascii()
+                        && std::str::from_utf8(&source.bytes).is_ok() =>
+                    {
+                        UTF_8
+                    }
+                    None => self.system_encoding(),
+                };
+                let text = self.decode_bytes_with_encoding(&source.bytes, encoding);
                 if output != 0 {
                     self.write_version_utf8(output, &text)?;
                 }
@@ -1160,6 +1204,85 @@ mod tests {
         let report = vm.run_loaded(&mut Host, &VmRunOptions { fail_on_stub: true, ..Default::default() });
         assert_eq!(report.stop_reason, VmStopReason::Completed);
         assert_eq!(vm.stack, vec![Value::Int(11), Value::Int(1)]);
+    }
+
+    #[test]
+    fn utf8_scenario_preserves_utf8_in_81_21_and_b0_80_while_keeping_sjis_labels_intact() {
+        struct Host;
+        impl SysApi for Host {
+            fn call_sys(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+        impl GraphApi for Host {
+            fn call_graph(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+        impl SoundApi for Host {
+            fn call_sound(&mut self, _: &mut NativeCallFrame) -> VmResult<Value> {
+                Ok(Value::None)
+            }
+        }
+
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::Anipani);
+        vm.set_game_encodings(SHIFT_JIS, UTF_8);
+        vm.set_graph_text_encoding(UTF_8);
+
+        // 1. 0x81:0x21 preserves already-UTF-8 strings under a UTF-8 scenario
+        // without double-decoding them as CP932, while still converting Shift-JIS.
+        let modal = "未满18岁的人无法进行游戏。请谅解。";
+        vm.write_raw_c_string_bytes(0x300, modal.as_bytes()).unwrap();
+        vm.stack = vec![Value::Ptr(0x400), Value::Ptr(0x300)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut Host, 0x81, 0x21).unwrap(),
+            Some(Value::None)
+        );
+        assert_eq!(vm.read_c_string_bytes(0x400).unwrap(), modal.as_bytes());
+        assert_eq!(vm.read_c_string(0x400).unwrap(), modal);
+
+        let sjis_font = SHIFT_JIS.encode("ＭＳ ゴシック").0.into_owned();
+        vm.write_raw_c_string_bytes(0x500, &sjis_font).unwrap();
+        vm.stack = vec![Value::Ptr(0x600), Value::Ptr(0x500)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut Host, 0x81, 0x21).unwrap(),
+            Some(Value::None)
+        );
+        assert_eq!(vm.read_c_string_bytes(0x600).unwrap(), "ＭＳ ゴシック".as_bytes());
+
+        // 2. UserB0_80_ShowMessage normalizes untagged UTF-8 modals as UTF-8
+        // and falls back to Shift-JIS for untranslated Shift-JIS modals.
+        vm.write_raw_c_string_bytes(0x700, modal.as_bytes()).unwrap();
+        vm.stack = vec![Value::Ptr(0x700)];
+        vm.normalize_user_string_args(0xb0, 0x80).unwrap();
+        assert_eq!(vm.stack, vec![Value::Str(modal.to_owned())]);
+
+        let sjis_err = SHIFT_JIS.encode("指定されたラベルは見つかりませんでした。").0.into_owned();
+        vm.write_raw_c_string_bytes(0x800, &sjis_err).unwrap();
+        vm.stack = vec![Value::Ptr(0x800)];
+        vm.normalize_user_string_args(0xb0, 0x80).unwrap();
+        assert_eq!(
+            vm.stack,
+            vec![Value::Str("指定されたラベルは見つかりませんでした。".to_owned())]
+        );
+
+        // 3. Invalid-UTF-8 Shift-JIS bytes tagged under a UTF-8 scenario fall
+        // back to Shift-JIS during GuestStringBytes::decode / wide 0x69 streq.
+        let sjis_label = SHIFT_JIS.encode("__泡_はるよめ").0.into_owned();
+        let tagged_sjis = GuestStringBytes {
+            bytes: sjis_label.clone(),
+            encoding: Some(UTF_8),
+        };
+        let untagged_sjis = GuestStringBytes {
+            bytes: sjis_label,
+            encoding: None,
+        };
+        assert_eq!(
+            tagged_sjis.decode(6, SHIFT_JIS),
+            untagged_sjis.decode(6, SHIFT_JIS)
+        );
+        assert_eq!(tagged_sjis.decode(6, SHIFT_JIS), "__泡_はるよめ");
     }
 }
 

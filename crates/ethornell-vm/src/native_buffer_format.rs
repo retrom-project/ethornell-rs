@@ -158,13 +158,13 @@ impl Vm {
             for (end, byte) in byte_characters {
                 result
                     .bytes
-                    .extend_from_slice(&version_system::encode_text(&output[start..end], target));
+                    .extend_from_slice(&self.encode_text_with_encoding(&output[start..end], target));
                 result.bytes.push(byte);
                 start = end;
             }
             result
                 .bytes
-                .extend_from_slice(&version_system::encode_text(&output[start..], target));
+                .extend_from_slice(&self.encode_text_with_encoding(&output[start..], target));
         }
         if result.bytes.len() >= 65536 {
             return Err(VmError::Runtime("native formatted buffer limit".into()));

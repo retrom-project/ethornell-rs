@@ -207,7 +207,8 @@ impl Vm {
         api: &mut A,
         id: u16,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi_profile != NativeAbiProfile::ModernFused
+        if (self.native_abi_profile != NativeAbiProfile::ModernFused
+            && !self.native_abi_extensions.user_b0_inspector)
             || !matches!(id,0x60..=0x63|0x66..=0x68|0x6a|0x6c|0x6d|0x6f)
         {
             return Ok(None);

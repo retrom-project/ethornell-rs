@@ -80,6 +80,29 @@ impl SurfaceControlRegistry {
             .unwrap_or_default()
     }
 
+    /// Release a DCIPIcon processor (`90:B9`) while preserving the window's
+    /// rendered icon Sprites (`CDspObjWindow` keeps its visual children until
+    /// reconfigured by `90:B6`/`B7`/`BA`/`91:BA` or destroyed by `90:81`).
+    /// When another live processor still owns layers on the same window, only
+    /// this processor's layers are removed so overlapping multi-processor
+    /// visuals are not duplicated.
+    pub(crate) fn detach_input_owner_to_surface(&mut self, object: i32) -> BTreeSet<i32> {
+        let Some(set) = self.sets.remove(&SurfaceControlOwner::InputObject(object)) else {
+            return BTreeSet::new();
+        };
+        let has_other_input_owner = self.sets.iter().any(|(&owner, other)| {
+            matches!(owner, SurfaceControlOwner::InputObject(_)) && other.surface == set.surface
+        });
+        if has_other_input_owner {
+            return set.layers;
+        }
+        let surface = set.surface;
+        self.sets
+            .insert(SurfaceControlOwner::Surface(surface), set)
+            .map(|stale| stale.layers)
+            .unwrap_or_default()
+    }
+
     /// Remove every owner attached to a destroyed Window/surface.
     pub(crate) fn remove_surface(&mut self, surface: i32) -> BTreeSet<i32> {
         let owners = self
@@ -159,5 +182,42 @@ mod tests {
         assert_eq!(registry.layer_count(7), 1);
         assert_eq!(registry.remove_surface(7), BTreeSet::from([8]));
         assert_eq!(registry.layer_count(7), 0);
+    }
+
+    #[test]
+    fn detach_input_owner_preserves_sole_processor_layers_on_surface() {
+        let mut registry = SurfaceControlRegistry::default();
+        let descriptor = GraphInputDescriptor::default();
+        let surface = 11;
+        let sole = SurfaceControlOwner::InputObject(200);
+        registry.replace(sole, surface, descriptor.clone(), BTreeSet::from([10, 11]));
+
+        // Sole processor release transfers visual layers to Surface(surface).
+        assert!(registry.detach_input_owner_to_surface(200).is_empty());
+        assert_eq!(registry.owner_layer_count(sole), 0);
+        assert_eq!(
+            registry.owner_layer_count(SurfaceControlOwner::Surface(surface)),
+            2
+        );
+        assert!(registry.contains_layer(10));
+        assert!(registry.contains_layer(11));
+
+        // Reconfiguring the surface with a new processor cleans up the preserved layers.
+        assert_eq!(
+            registry.remove_owner(SurfaceControlOwner::Surface(surface)),
+            BTreeSet::from([10, 11])
+        );
+
+        // When two processors share one surface, detaching one removes only its layers.
+        let proc_a = SurfaceControlOwner::InputObject(201);
+        let proc_b = SurfaceControlOwner::InputObject(202);
+        registry.replace(proc_a, surface, descriptor.clone(), BTreeSet::from([20]));
+        registry.replace(proc_b, surface, descriptor, BTreeSet::from([21]));
+        assert_eq!(
+            registry.detach_input_owner_to_surface(201),
+            BTreeSet::from([20])
+        );
+        assert!(!registry.contains_layer(20));
+        assert!(registry.contains_layer(21));
     }
 }

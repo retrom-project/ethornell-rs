@@ -1,9 +1,9 @@
 // Retrom additions: MPL-2.0. Range transport only; no downloader or resource cache.
 import init, {WebEngine, createRenderer, renderAudio, setAudioSampleRate} from "../../build/retrom/pkg/ethornell_web.js";
 import {SaveStore} from "./save-store.mjs";
-const FRAME_MS = 1000 / 60;
+import {readDirectChunked} from "./direct-read.mjs";
+import {createFrameLoop} from "./frame-loop.mjs";
 let engine, canvas, store, state, data, stopped = false, paused = false, frames = 0;
-let request = 0, nextTick = 0;
 let syncReaders = [], syncByFile = new Map();
 const post = value => globalThis.postMessage(value);
 function closeSyncReaders() {
@@ -12,7 +12,7 @@ function closeSyncReaders() {
 }
 globalThis.ethornellReadAt = (id, offset, out) => {
   const direct = syncByFile.get(id);
-  if (direct) return direct.reader.readInto(direct.fileId, offset, out);
+  if (direct) return readDirectChunked(direct.reader, direct.fileId, offset, out);
   for (let copied = 0; copied < out.length;) {
     if (Atomics.load(state, 0) === -2) throw new Error("BGI_READ_ABORTED");
     const length = Math.min(out.length - copied, data.length);
@@ -33,6 +33,7 @@ function events() {
     else if (kind === 3) {
       const diag = engine.diagnostics();
       stopped = true;
+      frameLoop.stop();
       closeSyncReaders();
       if (code !== 0) {
         console.error("ethornell: engine terminated during startup", text, diag);
@@ -45,28 +46,27 @@ function events() {
     else if (kind !== 4) console.info("ethornell:", text);
   }
 }
-function scheduleTick(now) {
-  if (stopped || paused) return;
-  const delay = Math.max(0, nextTick - now);
-  request = setTimeout(() => tick(performance.now()), delay);
-}
 function tick(now) {
-  if (stopped || paused) return;
-  if (!nextTick || now - nextTick > FRAME_MS * 4) nextTick = now + FRAME_MS;
-  else nextTick += FRAME_MS;
+  if (stopped || paused) return false;
   try {
     engine.step(now);
-    const engineFrames = typeof engine.frames === "function" ? engine.frames() : 0;
-    frames = engineFrames > frames ? engineFrames : frames + 1;
-    resize(); events(); post({type: "status", ...store.status(), frames});
-  } catch (error) {fail(error); return;}
-  scheduleTick(performance.now());
+    const hasEngineFrames = typeof engine.frames === "function";
+    const engineFrames = hasEngineFrames ? engine.frames() : 0;
+    const prevFrames = frames;
+    frames = hasEngineFrames ? Math.max(frames, engineFrames) : frames + 1;
+    resize(); events();
+    if (frames !== prevFrames || store.status().changed) {
+      post({type: "status", ...store.status(), frames});
+    }
+  } catch (error) {fail(error); return false;}
+  return !stopped;
 }
+const frameLoop = createFrameLoop(tick);
 function resize() {
   const width = engine.width(), height = engine.height();
   if (width !== canvas.width || height !== canvas.height) {canvas.width = width; canvas.height = height; engine.resize(width, height); post({type: "size", width, height});}
 }
-function fail(error) {stopped = true; clearTimeout(request); closeSyncReaders(); post({type: "failure", error: String(error?.stack || error)});}
+function fail(error) {stopped = true; frameLoop.stop(); closeSyncReaders(); post({type: "failure", error: String(error?.stack || error)});}
 async function attachSyncReaders(message) {
   if (!message.syncClientURL || !Array.isArray(message.syncGroups) || !message.syncGroups.length) return;
   const {createSyncGroupContentReader} = await import(/* @vite-ignore */ message.syncClientURL);
@@ -101,10 +101,10 @@ async function start(message) {
     try {const chunk = new Float32Array(event.data * 2); renderAudio(chunk); message.audioPort.postMessage(chunk, [chunk.buffer]);}
     catch (error) {fail(error);}
   };
-  engine.step(performance.now()); frames++; resize(); events();
+  engine.step(frameLoop.monotonicNow()); frames++; resize(); events();
   if (stopped) return;
   post({type: "started", ...store.status(), frames});
-  if (!stopped) {nextTick = performance.now() + FRAME_MS; scheduleTick(performance.now());}
+  if (!stopped) frameLoop.start();
 }
 globalThis.onmessage = async event => {
   const message = event.data;
@@ -113,14 +113,14 @@ globalThis.onmessage = async event => {
     let value;
     switch (message.type) {
       case "input": if (!stopped) engine.input(...message.values); break;
-      case "pause": paused = true; nextTick = 0; clearTimeout(request); engine.input(7, 0, 0, 0, 0); engine.pause(1); break;
-      case "resume": if (!stopped && paused) {engine.pause(0); paused = false; nextTick = 0; tick(performance.now());} break;
+      case "pause": paused = true; frameLoop.pause(); engine.input(7, 0, 0, 0, 0); engine.pause(1); break;
+      case "resume": if (!stopped && paused) {engine.pause(0); paused = false; frameLoop.resume();} break;
       case "export": value = store.export(); break;
       case "acknowledge": store.acknowledge(message.revision); post({type: "status", ...store.status(), frames}); break;
       case "screenshot": value = await canvas.convertToBlob({type: "image/png"}); break;
       case "answer": engine.completeRequest(message.dialogId, message.result); break;
       case "dialog": engine.completeDialog(message.dialogId, message.response); break;
-      case "close": stopped = true; clearTimeout(request); closeSyncReaders(); engine.input(7, 0, 0, 0, 0); engine.free(); break;
+      case "close": stopped = true; frameLoop.stop(); closeSyncReaders(); engine.input(7, 0, 0, 0, 0); engine.free(); break;
       default: throw new Error("BGI_COMMAND_INVALID");
     }
     if (engine && !stopped) events();

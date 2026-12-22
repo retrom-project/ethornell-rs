@@ -99,7 +99,7 @@ const CODE_WINDOW_SIZE: u32 = 0x0080_0000;
 const HEAP_OFFSET_BASE: u32 = CODE_WINDOW_OFFSET + CODE_WINDOW_SIZE;
 const HEAP_MEMORY_BASE: usize = (LOCAL_MEMORY_BASE + HEAP_OFFSET_BASE) as usize;
 const INITIAL_MEMORY_SIZE: usize = 32 * 1024 * 1024;
-const MAX_MEMORY_SIZE: usize = 256 * 1024 * 1024;
+const MAX_MEMORY_SIZE: usize = 640 * 1024 * 1024;
 const OPERAND_STACK_CAPACITY: usize = 4096;
 
 /// Where an operand found by `Vm::operand_from_top` is held.
@@ -2551,6 +2551,7 @@ pub struct Vm {
     pass_yields: usize,
     graph_text_encoding: Option<&'static encoding_rs::Encoding>,
     game_encodings: Option<(&'static encoding_rs::Encoding, &'static encoding_rs::Encoding)>,
+    sjis_tunnel: Option<Arc<ethornell_script::sjis_tunnel::SjisTunnelTable>>,
     /// Code pages of BCS strings and derived buffers, including their NUL terminators.
     guest_strings: BTreeMap<u32, (u32, &'static encoding_rs::Encoding)>,
     pub stack: Vec<Value>,
@@ -2936,6 +2937,22 @@ impl Vm {
         for task in &mut self.async_tasks {
             task.vm.set_game_encodings(system, scenario);
         }
+    }
+
+    /// Configure an optional Shift-JIS tunnel character table (`sjis_ext.bin`)
+    /// used when decoding or encoding Shift-JIS display and scenario text.
+    pub fn set_sjis_tunnel(
+        &mut self,
+        tunnel: Option<Arc<ethornell_script::sjis_tunnel::SjisTunnelTable>>,
+    ) {
+        self.sjis_tunnel = tunnel.clone();
+        for task in &mut self.async_tasks {
+            task.vm.set_sjis_tunnel(tunnel.clone());
+        }
+    }
+
+    pub fn sjis_tunnel(&self) -> Option<&ethornell_script::sjis_tunnel::SjisTunnelTable> {
+        self.sjis_tunnel.as_deref()
     }
 
     pub fn system_encoding(&self) -> &'static encoding_rs::Encoding {
@@ -4267,8 +4284,8 @@ impl Vm {
                         (std::mem::take(&mut haystack.bytes), 0)
                     }
                 } else {
-                    let is_gbk = haystack.encoding.unwrap_or(self.graph_text_encoding())
-                        == encoding_rs::GBK;
+                    let enc = haystack.encoding.unwrap_or(self.graph_text_encoding());
+                    let is_gbk = enc == encoding_rs::GBK || enc == encoding_rs::BIG5;
                     target_strreplace_for_encoding(
                         &haystack.bytes,
                         &needle.bytes,
@@ -4343,13 +4360,7 @@ impl Vm {
                     self.native_abi_profile,
                     NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
                 ) || self.native_abi_extensions.bp6c_pushes_width;
-                let default_encoding = if self.system_encoding() == encoding_rs::SHIFT_JIS
-                    && self.graph_text_encoding == Some(encoding_rs::GBK)
-                {
-                    encoding_rs::GBK
-                } else {
-                    self.system_encoding()
-                };
+                let default_encoding = self.legacy_text_encoding();
                 let kind = string
                     .character_encoding(self.native_string_probe_limit(), default_encoding);
                 let bytes = &string.bytes;
@@ -4372,7 +4383,10 @@ impl Vm {
             BpOpcode::Known { code: 0x6d, .. } => {
                 let ptr = self.pop_ptr()?;
                 let mut string = self.read_guest_string(ptr)?;
-                let kind = string.character_encoding(self.native_string_probe_limit(), self.system_encoding());
+                let kind = string.character_encoding(
+                    self.native_string_probe_limit(),
+                    self.legacy_text_encoding(),
+                );
                 let mut index = 0;
                 while index < string.bytes.len() {
                     if let version_system::CharacterEncoding::Legacy(encoding) = kind
@@ -4447,7 +4461,7 @@ impl Vm {
                 // Yes/No box result (Yes == IDYES) is pushed. A windowless
                 // runtime has no one to ask, so it answers Yes.
                 let default_yes = self.pop_int()? != 0;
-                let message = self.pop_string_lossy().unwrap_or_default();
+                let message = self.pop_dialog_string_lossy().unwrap_or_default();
                 if self.begin_host_continuation(
                     api,
                     HostRequest::Confirmation {
@@ -4464,7 +4478,7 @@ impl Vm {
             }
             BpOpcode::Known { code: 0x79, .. } => {
                 let message = self
-                    .pop_string_lossy()
+                    .pop_dialog_string_lossy()
                     .unwrap_or_else(|_| "<message>".into());
                 if self.begin_host_continuation(
                     api,
@@ -4517,15 +4531,26 @@ impl Vm {
                 } else if self.native_abi_profile==NativeAbiProfile::Anipani {
                     // 47F9E0 is a formatted message box in 1.653, not the
                     // older five-argument resource-blend operation.
-                    let argument=self.pop_string_lossy()?;
-                    let format=self.pop_string_lossy()?;
+                    let argument=self.pop_dialog_string_lossy()?;
+                    let format=self.pop_dialog_string_lossy()?;
                     // printf receives one C argument, not arbitrary values
                     // below it on the BP operand stack. Preserve that boundary.
                     let saved_stack=std::mem::replace(&mut self.stack,vec![Value::Str(argument)]);
-                    let formatted=self.render_buffer_format(&format, None);
+                    let target_enc=(self.active_display_encoding()==encoding_rs::UTF_8).then_some(encoding_rs::UTF_8);
+                    let formatted=self.render_buffer_format(&format, target_enc);
                     self.stack=saved_stack;
                     let bytes=formatted?;
-                    let message=self.decode_native_string_lossy(&bytes.bytes);
+                    let message=if self.active_display_encoding()==encoding_rs::UTF_8
+                        || bytes.encoding==Some(encoding_rs::UTF_8)
+                    {
+                        std::str::from_utf8(&bytes.bytes)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|_| self.decode_native_string_lossy(&bytes.bytes))
+                    } else if let Some(encoding)=bytes.encoding {
+                        self.decode_bytes_with_encoding(&bytes.bytes, encoding)
+                    } else {
+                        self.decode_native_string_lossy(&bytes.bytes)
+                    };
                     if self.begin_host_continuation(api,HostRequest::Message {text:message.clone()},0)? {
                         self.pc=next_pc;return Ok(());
                     }
@@ -5965,7 +5990,7 @@ impl Vm {
                             let encoding = record
                                 .encoding
                                 .unwrap_or_else(|| self.active_display_encoding());
-                            let encoded = Self::bounded_string_bytes(&record.text, 95, encoding);
+                            let encoded = self.bounded_string_bytes(&record.text, 95, encoding);
                             self.memory[base..base + encoded.len()].copy_from_slice(&encoded);
                             self.memory[base + 120..base + 124]
                                 .copy_from_slice(&record.x.to_le_bytes());
@@ -6323,19 +6348,24 @@ impl Vm {
                 let id = instruction.raw.get(1).copied().unwrap_or_default() as u16;
                 self.note_call("user", code, id);
                 api.observe_dispatch(NativeOpcode { group: code, id });
-                if ((code, id) == (0xb0, 0xc5)
-                    && !matches!(
-                        self.native_abi_profile,
-                        NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
-                    ))
+                let supports_b0_c5 = matches!(
+                    self.native_abi_profile,
+                    NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused
+                ) || self.native_abi_extensions.user_b0_c5;
+                let supports_b0_c6_catalog = self.native_abi_profile == NativeAbiProfile::Anipani
+                    || self.native_abi_extensions.user_b0_c6;
+                if ((code, id) == (0xb0, 0xc5) && !supports_b0_c5)
                     || (fail_on_stub
                         && !self.effective_strict_support(NativeOpcode { group: code, id }))
                 {
                     self.note_stub("user", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
-                let vm_owned_extension = self.native_abi_profile == NativeAbiProfile::Anipani
-                    && matches!((code, id), (0xb0, 0xc5 | 0xc6));
+                let use_catalog_font_enum = (self.native_abi_profile == NativeAbiProfile::Anipani
+                    || self.native_abi_extensions.user_b0_c5)
+                    && matches!((code, id), (0xb0, 0xc4 | 0xc5));
+                let vm_owned_extension = (use_catalog_font_enum && (code, id) == (0xb0, 0xc5))
+                    || (supports_b0_c6_catalog && (code, id) == (0xb0, 0xc6));
                 if api.host_requests_enabled()
                     && !vm_owned_extension
                     && self.intercept_native_host_request(api, NativeOpcode { group: code, id })?
@@ -6343,9 +6373,7 @@ impl Vm {
                     self.pc = next_pc;
                     return Ok(());
                 }
-                if !(self.native_abi_profile == NativeAbiProfile::Anipani
-                    && (code, id) == (0xb0, 0xc6))
-                {
+                if !(supports_b0_c6_catalog && (code, id) == (0xb0, 0xc6)) {
                     self.normalize_user_string_args(code, id)?;
                 }
                 let inspector_result = if code == 0xb0 && !vm_owned_extension {
@@ -6372,9 +6400,7 @@ impl Vm {
                             )));
                         }
                     }
-                } else if self.native_abi_profile == NativeAbiProfile::Anipani
-                    && matches!((code, id), (0xb0, 0xc4 | 0xc5))
-                {
+                } else if use_catalog_font_enum {
                     let charset = if id == 0xc5 { self.pop_int()? } else { 128 };
                     let destination = self.pop_ptr()?;
                     let records = api
@@ -6395,9 +6421,7 @@ impl Vm {
                         count
                     };
                     Some(Value::Int(result as i32))
-                } else if self.native_abi_profile == NativeAbiProfile::Anipani
-                    && (code, id) == (0xb0, 0xc6)
-                {
+                } else if supports_b0_c6_catalog && (code, id) == (0xb0, 0xc6) {
                     let name = self.pop_value()?;
                     let destination = self.pop_ptr()?;
                     let name = self.native_auto_string(name)?.to_lowercase();
@@ -6428,7 +6452,7 @@ impl Vm {
                     let families=charset.map(|c|api.user_font_families_for_charset(c)).unwrap_or_else(||api.user_font_families());
                     let mut bytes = Vec::new();
                     for family in &families {
-                        bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(family).0);
+                        bytes.extend_from_slice(&self.encode_native_string(family));
                         bytes.push(0);
                     }
                     let result = if destination == 0 {
@@ -7627,6 +7651,8 @@ impl Vm {
             (0x81, 0x02) => self.native_abi_extensions.sys81_02,
             (0x81, 0x03) => self.native_abi_extensions.sys81_03,
             (0x81, 0x34) => self.native_abi_extensions.sys81_34,
+            (0x81, 0x20 | 0x21 | 0x27 | 0xd8 | 0xda) => self.native_abi_extensions.sys81_sentences,
+            (0x81, 0x66 | 0x67 | 0x6c) => self.native_abi_extensions.sys81_window_geometry,
             (0x81, 0x80) => self.native_abi_extensions.sys81_80,
             (0x81, 0x8c..=0x8f) => self.native_abi_extensions.sys81_8c,
             (0x81, 0xb8) => self.native_abi_extensions.sys81_b8,
@@ -7637,6 +7663,11 @@ impl Vm {
             (0x92, 0x94) => self.native_abi_extensions.graph92_94,
             (0x92, 0x95) => self.native_abi_extensions.graph92_95,
             (0xb0, 0x2a) => self.native_abi_extensions.user_b0_2a,
+            (0xb0, 0x60..=0x63 | 0x66..=0x68 | 0x6a | 0x6c | 0x6d | 0x6f) => {
+                self.native_abi_extensions.user_b0_inspector
+            }
+            (0xb0, 0xc5) => self.native_abi_extensions.user_b0_c5,
+            (0xb0, 0xc6) => self.native_abi_extensions.user_b0_c6,
             (0xb0, 0xc8) => self.native_abi_extensions.user_b0_c8,
             _ => false,
         } {
@@ -8476,10 +8507,15 @@ impl Vm {
             return Err(VmError::MemoryOutOfBounds { addr, size });
         }
         if end > self.memory.len() {
-            let grown = end
-                .next_power_of_two()
-                .max(INITIAL_MEMORY_SIZE)
-                .min(MAX_MEMORY_SIZE);
+            let grown = if end <= 128 * 1024 * 1024 {
+                end.next_power_of_two().max(INITIAL_MEMORY_SIZE)
+            } else {
+                end.next_multiple_of(32 * 1024 * 1024)
+            }
+            .min(MAX_MEMORY_SIZE);
+            if grown > self.memory.capacity() {
+                self.memory.reserve_exact(grown - self.memory.len());
+            }
             self.memory.resize(grown, 0);
         }
         Ok(start..end)
@@ -9396,21 +9432,58 @@ impl Vm {
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
-        if let Some(encoding) = self.guest_string_encoding(ptr) {
-            return Ok(encoding.decode_without_bom_handling(&bytes).0.into_owned());
+        if let Some(tagged) = self.guest_string_encoding(ptr) {
+            if tagged != encoding_rs::UTF_8 || std::str::from_utf8(&bytes).is_ok() {
+                return Ok(self.decode_bytes_with_encoding(&bytes, tagged));
+            }
         }
-        if self.native_utf8_enabled() {
+        if self.native_utf8_enabled() || encoding == encoding_rs::UTF_8 {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 return Ok(text.to_owned());
             }
+            if encoding == encoding_rs::UTF_8 {
+                return Ok(self.decode_bytes_with_encoding(&bytes, self.system_encoding()));
+            }
         }
-        let bytes = if encoding == encoding_rs::SHIFT_JIS {
-            engine_shift_jis_bytes(&bytes)
+        Ok(self.decode_bytes_with_encoding(&bytes, encoding))
+    }
+
+    fn pop_dialog_string_lossy(&mut self) -> VmResult<String> {
+        let value = self.pop_value()?;
+        let encoding = if self.active_display_encoding() == encoding_rs::UTF_8 {
+            encoding_rs::UTF_8
         } else {
-            Cow::Borrowed(bytes.as_slice())
+            self.system_encoding()
         };
-        let (text, _) = encoding.decode_without_bom_handling(&bytes);
-        Ok(text.into_owned())
+        self.value_as_string_with_encoding(value, encoding)
+    }
+
+    pub(crate) fn decode_bytes_with_encoding(
+        &self,
+        bytes: &[u8],
+        encoding: &'static encoding_rs::Encoding,
+    ) -> String {
+        if encoding == encoding_rs::SHIFT_JIS {
+            let bytes = engine_shift_jis_bytes(bytes);
+            if let Some(tunnel) = &self.sjis_tunnel {
+                return tunnel.decode(&bytes);
+            }
+            return encoding.decode_without_bom_handling(&bytes).0.into_owned();
+        }
+        encoding.decode_without_bom_handling(bytes).0.into_owned()
+    }
+
+    pub(crate) fn encode_text_with_encoding<'a>(
+        &self,
+        text: &'a str,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> Cow<'a, [u8]> {
+        if encoding == encoding_rs::SHIFT_JIS {
+            if let Some(tunnel) = &self.sjis_tunnel {
+                return Cow::Owned(tunnel.encode(text));
+            }
+        }
+        version_system::encode_text(text, encoding)
     }
 
     fn read_c_string_bytes(&self, ptr: u32) -> VmResult<Vec<u8>> {
@@ -9507,7 +9580,7 @@ impl Vm {
         let text = if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes)
         } else {
-            self.system_encoding().decode_without_bom_handling(bytes).0
+            Cow::Owned(self.decode_bytes_with_encoding(bytes, self.system_encoding()))
         };
         if self.encode_native_string(&text).as_ref() == bytes {
             return self.write_c_string(ptr, &text);
@@ -9525,6 +9598,18 @@ impl Vm {
         Ok(())
     }
 
+    fn legacy_text_encoding(&self) -> &'static encoding_rs::Encoding {
+        let system = self.system_encoding();
+        if system == encoding_rs::SHIFT_JIS
+            && let Some(graph) = self.graph_text_encoding
+            && (graph == encoding_rs::GBK || graph == encoding_rs::BIG5)
+        {
+            graph
+        } else {
+            system
+        }
+    }
+
     fn write_c_string_raw(&mut self, ptr: u32, text: &str) -> VmResult<()> {
         let encoded = self.encode_native_string(text);
         let bytes = encoded.as_ref();
@@ -9532,7 +9617,7 @@ impl Vm {
         let start = range.start;
         self.memory[start..start + bytes.len()].copy_from_slice(bytes);
         self.memory[start + bytes.len()] = 0;
-        self.clear_guest_strings(ptr, bytes.len().saturating_add(1));
+        self.clear_shadow_values(ptr, bytes.len().saturating_add(1));
         self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
         Ok(())
     }
@@ -9546,7 +9631,7 @@ impl Vm {
     }
 
     pub(crate) fn encode_display_string<'a>(&self, text: &'a str) -> Cow<'a, [u8]> {
-        version_system::encode_text(text, self.active_display_encoding())
+        self.encode_text_with_encoding(text, self.active_display_encoding())
     }
 
     fn native_string_encoding(&self) -> &'static encoding_rs::Encoding {
@@ -9558,14 +9643,14 @@ impl Vm {
     }
 
     fn encode_native_string<'a>(&self, text: &'a str) -> Cow<'a, [u8]> {
-        version_system::encode_text(text, self.native_string_encoding())
+        self.encode_text_with_encoding(text, self.native_string_encoding())
     }
 
     fn decode_native_string_lossy(&self, bytes: &[u8]) -> String {
         if self.native_utf8_enabled() {
             String::from_utf8_lossy(bytes).into_owned()
         } else {
-            self.system_encoding().decode_without_bom_handling(bytes).0.into_owned()
+            self.decode_bytes_with_encoding(bytes, self.system_encoding())
         }
     }
 
@@ -9594,14 +9679,19 @@ impl Vm {
     }
 
     fn bounded_native_string_bytes(&self, text: &str, max_bytes: usize) -> Vec<u8> {
-        Self::bounded_string_bytes(text, max_bytes, self.native_string_encoding())
+        self.bounded_string_bytes(text, max_bytes, self.native_string_encoding())
     }
 
-    fn bounded_string_bytes(text: &str, max_bytes: usize, encoding: &'static encoding_rs::Encoding) -> Vec<u8> {
+    fn bounded_string_bytes(
+        &self,
+        text: &str,
+        max_bytes: usize,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> Vec<u8> {
         let mut bytes = Vec::new();
         for ch in text.chars().take_while(|&ch| ch != '\0') {
             let mut character = [0; 4];
-            let encoded = version_system::encode_text(ch.encode_utf8(&mut character), encoding);
+            let encoded = self.encode_text_with_encoding(ch.encode_utf8(&mut character), encoding);
             if encoded.len() > max_bytes.saturating_sub(bytes.len()) {
                 break;
             }
@@ -13091,6 +13181,11 @@ impl Vm {
         {
             return Ok(utf8.to_owned());
         }
+        if let Some(tunnel) = &self.sjis_tunnel
+            && tunnel.contains_tunnel_pairs(&raw)
+        {
+            return Ok(tunnel.decode(&raw));
+        }
         let (sjis, _, sjis_err) = encoding_rs::SHIFT_JIS.decode(&raw);
         let (gbk, _, gbk_err) = encoding_rs::GBK.decode(&raw);
         let has_halfwidth_kana = sjis
@@ -13191,7 +13286,12 @@ impl Vm {
             (0xc0, 0xF0) => &[1, 4],
             _ => return Ok(()),
         };
-        let display_slot = (group, id) == (0xb0, 0x26);
+        let display_slot = (group, id) == (0xb0, 0x26)
+            || (self.active_display_encoding() == encoding_rs::UTF_8
+                && matches!(
+                    (group, id),
+                    (0xb0, 0x80) | (0xb0, 0x81) | (0xb0, 0x82) | (0xb0, 0x83)
+                ));
         for &from_top in positions_from_top {
             let Some(operand) = self.operand_from_top(from_top) else {
                 continue;
@@ -13797,12 +13897,27 @@ impl Vm {
         let target = if native == UTF_8 { UTF_8 } else { source_encoding.unwrap_or(native) };
         if source_encoding.is_none() {
             return version_system::GuestStringBytes {
-                bytes: version_system::encode_text(text, target).into_owned(),
+                bytes: self.encode_text_with_encoding(text, target).into_owned(),
                 encoding: None,
             };
         }
         // A format can mix BCS text and system strings. Retain Unicode if
         // one of the fields cannot be represented in the selected code page.
+        if target == encoding_rs::SHIFT_JIS {
+            if let Some(tunnel) = &self.sjis_tunnel {
+                let (encoded, errors) = tunnel.try_encode(text);
+                if errors {
+                    return version_system::GuestStringBytes {
+                        bytes: text.as_bytes().to_vec(),
+                        encoding: Some(UTF_8),
+                    };
+                }
+                return version_system::GuestStringBytes {
+                    bytes: encoded,
+                    encoding: Some(target),
+                };
+            }
+        }
         let (encoded, _, errors) = target.encode(text);
         if errors {
             version_system::GuestStringBytes { bytes: text.as_bytes().to_vec(), encoding: Some(UTF_8) }
@@ -13822,7 +13937,7 @@ impl Vm {
         let mut encoding = format.encoding;
         let decoded_format;
         let fmt = if wide {
-            decoded_format = format.decode(6, self.system_encoding());
+            decoded_format = format.decode_with_tunnel(6, self.system_encoding(), self.sjis_tunnel());
             decoded_format.as_bytes()
         } else { &format.bytes };
         let mut byte_characters = VecDeque::new();
@@ -18440,6 +18555,38 @@ mod tests {
     }
 
     #[test]
+    fn native_heap_supports_simultaneous_multi_50mib_save_buffers_within_budget() {
+        // BGI save-load managers (e.g. Sekachu userdata._bp) allocate a 25 MiB
+        // staging buffer plus 5x 50.45 MiB page buffers concurrently.
+        let mut vm = Vm::new();
+        let staging = vm.alloc_heap(26_374_509);
+        assert_ne!(staging, 0);
+        let mut pages = Vec::new();
+        for _ in 0..5 {
+            let ptr = vm.alloc_heap(201 * 263_200);
+            assert_ne!(ptr, 0, "simultaneous 50 MiB save buffer allocation failed");
+            pages.push(ptr);
+        }
+        // Stepped 32 MiB growth keeps backing capacity compact instead of doubling to 1 GiB.
+        assert!(vm.memory.capacity() <= 512 * 1024 * 1024);
+        for ptr in pages.drain(..) {
+            assert!(vm.free_heap(ptr));
+        }
+        assert!(vm.free_heap(staging));
+        // Freed large blocks are reused without growing backing capacity further.
+        let cap_before = vm.memory.capacity();
+        let staging2 = vm.alloc_heap(26_374_509);
+        assert_ne!(staging2, 0);
+        let pages2: Vec<_> = (0..5).map(|_| vm.alloc_heap(201 * 263_200)).collect();
+        assert!(pages2.iter().all(|&p| p != 0));
+        assert_eq!(vm.memory.capacity(), cap_before);
+        for ptr in pages2 {
+            assert!(vm.free_heap(ptr));
+        }
+        assert!(vm.free_heap(staging2));
+    }
+
+    #[test]
     fn native_markup_strip_matches_sub_438430() {
         let strip = |text: &str| {
             let bytes = encoding_rs::SHIFT_JIS.encode(text).0;
@@ -19582,6 +19729,18 @@ mod tests {
         vm.dispatch(&enumerate, &mut api).unwrap();
         assert_eq!(vm.stack, [Value::Int(12345), Value::Int(expected as i32)]);
         assert!(api.user_font_families_for_charset(134).is_empty());
+
+        // 32-bit Modern builds with PE-verified B0:C5 dispatch also enumerate
+        // via the font catalog instead of failing with UnknownDispatch.
+        let mut modern = Vm::new();
+        modern.set_native_abi_profile(super::NativeAbiProfile::Modern);
+        modern.set_native_abi_extensions(super::NativeAbiExtensions {
+            user_b0_c5: true,
+            ..Default::default()
+        });
+        modern.stack.extend([Value::Int(0), Value::Int(128)]);
+        modern.dispatch(&enumerate, &mut api).unwrap();
+        assert_eq!(modern.stack, [Value::Int(expected as i32)]);
     }
 
     #[test]
@@ -22827,6 +22986,163 @@ mod tests {
             .unwrap();
         assert_eq!(written, comment_gbk.len());
         assert_eq!(vm.read_c_string_bytes(0x5300).unwrap(), comment_gbk);
+    }
+
+    #[test]
+    fn sjis_tunnel_decodes_bcs_dialogue_and_save_slot_preview_without_replacement() {
+        let mut table_bytes = Vec::new();
+        for ch in ['门', '临', '时', '课', '这', '里', '还', '当', '鵺'] {
+            table_bytes.extend_from_slice(&(ch as u16).to_le_bytes());
+        }
+        let tunnel = Arc::new(
+            ethornell_script::sjis_tunnel::SjisTunnelTable::from_utf16le_bytes(&table_bytes)
+                .expect("valid tunnel table"),
+        );
+
+        let mut vm = Vm::new();
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::SHIFT_JIS);
+        vm.set_graph_text_encoding(encoding_rs::SHIFT_JIS);
+        vm.set_sjis_tunnel(Some(Arc::clone(&tunnel)));
+
+        // Encode "朝着校门走去" where '门' uses tunnel index 0 -> (0x81, 0x01).
+        let text = "朝着校门走去，这里临时停课";
+        let raw = tunnel.encode(text);
+        assert!(tunnel.contains_tunnel_pairs(&raw));
+
+        // 1. Raw guest memory read (save-slot preview & graph text normalization path).
+        vm.memory[0x4000..0x4000 + raw.len()].copy_from_slice(&raw);
+        vm.memory[0x4000 + raw.len()] = 0;
+        let decoded = vm
+            .read_c_string_with_encoding(0x4000, vm.graph_text_encoding())
+            .unwrap();
+        assert_eq!(decoded, text);
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // 2. Remembered guest string encoding (BCS shadow & derived buffer path).
+        vm.remember_guest_string(0x4000, raw.len() + 1, encoding_rs::SHIFT_JIS);
+        let decoded_remembered = vm
+            .read_c_string_with_encoding(0x4000, vm.graph_text_encoding())
+            .unwrap();
+        assert_eq!(decoded_remembered, text);
+
+        // 3. Edit control / save comment round-trip via display bounded writer.
+        let written = vm.write_c_string_display_bounded(0x4200, text, 255).unwrap();
+        assert_eq!(written, raw.len());
+        assert_eq!(vm.read_c_string_bytes(0x4200).unwrap(), raw);
+        assert_eq!(
+            vm.read_c_string_with_encoding(0x4200, vm.graph_text_encoding())
+                .unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn partial_prefix_memcpy_does_not_leak_full_shadow_string() {
+        let mut vm = Vm::new();
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::SHIFT_JIS);
+        vm.set_graph_text_encoding(encoding_rs::SHIFT_JIS);
+
+        let src = 0x4000u32;
+        let dst_partial = 0x4100u32;
+        let dst_full = 0x4200u32;
+        let full = "致碧藍遙遠的新娘";
+        let bytes = full.as_bytes();
+        vm.memory[src as usize..src as usize + bytes.len()].copy_from_slice(bytes);
+        vm.memory[src as usize + bytes.len()] = 0;
+        vm.remember_guest_string(src, bytes.len() + 1, encoding_rs::UTF_8);
+        vm.mem_values
+            .insert(vm.value_key(src), Value::Str(full.to_string()));
+
+        // Partial 3-byte prefix copy into a zero-cleared buffer (as cnfgsmpltxt2._bp
+        // splits a UTF-8 sample string into single-character NUL-terminated slots).
+        vm.memory[dst_partial as usize..dst_partial as usize + 16].fill(0);
+        vm.memory[dst_partial as usize..dst_partial as usize + 3]
+            .copy_from_slice(&bytes[..3]);
+        vm.copy_shadow_values(src, dst_partial, 3);
+
+        assert_eq!(vm.shadow_string_at(dst_partial), None);
+        assert_eq!(vm.guest_string_encoding(dst_partial), Some(encoding_rs::UTF_8));
+        assert_eq!(
+            vm.read_c_string_with_encoding(dst_partial, vm.graph_text_encoding())
+                .unwrap(),
+            "致"
+        );
+
+        // Full NUL-inclusive memcpy still propagates both shadow Value::Str and encoding.
+        let full_bytes = vm.memory[src as usize..src as usize + bytes.len() + 1].to_vec();
+        vm.memory[dst_full as usize..dst_full as usize + bytes.len() + 1]
+            .copy_from_slice(&full_bytes);
+        vm.copy_shadow_values(src, dst_full, bytes.len() + 1);
+        assert_eq!(vm.shadow_string_at(dst_full).as_deref(), Some(full));
+        assert_eq!(vm.guest_string_encoding(dst_full), Some(encoding_rs::UTF_8));
+    }
+
+    #[test]
+    fn clear_shadow_values_clears_guest_strings_even_when_mem_values_is_empty() {
+        let mut vm = Vm::new();
+        let ptr = 0x4300u32;
+        vm.memory[ptr as usize..ptr as usize + 4].copy_from_slice("致\0".as_bytes());
+        vm.remember_guest_string(ptr, 4, encoding_rs::UTF_8);
+        assert!(vm.mem_values.is_empty());
+        assert_eq!(vm.guest_string_encoding(ptr), Some(encoding_rs::UTF_8));
+
+        vm.clear_shadow_values(ptr, 4);
+        assert_eq!(vm.guest_string_encoding(ptr), None);
+    }
+
+    #[test]
+    fn write_c_string_raw_clears_stale_mem_values_shadow_string() {
+        let mut vm = Vm::new();
+        let dst = 0x4400u32;
+        vm.write_c_string_raw(dst, "old").unwrap();
+        vm.mem_values
+            .insert(vm.value_key(dst), Value::Str("stale_old".into()));
+        assert_eq!(vm.shadow_string_at(dst).as_deref(), Some("stale_old"));
+
+        vm.write_c_string(dst, "new").unwrap();
+        assert_eq!(vm.shadow_string_at(dst), None);
+        assert_eq!(
+            vm.read_c_string_with_encoding(dst, vm.graph_text_encoding())
+                .unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn bp6c_and_bp6d_respect_big5_and_gbk_graph_text_encoding() {
+        // Big5 "人" is 0xA4 0x48 (lead 0xA4 is NOT a Shift-JIS lead byte; trail 0x48 is ASCII 'H').
+        let big5_ren: &[u8] = &[0xa4, 0x48, b'A', 0];
+        let mut vm = Vm::new();
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::SHIFT_JIS);
+        vm.set_graph_text_encoding(encoding_rs::BIG5);
+        assert_eq!(vm.legacy_text_encoding(), encoding_rs::BIG5);
+
+        let ptr = 0x4500u32;
+        vm.memory[ptr as usize..ptr as usize + big5_ren.len()].copy_from_slice(big5_ren);
+
+        // Execute 0x6C (getchar) on Big5 "人A" -> must report width=2, double=1, value=0xA448.
+        vm.set_native_abi_profile(NativeAbiProfile::Modern);
+        let inst_6c = test_instruction(0, 0x6c, "character", vec![0x6c], Vec::new());
+        vm.stack = vec![Value::Ptr(ptr)];
+        vm.dispatch(&inst_6c, &mut TraceApi).unwrap();
+        assert_eq!(
+            vm.stack,
+            vec![
+                Value::Int(2),      // width
+                Value::Int(0xa448), // Big5 "人"
+                Value::Int(1),      // double-width
+                Value::Int(0),      // not delimiter
+            ]
+        );
+
+        // Execute 0x6D (strlower) on Big5 "人A" -> must preserve trail byte 0x48 ('H') and lowercase only 'A' -> 'a'.
+        let inst_6d = test_instruction(0, 0x6d, "lower", vec![0x6d], Vec::new());
+        vm.stack = vec![Value::Ptr(ptr)];
+        vm.dispatch(&inst_6d, &mut TraceApi).unwrap();
+        assert_eq!(
+            &vm.memory[ptr as usize..ptr as usize + 4],
+            &[0xa4, 0x48, b'a', 0]
+        );
     }
 }
 

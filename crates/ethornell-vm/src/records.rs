@@ -95,15 +95,19 @@ impl Vm {
             return;
         }
         self.trace_watch_write(ptr, size, 0, "clear_shadow_values");
-        if self.mem_values.is_empty() {
+        if self.mem_values.is_empty() && self.guest_strings.is_empty() {
             return;
         }
-        let start = self.value_key(ptr);
-        let end = start.saturating_add(size as u32);
-        self.mem_values
-            .extract_if(start..end, |_, _| true)
-            .for_each(drop);
-        self.clear_guest_strings(ptr, size);
+        if !self.mem_values.is_empty() {
+            let start = self.value_key(ptr);
+            let end = start.saturating_add(size as u32);
+            self.mem_values
+                .extract_if(start..end, |_, _| true)
+                .for_each(drop);
+        }
+        if !self.guest_strings.is_empty() {
+            self.clear_guest_strings(ptr, size);
+        }
     }
 
     pub(crate) fn clear_guest_strings(&mut self, ptr: u32, size: usize) {
@@ -121,7 +125,7 @@ impl Vm {
     }
 
     pub(crate) fn copy_shadow_values(&mut self, src: u32, dst: u32, size: usize) {
-        if size == 0 || self.mem_values.is_empty() {
+        if size == 0 || (self.mem_values.is_empty() && self.guest_strings.is_empty()) {
             return;
         }
         let src_start = self.value_key(src);
@@ -130,6 +134,22 @@ impl Vm {
         let copied: Vec<_> = self
             .mem_values
             .range(src_start..end)
+            .filter(|(addr, value)| {
+                if !matches!(value, Value::Str(_)) {
+                    return true;
+                }
+                // A shadow string mirrors a NUL-terminated C string in guest
+                // memory. Partial-prefix memcpy calls (e.g. splitting a string
+                // one character at a time into NUL-padded slots) copy fewer
+                // bytes than the terminator and must not attach the entire
+                // source string to the truncated slice.
+                let addr = **addr;
+                let copied_len = (end - addr) as usize;
+                let dst_addr = dst.wrapping_add(addr - src_start);
+                self.resolve_range(dst_addr, copied_len)
+                    .ok()
+                    .is_some_and(|range| self.memory[range].contains(&0))
+            })
             .map(|(addr, value)| (dst_start.saturating_add(*addr - src_start), value.clone()))
             .collect();
         let mut strings: Vec<_> = self
@@ -144,6 +164,31 @@ impl Vm {
         {
             strings.push((src_start, string_end, encoding));
         }
+        // When a script splits a tagged guest string into single characters via
+        // `memclr(dst, ...); memcpy(dst, src, char_len);` (as cnfgsmpltxt2._bp
+        // does), preserve the source encoding for that NUL-terminated slice
+        // without copying the whole source string's shadow Value::Str.
+        let partial_string = if strings.is_empty()
+            && let Some((string_end, encoding)) = self.guest_string_range(src)
+            && string_end > end
+            && self
+                .resolve_range(dst, size)
+                .ok()
+                .is_some_and(|range| !self.memory[range].contains(&0))
+            && self
+                .resolve_range(dst.wrapping_add(size as u32), 1)
+                .ok()
+                .is_some_and(|range| self.memory[range.start] == 0)
+            && (encoding != encoding_rs::UTF_8
+                || self
+                    .resolve_range(dst, size)
+                    .ok()
+                    .is_some_and(|range| std::str::from_utf8(&self.memory[range]).is_ok()))
+        {
+            Some((dst, size, encoding))
+        } else {
+            None
+        };
         // Capture first: memcpy to the same address (or an overlapping
         // destination) must not erase its own typed BP source values.
         self.clear_shadow_values(dst, size);
@@ -154,6 +199,9 @@ impl Vm {
                 (end - start) as usize,
                 encoding,
             );
+        }
+        if let Some((start, len, encoding)) = partial_string {
+            self.remember_guest_string(start, len, encoding);
         }
     }
 
