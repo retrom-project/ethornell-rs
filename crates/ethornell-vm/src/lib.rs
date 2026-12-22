@@ -23026,6 +23026,47 @@ mod tests {
             text
         );
     }
+
+    #[test]
+    fn partial_prefix_memcpy_does_not_leak_full_shadow_string() {
+        let mut vm = Vm::new();
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::SHIFT_JIS);
+        vm.set_graph_text_encoding(encoding_rs::SHIFT_JIS);
+
+        let src = 0x4000u32;
+        let dst_partial = 0x4100u32;
+        let dst_full = 0x4200u32;
+        let full = "致碧藍遙遠的新娘";
+        let bytes = full.as_bytes();
+        vm.memory[src as usize..src as usize + bytes.len()].copy_from_slice(bytes);
+        vm.memory[src as usize + bytes.len()] = 0;
+        vm.remember_guest_string(src, bytes.len() + 1, encoding_rs::UTF_8);
+        vm.mem_values
+            .insert(vm.value_key(src), Value::Str(full.to_string()));
+
+        // Partial 3-byte prefix copy into a zero-cleared buffer (as cnfgsmpltxt2._bp
+        // splits a UTF-8 sample string into single-character NUL-terminated slots).
+        vm.memory[dst_partial as usize..dst_partial as usize + 16].fill(0);
+        vm.memory[dst_partial as usize..dst_partial as usize + 3]
+            .copy_from_slice(&bytes[..3]);
+        vm.copy_shadow_values(src, dst_partial, 3);
+
+        assert_eq!(vm.shadow_string_at(dst_partial), None);
+        assert_eq!(vm.guest_string_encoding(dst_partial), Some(encoding_rs::UTF_8));
+        assert_eq!(
+            vm.read_c_string_with_encoding(dst_partial, vm.graph_text_encoding())
+                .unwrap(),
+            "致"
+        );
+
+        // Full NUL-inclusive memcpy still propagates both shadow Value::Str and encoding.
+        let full_bytes = vm.memory[src as usize..src as usize + bytes.len() + 1].to_vec();
+        vm.memory[dst_full as usize..dst_full as usize + bytes.len() + 1]
+            .copy_from_slice(&full_bytes);
+        vm.copy_shadow_values(src, dst_full, bytes.len() + 1);
+        assert_eq!(vm.shadow_string_at(dst_full).as_deref(), Some(full));
+        assert_eq!(vm.guest_string_encoding(dst_full), Some(encoding_rs::UTF_8));
+    }
 }
 
 /// The protected string namespace (Sys80:D8 keeps it).
