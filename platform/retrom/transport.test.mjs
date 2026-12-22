@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {create} from './bridge.mjs';
 import {attachInput} from './input.mjs';
 import {MAX_DIRECT_READ_BYTES, readDirectChunked} from './direct-read.mjs';
+import {createFrameLoop} from './frame-loop.mjs';
 
 function environment(t, readFile, extraOptions = {}) {
   const saved = new Map();
@@ -228,4 +229,66 @@ test('readDirectChunked splits >16 MiB direct sync reads into bounded chunks wit
   ]);
   assert.equal(out[0],(1024>>16)&0xff);
   assert.equal(out[total-1],(1024+total-1)&0xff);
+});
+test('createFrameLoop prefers requestAnimationFrame, clamps monotonic timestamps, and cancels cleanly on pause/stop',()=>{
+  let clock=100;
+  let nextId=1;
+  const scheduled=new Map();
+  const cancelled=[];
+  const env={
+    performance:{now:()=>clock},
+    requestAnimationFrame(cb){const id=nextId++;scheduled.set(id,cb);return id;},
+    cancelAnimationFrame(id){cancelled.push(id);scheduled.delete(id);},
+    setTimeout(){throw new Error('unexpected setTimeout when rAF exists');},
+    clearTimeout(){throw new Error('unexpected clearTimeout when rAF exists');},
+  };
+  const ticks=[];
+  const loop=createFrameLoop(now=>{ticks.push(now);},env);
+  assert.equal(loop.monotonicNow(),100);
+  loop.start();
+  // Calling start twice must not double-schedule rAF.
+  loop.start();
+  assert.equal(scheduled.size,1);
+  // Even if clock jitter reports an earlier value, monotonicNow clamps to >= previous.
+  clock=95;
+  const firstCb=scheduled.get(1);
+  scheduled.delete(1);
+  firstCb(90);
+  assert.deepEqual(ticks,[100]);
+  assert.equal(scheduled.size,1);
+  // Pause cancels pending rAF and suppresses further ticks until resume.
+  loop.pause();
+  assert.deepEqual(cancelled,[2]);
+  assert.equal(scheduled.size,0);
+  clock=132;
+  loop.resume();
+  assert.deepEqual(ticks,[100,132]);
+  assert.equal(scheduled.size,1);
+  loop.stop();
+  assert.deepEqual(cancelled,[2,3]);
+  assert.equal(scheduled.size,0);
+});
+test('createFrameLoop falls back to setTimeout when requestAnimationFrame is unavailable',()=>{
+  let clock=50;
+  let nextId=1;
+  const timers=new Map();
+  const cleared=[];
+  const env={
+    performance:{now:()=>clock},
+    setTimeout(cb,delay){const id=nextId++;timers.set(id,{cb,delay});return id;},
+    clearTimeout(id){cleared.push(id);timers.delete(id);},
+  };
+  const ticks=[];
+  const loop=createFrameLoop(now=>{ticks.push(now);},env);
+  loop.start();
+  assert.equal(timers.size,1);
+  clock=67;
+  const first=timers.get(1);
+  timers.delete(1);
+  first.cb();
+  assert.deepEqual(ticks,[67]);
+  assert.equal(timers.size,1);
+  loop.stop();
+  assert.deepEqual(cleared,[2]);
+  assert.equal(timers.size,0);
 });

@@ -10863,6 +10863,7 @@ struct RuntimeFrameReport {
 /// iterations the target's main loop runs in one 60 Hz frame period.
 const MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME: usize = 15;
 const MAX_EXTRA_PASS_PIXEL_WORK: u64 = 800_000;
+const MAX_EXTRA_PASS_STEPS: usize = 262_144;
 
 #[derive(Clone)]
 struct CachedGraphTexture {
@@ -11200,6 +11201,7 @@ impl RuntimeEngine {
                 .is_some_and(|r| r.stop_reason.is_fatal())
             && self.api.display_changes != changes
             && self.api.frame_pixel_work < MAX_EXTRA_PASS_PIXEL_WORK
+            && report.total_steps < MAX_EXTRA_PASS_STEPS
             && extra_passes < MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME
         {
             changes = self.api.display_changes;
@@ -12126,6 +12128,78 @@ mod input_tests {
         assert_eq!(
             report.last_report.unwrap().stop_reason,
             ethornell_vm::VmStopReason::Error
+        );
+    }
+
+    #[test]
+    fn extra_scheduler_passes_stop_once_step_budget_is_filled() {
+        let instruction = |offset: u64,
+                           name: &'static str,
+                           raw: Vec<u8>,
+                           operands: Vec<BpOperand>| BpInstruction {
+            offset,
+            opcode: BpOpcode::Known { code: raw[0], name },
+            operands: operands.into_boxed_slice(),
+            known_call: None,
+            raw: raw.into(),
+            warning: None,
+        };
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let window = api.alloc_window_surface(388, 800).unwrap();
+        // Run enough cheap VM instructions before the display change + Sys80:5F yield
+        // to exceed MAX_EXTRA_PASS_STEPS in pass 1. The frame must yield to the presenter
+        // instead of stacking extra scheduler passes in the same frame.
+        let mut instructions = Vec::with_capacity(super::MAX_EXTRA_PASS_STEPS + 16);
+        let mut offset = 0x10u64;
+        for _ in 0..(super::MAX_EXTRA_PASS_STEPS / 2 + 16) {
+            instructions.push(instruction(offset, "push_byte", vec![0x00, 0], vec![BpOperand::U8(0)]));
+            offset += 2;
+            instructions.push(instruction(offset, "pop", vec![0x05], Vec::new()));
+            offset += 1;
+        }
+        instructions.push(instruction(
+            offset,
+            "push_dword",
+            [vec![0x02], (window as u32).to_le_bytes().to_vec()].concat(),
+            vec![BpOperand::U32(window as u32)],
+        ));
+        offset += 5;
+        instructions.push(instruction(offset, "grp2", vec![0x91, 0xB8], Vec::new()));
+        offset += 2;
+        instructions.push(instruction(offset, "sys1", vec![0x80, 0x5F], Vec::new()));
+        offset += 2;
+        instructions.push(instruction(offset, "grp1", vec![0x90, 0xB9], Vec::new()));
+        let program = BpProgram {
+            script_name: Some("heavy-yield".into()),
+            functions: Vec::new().into(),
+            strings: Vec::new().into(),
+            instructions: std::sync::Arc::new(instructions),
+            labels: std::sync::Arc::new(std::collections::HashMap::new()),
+            warnings: Vec::new(),
+            module_size: 0,
+            code: std::sync::Arc::new(Vec::new()),
+        };
+        let mut vm = ethornell_vm::Vm::new();
+        vm.start(&program);
+        let mut runtime = super::RuntimeEngine {
+            encoding: Default::default(),
+            pending_api_profile: None,
+            vm,
+            api,
+            options: ethornell_vm::VmRunOptions {
+                max_steps: ethornell_vm::DEFAULT_COOPERATIVE_WATCHDOG_STEPS,
+                ..ethornell_vm::VmRunOptions::default()
+            },
+            last_report: None,
+        };
+        let report = runtime.run_frame(super::RuntimeFramePacing, 16, 16);
+        assert_eq!(report.scheduler_passes, 1);
+        assert!(report.total_steps >= super::MAX_EXTRA_PASS_STEPS);
+        assert_eq!(
+            report.last_report.unwrap().stop_reason,
+            ethornell_vm::VmStopReason::Yielded
         );
     }
 
