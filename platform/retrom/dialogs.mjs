@@ -30,9 +30,19 @@ export async function showDialog(message, command) {
         input("Month", String(value.month + 1), 2, true); input("Day", String(value.day + 1), 2, true);
       } else if (value.type === "select") value.options.forEach((label, index) => button(label, {accepted: true, index}));
       else {resolve({accepted: false}); return;}
-      if (value.type !== "select") button("OK", () => value.type === "date"
-        ? {accepted: true, texts: fields.slice(0, -2).map(field => field.value), month: Number(fields.at(-2).value) - 1, day: Number(fields.at(-1).value) - 1}
-        : {accepted: true, texts: fields.map(field => field.value)});
+      if (value.type !== "select") button("OK", () => {
+        if (value.type !== "date") return {accepted: true, texts: fields.map(field => field.value)};
+        const intOr = (raw, fallback) => {
+          const parsed = Number.parseInt(String(raw).trim(), 10);
+          return Number.isFinite(parsed) ? parsed - 1 : fallback;
+        };
+        return {
+          accepted: true,
+          texts: fields.slice(0, -2).map(field => field.value),
+          month: intOr(fields.at(-2).value, value.month),
+          day: intOr(fields.at(-1).value, value.day),
+        };
+      });
     }
     dialog.append(actions); document.body.append(dialog); dialog.showModal();
   });
