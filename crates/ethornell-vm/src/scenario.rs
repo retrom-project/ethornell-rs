@@ -209,11 +209,19 @@ impl Vm {
         for command in commands {
             for string_ref in &command.string_refs {
                 let addr = bcs_base.saturating_add(string_ref.offset);
-                if let Some(len) = bytes
-                    .get(string_ref.offset as usize..)
-                    .and_then(|tail| tail.iter().position(|byte| *byte == 0))
+                let offset = string_ref.offset as usize;
+                if let Some(tail) = bytes.get(offset..)
+                    && let Some(len) = tail.iter().position(|byte| *byte == 0)
                 {
-                    self.remember_guest_string(addr, len + 1, self.scenario_encoding());
+                    let raw = &tail[..len];
+                    let string_encoding = if self.scenario_encoding() == encoding_rs::UTF_8
+                        && std::str::from_utf8(raw).is_err()
+                    {
+                        self.system_encoding()
+                    } else {
+                        self.scenario_encoding()
+                    };
+                    self.remember_guest_string(addr, len + 1, string_encoding);
                 }
                 if !string_ref.text.is_empty() {
                     self.mem_values

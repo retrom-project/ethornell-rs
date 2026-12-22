@@ -4464,7 +4464,7 @@ impl Vm {
                 // Yes/No box result (Yes == IDYES) is pushed. A windowless
                 // runtime has no one to ask, so it answers Yes.
                 let default_yes = self.pop_int()? != 0;
-                let message = self.pop_string_lossy().unwrap_or_default();
+                let message = self.pop_dialog_string_lossy().unwrap_or_default();
                 if self.begin_host_continuation(
                     api,
                     HostRequest::Confirmation {
@@ -4481,7 +4481,7 @@ impl Vm {
             }
             BpOpcode::Known { code: 0x79, .. } => {
                 let message = self
-                    .pop_string_lossy()
+                    .pop_dialog_string_lossy()
                     .unwrap_or_else(|_| "<message>".into());
                 if self.begin_host_continuation(
                     api,
@@ -4534,15 +4534,26 @@ impl Vm {
                 } else if self.native_abi_profile==NativeAbiProfile::Anipani {
                     // 47F9E0 is a formatted message box in 1.653, not the
                     // older five-argument resource-blend operation.
-                    let argument=self.pop_string_lossy()?;
-                    let format=self.pop_string_lossy()?;
+                    let argument=self.pop_dialog_string_lossy()?;
+                    let format=self.pop_dialog_string_lossy()?;
                     // printf receives one C argument, not arbitrary values
                     // below it on the BP operand stack. Preserve that boundary.
                     let saved_stack=std::mem::replace(&mut self.stack,vec![Value::Str(argument)]);
-                    let formatted=self.render_buffer_format(&format, None);
+                    let target_enc=(self.active_display_encoding()==encoding_rs::UTF_8).then_some(encoding_rs::UTF_8);
+                    let formatted=self.render_buffer_format(&format, target_enc);
                     self.stack=saved_stack;
                     let bytes=formatted?;
-                    let message=self.decode_native_string_lossy(&bytes.bytes);
+                    let message=if self.active_display_encoding()==encoding_rs::UTF_8
+                        || bytes.encoding==Some(encoding_rs::UTF_8)
+                    {
+                        std::str::from_utf8(&bytes.bytes)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|_| self.decode_native_string_lossy(&bytes.bytes))
+                    } else if let Some(encoding)=bytes.encoding {
+                        self.decode_bytes_with_encoding(&bytes.bytes, encoding)
+                    } else {
+                        self.decode_native_string_lossy(&bytes.bytes)
+                    };
                     if self.begin_host_continuation(api,HostRequest::Message {text:message.clone()},0)? {
                         self.pc=next_pc;return Ok(());
                     }
@@ -9424,15 +9435,30 @@ impl Vm {
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
-        if let Some(encoding) = self.guest_string_encoding(ptr) {
-            return Ok(self.decode_bytes_with_encoding(&bytes, encoding));
+        if let Some(tagged) = self.guest_string_encoding(ptr) {
+            if tagged != encoding_rs::UTF_8 || std::str::from_utf8(&bytes).is_ok() {
+                return Ok(self.decode_bytes_with_encoding(&bytes, tagged));
+            }
         }
-        if self.native_utf8_enabled() {
+        if self.native_utf8_enabled() || encoding == encoding_rs::UTF_8 {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 return Ok(text.to_owned());
             }
+            if encoding == encoding_rs::UTF_8 {
+                return Ok(self.decode_bytes_with_encoding(&bytes, self.system_encoding()));
+            }
         }
         Ok(self.decode_bytes_with_encoding(&bytes, encoding))
+    }
+
+    fn pop_dialog_string_lossy(&mut self) -> VmResult<String> {
+        let value = self.pop_value()?;
+        let encoding = if self.active_display_encoding() == encoding_rs::UTF_8 {
+            encoding_rs::UTF_8
+        } else {
+            self.system_encoding()
+        };
+        self.value_as_string_with_encoding(value, encoding)
     }
 
     pub(crate) fn decode_bytes_with_encoding(
@@ -13251,7 +13277,12 @@ impl Vm {
             (0xc0, 0xF0) => &[1, 4],
             _ => return Ok(()),
         };
-        let display_slot = (group, id) == (0xb0, 0x26);
+        let display_slot = (group, id) == (0xb0, 0x26)
+            || (self.active_display_encoding() == encoding_rs::UTF_8
+                && matches!(
+                    (group, id),
+                    (0xb0, 0x80) | (0xb0, 0x81) | (0xb0, 0x82) | (0xb0, 0x83)
+                ));
         for &from_top in positions_from_top {
             let Some(operand) = self.operand_from_top(from_top) else {
                 continue;
