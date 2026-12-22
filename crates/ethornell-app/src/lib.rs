@@ -15110,6 +15110,65 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_43_backf_mask_samples_grayscale_channel_when_alpha_is_opaque() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.store_graph_image(
+            "test:backf-gray-mask-primary".to_string(),
+            DecodedImage {
+                width: 3,
+                height: 1,
+                rgba: vec![
+                    200, 100, 50, 255, // x=0
+                    120, 80, 40, 255, // x=1
+                    20, 40, 60, 255, // x=2
+                ],
+            },
+        );
+        api.graph_resources.insert(
+            423,
+            RuntimeGraphResource::whole("test:backf-gray-mask-primary".to_string()),
+        );
+        api.bitmap_formats.insert(423, 1);
+        // Decoded 8-bit CBG/BMP/raw/PNG grayscale masks store [g, g, g, 255].
+        api.store_graph_image(
+            "test:backf-gray-mask".to_string(),
+            DecodedImage {
+                width: 3,
+                height: 1,
+                rgba: vec![
+                    0, 0, 0, 255, // mask=0
+                    128, 128, 128, 255, // mask=128
+                    255, 255, 255, 255, // mask=255
+                ],
+            },
+        );
+        api.graph_resources.insert(
+            424,
+            RuntimeGraphResource::whole("test:backf-gray-mask".to_string()),
+        );
+        api.bitmap_formats.insert(424, 3);
+
+        let mut configure = vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(423),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(-1),
+            Value::Int(424),
+            Value::Int(0),
+            Value::Int(128),
+        ];
+        call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
+        let generated = &api.graph_images["runtime:backf:0:primary"].rgba;
+        assert_eq!(generated[3], 0);
+        assert_eq!(generated[7], 128);
+        assert_eq!(generated[11], 253);
+    }
+
+    #[test]
     fn graph90_43_backf_sentinel_paths_materialize_target_black_and_white_fades() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
