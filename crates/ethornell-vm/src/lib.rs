@@ -4360,13 +4360,7 @@ impl Vm {
                     self.native_abi_profile,
                     NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
                 ) || self.native_abi_extensions.bp6c_pushes_width;
-                let default_encoding = if self.system_encoding() == encoding_rs::SHIFT_JIS
-                    && self.graph_text_encoding == Some(encoding_rs::GBK)
-                {
-                    encoding_rs::GBK
-                } else {
-                    self.system_encoding()
-                };
+                let default_encoding = self.legacy_text_encoding();
                 let kind = string
                     .character_encoding(self.native_string_probe_limit(), default_encoding);
                 let bytes = &string.bytes;
@@ -4389,7 +4383,10 @@ impl Vm {
             BpOpcode::Known { code: 0x6d, .. } => {
                 let ptr = self.pop_ptr()?;
                 let mut string = self.read_guest_string(ptr)?;
-                let kind = string.character_encoding(self.native_string_probe_limit(), self.system_encoding());
+                let kind = string.character_encoding(
+                    self.native_string_probe_limit(),
+                    self.legacy_text_encoding(),
+                );
                 let mut index = 0;
                 while index < string.bytes.len() {
                     if let version_system::CharacterEncoding::Legacy(encoding) = kind
@@ -9601,6 +9598,18 @@ impl Vm {
         Ok(())
     }
 
+    fn legacy_text_encoding(&self) -> &'static encoding_rs::Encoding {
+        let system = self.system_encoding();
+        if system == encoding_rs::SHIFT_JIS
+            && let Some(graph) = self.graph_text_encoding
+            && (graph == encoding_rs::GBK || graph == encoding_rs::BIG5)
+        {
+            graph
+        } else {
+            system
+        }
+    }
+
     fn write_c_string_raw(&mut self, ptr: u32, text: &str) -> VmResult<()> {
         let encoded = self.encode_native_string(text);
         let bytes = encoded.as_ref();
@@ -9608,7 +9617,7 @@ impl Vm {
         let start = range.start;
         self.memory[start..start + bytes.len()].copy_from_slice(bytes);
         self.memory[start + bytes.len()] = 0;
-        self.clear_guest_strings(ptr, bytes.len().saturating_add(1));
+        self.clear_shadow_values(ptr, bytes.len().saturating_add(1));
         self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
         Ok(())
     }
@@ -23066,6 +23075,74 @@ mod tests {
         vm.copy_shadow_values(src, dst_full, bytes.len() + 1);
         assert_eq!(vm.shadow_string_at(dst_full).as_deref(), Some(full));
         assert_eq!(vm.guest_string_encoding(dst_full), Some(encoding_rs::UTF_8));
+    }
+
+    #[test]
+    fn clear_shadow_values_clears_guest_strings_even_when_mem_values_is_empty() {
+        let mut vm = Vm::new();
+        let ptr = 0x4300u32;
+        vm.memory[ptr as usize..ptr as usize + 4].copy_from_slice("致\0".as_bytes());
+        vm.remember_guest_string(ptr, 4, encoding_rs::UTF_8);
+        assert!(vm.mem_values.is_empty());
+        assert_eq!(vm.guest_string_encoding(ptr), Some(encoding_rs::UTF_8));
+
+        vm.clear_shadow_values(ptr, 4);
+        assert_eq!(vm.guest_string_encoding(ptr), None);
+    }
+
+    #[test]
+    fn write_c_string_raw_clears_stale_mem_values_shadow_string() {
+        let mut vm = Vm::new();
+        let dst = 0x4400u32;
+        vm.write_c_string_raw(dst, "old").unwrap();
+        vm.mem_values
+            .insert(vm.value_key(dst), Value::Str("stale_old".into()));
+        assert_eq!(vm.shadow_string_at(dst).as_deref(), Some("stale_old"));
+
+        vm.write_c_string(dst, "new").unwrap();
+        assert_eq!(vm.shadow_string_at(dst), None);
+        assert_eq!(
+            vm.read_c_string_with_encoding(dst, vm.graph_text_encoding())
+                .unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn bp6c_and_bp6d_respect_big5_and_gbk_graph_text_encoding() {
+        // Big5 "人" is 0xA4 0x48 (lead 0xA4 is NOT a Shift-JIS lead byte; trail 0x48 is ASCII 'H').
+        let big5_ren: &[u8] = &[0xa4, 0x48, b'A', 0];
+        let mut vm = Vm::new();
+        vm.set_game_encodings(encoding_rs::SHIFT_JIS, encoding_rs::SHIFT_JIS);
+        vm.set_graph_text_encoding(encoding_rs::BIG5);
+        assert_eq!(vm.legacy_text_encoding(), encoding_rs::BIG5);
+
+        let ptr = 0x4500u32;
+        vm.memory[ptr as usize..ptr as usize + big5_ren.len()].copy_from_slice(big5_ren);
+
+        // Execute 0x6C (getchar) on Big5 "人A" -> must report width=2, double=1, value=0xA448.
+        vm.set_native_abi_profile(NativeAbiProfile::Modern);
+        let inst_6c = test_instruction(0, 0x6c, "character", vec![0x6c], Vec::new());
+        vm.stack = vec![Value::Ptr(ptr)];
+        vm.dispatch(&inst_6c, &mut TraceApi).unwrap();
+        assert_eq!(
+            vm.stack,
+            vec![
+                Value::Int(2),      // width
+                Value::Int(0xa448), // Big5 "人"
+                Value::Int(1),      // double-width
+                Value::Int(0),      // not delimiter
+            ]
+        );
+
+        // Execute 0x6D (strlower) on Big5 "人A" -> must preserve trail byte 0x48 ('H') and lowercase only 'A' -> 'a'.
+        let inst_6d = test_instruction(0, 0x6d, "lower", vec![0x6d], Vec::new());
+        vm.stack = vec![Value::Ptr(ptr)];
+        vm.dispatch(&inst_6d, &mut TraceApi).unwrap();
+        assert_eq!(
+            &vm.memory[ptr as usize..ptr as usize + 4],
+            &[0xa4, 0x48, b'a', 0]
+        );
     }
 }
 

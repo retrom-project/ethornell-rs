@@ -95,15 +95,19 @@ impl Vm {
             return;
         }
         self.trace_watch_write(ptr, size, 0, "clear_shadow_values");
-        if self.mem_values.is_empty() {
+        if self.mem_values.is_empty() && self.guest_strings.is_empty() {
             return;
         }
-        let start = self.value_key(ptr);
-        let end = start.saturating_add(size as u32);
-        self.mem_values
-            .extract_if(start..end, |_, _| true)
-            .for_each(drop);
-        self.clear_guest_strings(ptr, size);
+        if !self.mem_values.is_empty() {
+            let start = self.value_key(ptr);
+            let end = start.saturating_add(size as u32);
+            self.mem_values
+                .extract_if(start..end, |_, _| true)
+                .for_each(drop);
+        }
+        if !self.guest_strings.is_empty() {
+            self.clear_guest_strings(ptr, size);
+        }
     }
 
     pub(crate) fn clear_guest_strings(&mut self, ptr: u32, size: usize) {
