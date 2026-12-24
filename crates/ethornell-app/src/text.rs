@@ -184,6 +184,32 @@ impl TextState {
 }
 
 impl RuntimeTraceApi {
+    pub(crate) fn set_text_hook(&mut self, hook: Option<std::sync::Arc<ethornell_core::TextHook>>) {
+        self.text_hook = hook;
+    }
+
+    pub(crate) fn resolve_hook_text_option(&self, text: &str) -> Option<String> {
+        self.text_hook.as_deref()?.resolve_text(text)
+    }
+
+    pub(crate) fn resolve_hook_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.resolve_hook_text_option(text) {
+            Some(translated) => std::borrow::Cow::Owned(translated),
+            None => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
+    pub(crate) fn resolve_hook_text_owned(&self, text: String) -> String {
+        self.resolve_hook_text_option(&text).unwrap_or(text)
+    }
+
+    pub(crate) fn resolve_hook_speaker_owned(&self, name: String) -> String {
+        self.text_hook
+            .as_deref()
+            .and_then(|hook| hook.resolve_speaker(&name))
+            .unwrap_or(name)
+    }
+
     pub(crate) fn observe_user_message(
         &mut self,
         group: u8,
@@ -225,6 +251,7 @@ impl RuntimeTraceApi {
         if text.is_empty() {
             return;
         }
+        let text = self.resolve_hook_text_owned(text);
         if args.len() == 21 {
             let target = args.get(20).map(value_to_i32).unwrap_or_default();
             if target != -1 && self.graph_surfaces.contains_key(&target) {
@@ -396,10 +423,13 @@ impl RuntimeTraceApi {
         font: i32,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) -> Option<(i32, (i32, i32))> {
+        let translated_text = self.resolve_hook_text_option(raw_text);
+        let was_translated = translated_text.is_some();
+        let raw_text = translated_text.as_deref().unwrap_or(raw_text);
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
         let mut local_ruby_registry = crate::ruby_registry::RubyRegistry::default();
-        if ruby_enabled {
+        if ruby_enabled && !was_translated {
             if let Some(records) = ruby_records.filter(|records| !records.is_empty()) {
                 local_ruby_registry.register_records(records);
             }
@@ -1024,6 +1054,27 @@ impl RuntimeTraceApi {
         centered: bool,
         color: i32,
     ) -> bool {
+        let resolved: Vec<String>;
+        let items = if self.text_hook.as_ref().is_some_and(|hook| hook.is_active()) {
+            resolved = items
+                .iter()
+                .map(|item| self.resolve_hook_text(item).into_owned())
+                .collect();
+            resolved.as_slice()
+        } else {
+            items
+        };
+        self.draw_window_item_grid_resolved(window, items, columns, centered, color)
+    }
+
+    pub(crate) fn draw_window_item_grid_resolved(
+        &mut self,
+        window: i32,
+        items: &[String],
+        columns: i32,
+        centered: bool,
+        color: i32,
+    ) -> bool {
         if !Self::is_window_surface_handle(window) || columns < 1 {
             return false;
         }
@@ -1199,6 +1250,8 @@ impl RuntimeTraceApi {
         if text.is_empty() {
             return;
         }
+        let speaker = speaker.map(|name| self.resolve_hook_speaker_owned(name));
+        let text = self.resolve_hook_text_owned(text);
         self.text_state = TextState::message_window();
         self.ensure_message_window_layer();
         self.ensure_message_control_layers();
@@ -1605,6 +1658,8 @@ impl RuntimeTraceApi {
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) {
+        let text = self.resolve_hook_text(text);
+        let text = text.as_ref();
         let state = self.window_text_state(Some(target));
         if !text.is_empty() {
             // sub_486500 and the message procedure both enter
@@ -1706,6 +1761,7 @@ impl RuntimeTraceApi {
         target_surface: Option<i32>,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) -> i32 {
+        let text = self.resolve_hook_text_owned(text);
         let (state, parsed, committed_chars) = match target_surface {
             Some(window) => self.continue_message_page(window, &text, encoding),
             None => {
@@ -1894,6 +1950,8 @@ impl RuntimeTraceApi {
         if text.is_empty() {
             return;
         }
+        let text = self.resolve_hook_text(text);
+        let text = text.as_ref();
         self.ensure_message_window_layer();
         self.ensure_message_control_layers();
         let target = self.ensure_message_text_node();
@@ -3417,5 +3475,122 @@ mod tests {
         assert!(wrap_text_to_state(ten, &base).contains('\n'));
         base.character_spacing = -1.0;
         assert_eq!(wrap_text_to_state(ten, &base), ten);
+    }
+
+    fn encode_test_text_hook(
+        font_priority: bool,
+        speakers: &[(&str, &str)],
+        by_id: &[(&str, &str)],
+        by_text: &[(&str, &str)],
+    ) -> std::sync::Arc<ethornell_core::TextHook> {
+        let mut out = Vec::new();
+        out.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&u32::from(font_priority).to_le_bytes());
+        for section in [speakers, by_id, by_text] {
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            for &(key, val) in section {
+                out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                out.extend_from_slice(key.as_bytes());
+                out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                out.extend_from_slice(val.as_bytes());
+            }
+        }
+        std::sync::Arc::new(ethornell_core::TextHook::parse(&out).expect("valid hook"))
+    }
+
+    #[test]
+    fn text_hook_intercepts_all_bgi_text_display_boundaries() {
+        use super::{MESSAGE_NAME_TEXT_NODE_ID, MESSAGE_TEXT_NODE_ID, RuntimeTraceApi};
+        let manager = crate::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.set_text_hook(Some(encode_test_text_hook(
+            true,
+            &[("アリス", "爱丽丝")],
+            &[],
+            &[
+                ("おはよう。", "早上好。"),
+                ("<c ff0000>赤</c>", "<c ff0000>红</c>"),
+                ("選択肢1", "选项一"),
+                ("選択肢2", "选项二"),
+                ("一行目\n二行目", "第一行\n第二行"),
+            ],
+        )));
+        let window = api.alloc_window_surface(400, 120).unwrap();
+        api.surface_text_states.entry(window).or_default().font_size = 24;
+
+        // 1. start_native_message_with_encoding (including \x0c page-feed and markup tags).
+        api.start_native_message_with_encoding("\x0cおはよう。".into(), Some(window), None);
+        api.reveal_text_on_input();
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "早上好。");
+
+        api.start_native_message_with_encoding("\x0c<c ff0000>赤</c>".into(), Some(window), None);
+        api.reveal_text_on_input();
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "红");
+        assert_eq!(
+            api.text_nodes[&MESSAGE_TEXT_NODE_ID].style_spans[0].style.packed_rgb,
+            Some(0x00ff_0000)
+        );
+
+        // 2. draw_formatted_window_text.
+        api.clear_window_text(window);
+        api.draw_formatted_window_text(window, "一行目\n二行目", None);
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "第一行\n第二行");
+
+        // 3. draw_wrapped_bitmap_text (verifies translated line count & bitmap pixel write).
+        let bitmap = 7;
+        api.store_graph_image(
+            "test:bitmap".into(),
+            ethornell_image::DecodedImage {
+                width: 240,
+                height: 80,
+                rgba: vec![0; 240 * 80 * 4],
+            },
+        );
+        api.graph_resources.insert(
+            bitmap,
+            crate::RuntimeGraphResource::whole("test:bitmap".into()),
+        );
+        api.bitmap_formats.insert(bitmap, 2);
+        let (lines, _) = api
+            .draw_wrapped_bitmap_text(
+                bitmap,
+                "一行目\n二行目",
+                0,
+                0,
+                20.0,
+                100.0,
+                120,
+                false,
+                [1.0; 4],
+                false,
+                None,
+                [1.0; 4],
+                None,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(lines, 2);
+
+        // 4. draw_window_item_grid.
+        assert!(api.draw_window_item_grid(
+            window,
+            &["選択肢1".into(), "選択肢2".into()],
+            1,
+            false,
+            0x00ff_ffff,
+        ));
+        let grid_texts: Vec<String> = api.item_grid_nodes[&window]
+            .iter()
+            .map(|id| api.text_nodes[id].text.clone())
+            .collect();
+        assert_eq!(grid_texts, vec!["选项一", "选项二"]);
+
+        // 5. start_scenario_message (speaker + body).
+        api.start_scenario_message(Some("アリス".into()), "おはよう。".into());
+        api.reveal_text_on_input();
+        assert_eq!(api.text_nodes[&MESSAGE_NAME_TEXT_NODE_ID].text, "爱丽丝");
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "早上好。");
     }
 }

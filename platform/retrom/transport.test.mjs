@@ -177,6 +177,40 @@ test('rejects invalid traversal overlayRoots before starting worker',async t=>{
   const e=environment(t,async()=>new Uint8Array(4),{overlayRoots:['../escape']});
   await assert.rejects(()=>create(e.options),/BGI_OVERLAY_ROOTS_INVALID/);
 });
+test('forwards and transfers cloned Uint8Array subarray and ArrayBuffer textHook without neutering caller',async t=>{
+  const backing=new Uint8Array([0,0,0x52,0x54,0x58,0x54,0x54,0x48,0x4b,0x31,99]);
+  const slice=backing.subarray(2,10);
+  const e1=environment(t,async()=>new Uint8Array(4),{textHook:slice});
+  const game1=await create(e1.options);
+  const startMsg1=e1.worker().messages.find(m=>m.type==='start');
+  assert.ok(startMsg1.textHook instanceof ArrayBuffer);
+  assert.notEqual(startMsg1.textHook,backing.buffer);
+  assert.deepEqual([...new Uint8Array(startMsg1.textHook)],[0x52,0x54,0x58,0x54,0x54,0x48,0x4b,0x31]);
+  assert.ok(e1.worker().transfers[0].includes(startMsg1.textHook));
+  assert.equal(slice.byteLength,8);
+  await game1.close();
+
+  const rawBuf=new Uint8Array([1,2,3,4]).buffer;
+  const e2=environment(t,async()=>new Uint8Array(4),{textHook:rawBuf});
+  const game2=await create(e2.options);
+  const startMsg2=e2.worker().messages.find(m=>m.type==='start');
+  assert.ok(startMsg2.textHook instanceof ArrayBuffer);
+  assert.notEqual(startMsg2.textHook,rawBuf);
+  assert.deepEqual([...new Uint8Array(startMsg2.textHook)],[1,2,3,4]);
+  assert.ok(e2.worker().transfers[0].includes(startMsg2.textHook));
+  assert.equal(rawBuf.byteLength,4);
+  await game2.close();
+
+  const e3=environment(t,async()=>new Uint8Array(4),{textHook:new Uint8Array(0)});
+  const game3=await create(e3.options);
+  const startMsg3=e3.worker().messages.find(m=>m.type==='start');
+  assert.equal(startMsg3.textHook,null);
+  await game3.close();
+});
+test('rejects invalid textHook option type before starting worker',async t=>{
+  const e=environment(t,async()=>new Uint8Array(4),{textHook:'RTXTTHK1'});
+  await assert.rejects(()=>create(e.options),/BGI_TEXT_HOOK_INVALID/);
+});
 test('early startup failure surfaces readable reason to onFailure and rejects create cleanly',async t=>{
   const e=environment(t,async()=>new Uint8Array(4));
   const BaseWorker=globalThis.Worker;

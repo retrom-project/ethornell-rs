@@ -91,7 +91,8 @@ async function start(message) {
   store = new SaveStore(message.identity, message.restore);
   engine = new WebEngine(message.files.map(file => [file.path, file.sizeBytes]), [...store.files],
     new Uint8Array(message.font), message.textEncoding ?? "auto", false,
-    message.overlayRoots ?? [], message.overlayFont ? new Uint8Array(message.overlayFont) : null);
+    message.overlayRoots ?? [], message.overlayFont ? new Uint8Array(message.overlayFont) : null,
+    message.textHook ? new Uint8Array(message.textHook) : null);
   canvas = message.canvas; canvas.width = engine.width(); canvas.height = engine.height();
   post({type: "size", width: canvas.width, height: canvas.height});
   canvas.getContext("webgl2", {preserveDrawingBuffer: true, alpha: false, antialias: false});

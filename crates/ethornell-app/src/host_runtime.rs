@@ -98,6 +98,8 @@ pub struct HostConfig {
     pub overlay_font_data: Option<Vec<u8>>,
     /// Ordered relative overlay root prefixes (earlier entry = highest priority).
     pub overlay_roots: Vec<String>,
+    /// Optional binary `RTXTTHK1` text-hook table for zero-latency in-core translation.
+    pub text_hook: Option<Vec<u8>>,
     pub font_face_index: u32,
     pub gbk: bool,
     pub text_encoding: Option<crate::TextEncoding>,
@@ -318,6 +320,14 @@ impl HostRuntime {
         } else if config.gbk && encoding.nls.is_none() {
             encoding.nls = Some(TextEncoding::Gbk);
         }
+        let text_hook = match config.text_hook {
+            Some(bytes) => Some(std::sync::Arc::new(ethornell_core::TextHook::parse(&bytes)?)),
+            None => None,
+        };
+        let cjk_font_priority = text_hook
+            .as_ref()
+            .is_some_and(|hook| hook.font_priority());
+        let mut demoted_game_font: Option<FontArc> = None;
         let base_font = match (config.font_data, config.font_path.as_deref()) {
             (Some(bytes), _) => {
                 ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?
@@ -326,7 +336,7 @@ impl HostRuntime {
                 ethornell_render::FontProvider::load_file(path, config.font_face_index)?
             }
             (None, None) => {
-                let required = if encoding.use_cjk_font() {
+                let required = if cjk_font_priority || encoding.use_cjk_font() {
                     "A日本語中文简体繁體"
                 } else {
                     "A日本語中文"
@@ -334,27 +344,54 @@ impl HostRuntime {
                 let game_font = file_policy::scope(&policy, || {
                     game_font::load(&policy.resource, required, cfg!(target_os = "ios"))
                 });
-                match game_font {
-                    Some(font) => font,
+                if cjk_font_priority {
                     #[cfg(target_os = "ios")]
-                    None => FontFallback::ios_primary(encoding.scenario() == encoding_rs::GBK)?,
+                    let system_cjk = FontFallback::ios_primary(true);
                     #[cfg(not(target_os = "ios"))]
-                    None => ethornell_render::FontProvider::load_system_for_text_preferring(
-                        &[crate::native_user::STOCK_FONT_FACES[0]],
-                        required,
-                    )?,
+                    let system_cjk =
+                        ethornell_render::FontProvider::load_system_for_text_preferring(
+                            &[crate::native_user::STOCK_FONT_FACES[0]],
+                            required,
+                        );
+                    match system_cjk {
+                        Ok(font) => {
+                            demoted_game_font = game_font;
+                            font
+                        }
+                        Err(err) => match game_font {
+                            Some(font) => font,
+                            None => return Err(err),
+                        },
+                    }
+                } else {
+                    match game_font {
+                        Some(font) => font,
+                        #[cfg(target_os = "ios")]
+                        None => FontFallback::ios_primary(encoding.scenario() == encoding_rs::GBK)?,
+                        #[cfg(not(target_os = "ios"))]
+                        None => ethornell_render::FontProvider::load_system_for_text_preferring(
+                            &[crate::native_user::STOCK_FONT_FACES[0]],
+                            required,
+                        )?,
+                    }
                 }
             }
         };
         let (font, fallback_font) = match config.overlay_font_data {
             Some(bytes) => match ethornell_render::FontProvider::load_bytes(bytes, 0) {
-                Ok(overlay_font) => (overlay_font, Some(base_font)),
+                Ok(overlay_font) => {
+                    if cjk_font_priority {
+                        (base_font, Some(overlay_font))
+                    } else {
+                        (overlay_font, Some(base_font))
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error, "invalid overlay font; falling back to default font");
-                    (base_font, None)
+                    (base_font, demoted_game_font)
                 }
             },
-            None => (base_font, None),
+            None => (base_font, demoted_game_font),
         };
         let font_fallback = if fallback_font.is_some() {
             FontFallback::with_fallback_font(config.strict, fallback_font.clone())
@@ -395,6 +432,7 @@ impl HostRuntime {
             })
         })?;
         runtime.use_host_clock();
+        runtime.api.set_text_hook(text_hook);
         // Hosted web/mobile canvases resize dynamically to any BGI display mode
         // and scale into the host viewport, so expose at least a 1080p virtual
         // desktop to Sys81:0E before scripts pick their startup resolution.
@@ -1475,6 +1513,7 @@ mod tests {
                 font_data: None,
                 overlay_font_data: None,
                 overlay_roots: Vec::new(),
+                text_hook: None,
                 font_face_index: 0,
                 gbk: false,
                 text_encoding: None,
@@ -1577,6 +1616,7 @@ mod tests {
                 font_data: None,
                 overlay_font_data: None,
                 overlay_roots: Vec::new(),
+                text_hook: None,
                 font_face_index: 0,
                 gbk: true,
                 text_encoding: None,
@@ -1863,6 +1903,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk,
             text_encoding: None,
@@ -2199,6 +2240,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::Auto),
@@ -2226,6 +2268,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: vec![".retrom/patches/chs".into()],
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::Auto),
@@ -2299,6 +2342,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::ShiftJis),
@@ -2401,6 +2445,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::ShiftJis),
@@ -2464,6 +2509,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::ShiftJis),
@@ -2508,6 +2554,170 @@ mod tests {
             sentinel_event.text
         );
         drop(sentinel_host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn text_hook_font_priority_keeps_cjk_base_font_primary_and_survives_restart() {
+        use ab_glyph::Font;
+        static N: AtomicU64 = AtomicU64::new(0);
+        fn make_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PackFile    ");
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            let mut offset = 0u32;
+            for (name, data) in entries {
+                let mut entry = [0u8; 32];
+                entry[..name.len()].copy_from_slice(name.as_bytes());
+                entry[16..20].copy_from_slice(&offset.to_le_bytes());
+                entry[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&entry);
+                offset += data.len() as u32;
+            }
+            for (_, data) in entries {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+        fn encode_hook(font_priority: bool, by_text: &[(&str, &str)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&u32::from(font_priority).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // speakers
+            out.extend_from_slice(&0u32.to_le_bytes()); // by_id
+            out.extend_from_slice(&(by_text.len() as u32).to_le_bytes());
+            for &(key, val) in by_text {
+                out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                out.extend_from_slice(key.as_bytes());
+                out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                out.extend_from_slice(val.as_bytes());
+            }
+            out
+        }
+        fn strip_cmap(bytes: &[u8]) -> Vec<u8> {
+            let mut copy = bytes.to_vec();
+            let face = if copy.starts_with(b"ttcf") {
+                u32::from_be_bytes(copy[12..16].try_into().unwrap()) as usize
+            } else {
+                0
+            };
+            let tables = u16::from_be_bytes(copy[face + 4..face + 6].try_into().unwrap()) as usize;
+            let cmap = (0..tables)
+                .map(|index| face + 12 + index * 16)
+                .find(|offset| &copy[*offset..*offset + 4] == b"cmap")
+                .expect("cmap table");
+            let cmap_offset =
+                u32::from_be_bytes(copy[cmap + 8..cmap + 12].try_into().unwrap()) as usize;
+            copy[cmap_offset + 2..cmap_offset + 4].copy_from_slice(&[0, 0]);
+            copy
+        }
+
+        let base_font = std::env::var_os("ETHORNELL_FONT")
+            .and_then(|path| ethornell_render::FontProvider::load_file(Path::new(&path), 0).ok())
+            .or_else(|| ethornell_render::FontProvider::load_system_cjk_font().ok())
+            .or_else(|| {
+                ethornell_render::FontProvider::load_system_for_text_preferring(&[], "A").ok()
+            })
+            .expect("usable test font");
+        assert_ne!(base_font.glyph_id('A').0, 0);
+        let base_bytes = base_font.font_data().to_vec();
+        let overlay_bytes = strip_cmap(&base_bytes);
+
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-text-hook-font-priority-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let resource = root.join("resource");
+        let user_default = root.join("user-default");
+        let user_priority = root.join("user-priority");
+        std::fs::create_dir_all(&resource).unwrap();
+        std::fs::create_dir_all(&user_default).unwrap();
+        std::fs::create_dir_all(&user_priority).unwrap();
+        std::fs::write(
+            resource.join("system.arc"),
+            make_pack(&[("ipl._bp", &[0x80, 0x6a, 0x17])]),
+        )
+        .unwrap();
+
+        // Invalid RTXTTHK1 payload is rejected cleanly.
+        assert!(HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: user_default.clone(),
+            font_path: None,
+            font_data: Some(base_bytes.clone()),
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
+            text_hook: Some(b"BADMAGIC".to_vec()),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .is_err());
+
+        // Without font_priority: overlay font is primary, base font is fallback.
+        let host_default = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: user_default,
+            font_path: None,
+            font_data: Some(base_bytes.clone()),
+            overlay_font_data: Some(overlay_bytes.clone()),
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(false, &[("hello", "你好")])),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(host_default.font().glyph_id('A').0, 0);
+        assert_ne!(host_default.fallback_font().unwrap().glyph_id('A').0, 0);
+        assert_eq!(
+            host_default.runtime.api.resolve_hook_text("hello").as_ref(),
+            "你好"
+        );
+        drop(host_default);
+
+        // With font_priority: bundled CJK base font stays primary, overlay font is demoted to fallback.
+        let mut host_priority = HostRuntime::create(HostConfig {
+            resource_root: resource,
+            user_root: user_priority,
+            font_path: None,
+            font_data: Some(base_bytes),
+            overlay_font_data: Some(overlay_bytes),
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(true, &[("hello", "你好")])),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_ne!(host_priority.font().glyph_id('A').0, 0);
+        assert_eq!(host_priority.fallback_font().unwrap().glyph_id('A').0, 0);
+        assert_eq!(
+            host_priority.runtime.api.resolve_hook_text("hello").as_ref(),
+            "你好"
+        );
+
+        // Verify text_hook is preserved across in-process bootstrap restart.
+        host_priority.runtime.api.native_system.bootstrap_request =
+            Some((None, "system.arc".into(), "ipl._bp".into()));
+        let restarted = host_priority.scope(|h| h.runtime.take_restart()).unwrap();
+        assert_eq!(restarted.api.resolve_hook_text("hello").as_ref(), "你好");
+
+        drop(host_priority);
         let _ = std::fs::remove_dir_all(root);
     }
 }

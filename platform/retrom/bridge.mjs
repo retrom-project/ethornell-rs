@@ -84,6 +84,17 @@ async function openDirectSyncGroups(options, files, overlayRoots) {
   }
   return {syncClientURL, syncGroups};
 }
+function normalizeTextHook(raw) {
+  if (raw == null) return null;
+  if (raw instanceof ArrayBuffer) {
+    return raw.byteLength > 0 ? raw.slice(0) : null;
+  }
+  if (raw instanceof Uint8Array) {
+    if (raw.byteLength === 0) return null;
+    return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  }
+  throw new Error("BGI_TEXT_HOOK_INVALID");
+}
 async function readOverlayFont(files, readFile, overlayFontPath) {
   if (overlayFontPath == null || overlayFontPath === "") return null;
   const normalized = normalizeSafeRelativePath(overlayFontPath, "BGI_OVERLAY_FONT_INVALID");
@@ -167,6 +178,7 @@ export async function create(options) {
     });
     void ready.catch(() => {});
     const overlayRoots = normalizeOverlayRoots(options.overlayRoots);
+    const textHook = normalizeTextHook(options.textHook);
     const [font, overlayFont, directSync] = await Promise.all([
       fetch(options.fontURL).then(response => {if (!response.ok) throw new Error("BGI_FONT_LOAD_FAILED"); return response.arrayBuffer();}),
       readOverlayFont(files, readFile, options.overlayFontPath),
@@ -176,11 +188,11 @@ export async function create(options) {
     audio = await openAudio(options.audioWorkletURL);
     disposeInput = attachInput(canvas, values => notify("input", {values}), () => audio.resume().catch(failure), () => size);
     const offscreen = canvas.transferControlToOffscreen();
-    const transfer = [offscreen, font, ...(overlayFont ? [overlayFont] : []), audio.port, ...untransferredPorts];
+    const transfer = [offscreen, font, ...(overlayFont ? [overlayFont] : []), ...(textHook ? [textHook] : []), audio.port, ...untransferredPorts];
     untransferredPorts = [];
     worker.postMessage({type: "start", files, canvas: offscreen, shared, wasmURL: options.wasmURL,
       identity: options.identity, restore: options.restore, textEncoding: options.textEncoding,
-      overlayRoots, overlayFont,
+      overlayRoots, overlayFont, textHook,
       syncClientURL: directSync.syncClientURL, syncGroups: directSync.syncGroups,
       font, sampleRate: audio.sampleRate, audioPort: audio.port}, transfer);
     await ready; readyState = true;
