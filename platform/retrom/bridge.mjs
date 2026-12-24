@@ -86,12 +86,13 @@ async function openDirectSyncGroups(options, files, overlayRoots) {
 }
 function normalizeTextHook(raw) {
   if (raw == null) return null;
-  if (raw instanceof ArrayBuffer) {
-    return raw.byteLength > 0 ? raw.slice(0) : null;
-  }
-  if (raw instanceof Uint8Array) {
+  if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === "[object ArrayBuffer]") {
     if (raw.byteLength === 0) return null;
-    return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+    return new Uint8Array(raw).slice().buffer;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0) return null;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
   }
   throw new Error("BGI_TEXT_HOOK_INVALID");
 }
