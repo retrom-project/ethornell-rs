@@ -80,6 +80,7 @@ impl RuntimeTraceApi {
         match &mut state.request.data {
             NativeSelectionData::Items {
                 text,
+                text_sources,
                 columns,
                 centered,
                 color,
@@ -101,8 +102,11 @@ impl RuntimeTraceApi {
                 {
                     return Err(error("Window font is not configured"));
                 }
-                for item in text.iter_mut() {
-                    if let Some(translated) = self.resolve_hook_text_option(item) {
+                for (index, item) in text.iter_mut().enumerate() {
+                    let source = text_sources.get(index).and_then(|s| s.as_ref());
+                    if let Some(translated) =
+                        self.resolve_hook_text_option_with_source(source, item)
+                    {
                         *item = translated;
                     }
                 }
@@ -866,6 +870,7 @@ mod tests {
             allow_cancel: true,
             data: NativeSelectionData::Items {
                 text: vec!["One".into(), "Two".into(), "Three".into()],
+                text_sources: vec![None, None, None],
                 columns: 2,
                 centered: false,
                 color: 0xff0000,
@@ -998,5 +1003,79 @@ mod tests {
             api.poll_selection(id, &[], false).unwrap().values,
             [1, 1, 0]
         );
+    }
+
+    #[test]
+    fn native_selection_items_disambiguate_identical_labels_via_by_id_without_by_text() {
+        let (mut api, window) = runtime();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // speakers
+        let by_id = [
+            ("1", "MTool错位"),
+            ("data01000.arc:choice01\064", "走向公园"),
+            ("choice01\00x80", "留在教室"),
+        ];
+        payload.extend_from_slice(&(by_id.len() as u32).to_le_bytes());
+        for (k, v) in by_id {
+            payload.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            payload.extend_from_slice(k.as_bytes());
+            payload.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            payload.extend_from_slice(v.as_bytes());
+        }
+        payload.extend_from_slice(&0u32.to_le_bytes()); // by_text = 0!
+        api.set_text_hook(Some(std::sync::Arc::new(
+            ethornell_core::TextHook::parse(&payload).unwrap(),
+        )));
+
+        let req = NativeSelectionRequest {
+            owner_thread_id: 7,
+            opcode: NativeOpcode {
+                group: 0x90,
+                id: 0xA0,
+            },
+            window,
+            allow_cancel: true,
+            data: NativeSelectionData::Items {
+                text: vec!["はい".into(), "はい".into(), "いいえ".into()],
+                text_sources: vec![
+                    Some(ethornell_vm::TextSource {
+                        script: std::sync::Arc::from("data01000.arc:choice01"),
+                        explicit_id: None,
+                        string_offset: Some(64),
+                        relative_offset: None,
+                        opcode_ip: None,
+                    }),
+                    Some(ethornell_vm::TextSource {
+                        script: std::sync::Arc::from("data01000.arc:choice01"),
+                        explicit_id: None,
+                        string_offset: Some(128),
+                        relative_offset: None,
+                        opcode_ip: None,
+                    }),
+                    Some(ethornell_vm::TextSource {
+                        script: std::sync::Arc::from("data01000.arc:other"),
+                        explicit_id: None,
+                        string_offset: Some(1),
+                        relative_offset: None,
+                        opcode_ip: None,
+                    }),
+                ],
+                columns: 1,
+                centered: false,
+                color: 0xff0000,
+                initial: 0,
+                overlays: None,
+                blink_confirmation: false,
+            },
+        };
+        let _id = api.start_selection(req).unwrap();
+        let grid_texts: Vec<String> = api.item_grid_nodes[&window]
+            .iter()
+            .map(|node_id| api.text_nodes[node_id].text.clone())
+            .collect();
+        assert_eq!(grid_texts, vec!["走向公园", "留在教室", "いいえ"]);
     }
 }

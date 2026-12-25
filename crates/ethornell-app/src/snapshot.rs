@@ -67,6 +67,14 @@ pub(crate) fn load_default_font() -> Result<FontArc> {
 /// BGI's default text face if it is installed, then any system font. The
 /// chosen face is shared by GPU text, bitmap text and metrics.
 pub(crate) fn load_game_font(root: &Path, gbk: bool) -> Result<FontArc> {
+    load_game_font_with_priority(root, gbk, false)
+}
+
+pub(crate) fn load_game_font_with_priority(
+    root: &Path,
+    gbk: bool,
+    cjk_font_priority: bool,
+) -> Result<FontArc> {
     if let Some(font) = SESSION_FONT.with(|session| session.borrow().clone()) {
         return Ok(font);
     }
@@ -81,8 +89,21 @@ pub(crate) fn load_game_font(root: &Path, gbk: bool) -> Result<FontArc> {
             }
         }
     }
-    let required = if gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
-    if let Some(font) = super::game_font::load(root, required, false) {
+    let required = if gbk || cjk_font_priority {
+        "A日本語中文简体繁體"
+    } else {
+        "A日本語中文"
+    };
+    if cjk_font_priority {
+        if let Some(font) = super::game_font::load_for_cjk_priority(root, required, false)
+            && ethornell_render::font_supports_sc(&font)
+        {
+            return Ok(font);
+        }
+        if let Ok(font) = ethornell_render::FontProvider::load_system_sc_font() {
+            return Ok(font);
+        }
+    } else if let Some(font) = super::game_font::load(root, required, false) {
         return Ok(font);
     }
     ethornell_render::FontProvider::load_system_for_text_preferring(

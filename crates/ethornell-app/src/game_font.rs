@@ -88,8 +88,10 @@ fn load_inner(
     names.retain(|name| font_name(name));
     names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
     let mut remaining = 64 * 1024 * 1024u64;
+    let mut best_sc: Option<((u8, usize), FontArc)> = None;
     let mut required_match = None;
     let mut partial = None;
+    let max_sc_rank = (2u8, ethornell_render::SC_EXTENDED_COVERAGE_PROBE.len());
     for name in names.into_iter().take(128) {
         let limit = remaining.min(32 * 1024 * 1024);
         if limit == 0 {
@@ -122,22 +124,30 @@ fn load_inner(
             continue;
         };
         remaining -= bytes.len() as u64;
-        // Match the web's game-folder policy: collection face zero unless CJK
-        // priority probes for a Simplified Chinese collection face. A host
-        // explicitly selecting another face still uses HostConfig instead.
-        let loaded = if prefer_sc {
-            ethornell_render::FontProvider::load_bytes_preferring_sc(bytes)
-        } else {
-            ethornell_render::FontProvider::load_bytes(bytes, 0)
-        };
-        let Ok(font) = loaded else {
-            tracing::warn!(name, "invalid game font; trying the next candidate");
-            continue;
-        };
         if prefer_sc {
-            if ethornell_render::font_supports_sc(&font) {
-                tracing::info!(name, "loaded game-folder SC font");
-                return Some(font);
+            let Ok((font, face_index, assessment)) =
+                ethornell_render::FontProvider::load_bytes_preferring_sc_assessed(bytes)
+            else {
+                tracing::warn!(name, "invalid game font; trying the next candidate");
+                continue;
+            };
+            if let Some(rank) = assessment.sc_rank() {
+                if best_sc
+                    .as_ref()
+                    .is_none_or(|(best_rank, _)| rank > *best_rank)
+                {
+                    tracing::info!(
+                        name,
+                        face_index,
+                        ?assessment,
+                        "selected candidate game-folder SC font"
+                    );
+                    best_sc = Some((rank, font));
+                    if rank == max_sc_rank {
+                        return best_sc.map(|(_, font)| font);
+                    }
+                }
+                continue;
             }
             if required_match.is_none()
                 && ethornell_render::FontProvider::missing_glyphs(&font, required).is_empty()
@@ -148,10 +158,18 @@ fn load_inner(
             }
             tracing::warn!(
                 name,
-                "game font lacks full SC coverage; checking remaining candidates"
+                ?assessment,
+                "game font rejected by graded SC probe; checking remaining candidates"
             );
             continue;
         }
+        // Match the web's game-folder policy: collection face zero unless CJK
+        // priority probes for a Simplified Chinese collection face. A host
+        // explicitly selecting another face still uses HostConfig instead.
+        let Ok(font) = ethornell_render::FontProvider::load_bytes(bytes, 0) else {
+            tracing::warn!(name, "invalid game font; trying the next candidate");
+            continue;
+        };
         if ethornell_render::FontProvider::missing_glyphs(&font, required).is_empty() {
             tracing::info!(name, "loaded game-folder font");
             return Some(font);
@@ -161,7 +179,7 @@ fn load_inner(
         }
         tracing::warn!(name, "game font lacks the session's required glyphs");
     }
-    required_match.or(partial)
+    best_sc.map(|(_, font)| font).or(required_match).or(partial)
 }
 
 #[cfg(test)]

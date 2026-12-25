@@ -21,4 +21,5 @@ ethornell-image = { path = "../ethornell-image" }
 ethornell-script = { path = "../ethornell-script" }
 ethornell-vm = { path = "../ethornell-vm" }
 ethornell-audio = { path = "../ethornell-audio" }
+ethornell-render = { path = "../ethornell-render" }
 ethornell-app = { path = "../ethornell-app" }

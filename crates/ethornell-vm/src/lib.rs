@@ -74,7 +74,7 @@ pub use host_request::{
 pub use native_call::{
     NativeCallFrame, NativeImplementationLevel, NativeMessageProcedureClass,
     NativeMessageProcedureConfig, NativeOpcode, NativeOpcodeSpec, NativeParameterSpec,
-    NativeRecoveryLevel, NativeSchedulingEffect, display_name as native_display_name,
+    NativeRecoveryLevel, NativeSchedulingEffect, TextSource, display_name as native_display_name,
     documented_opcode, implementation_level, is_strictly_supported, recovery_level,
     scheduling_effect,
 };
@@ -1309,6 +1309,20 @@ pub trait GraphApi {
         false
     }
 
+    /// Provenance-aware variant of [`Self::draw_item_selection_grid`] supplying
+    /// per-item [`TextSource`] metadata for `RTXTTHK1` `by_id` lookup.
+    fn draw_item_selection_grid_with_sources(
+        &mut self,
+        window: i32,
+        items: &[String],
+        _sources: &[Option<TextSource>],
+        columns: i32,
+        centered: bool,
+        color: i32,
+    ) -> bool {
+        self.draw_item_selection_grid(window, items, columns, centered, color)
+    }
+
     /// Register a native named-font coverage transform and tracking descriptor.
     fn register_named_font_transform(&mut self, _name: &str, _values: [i32; 5]) -> VmResult<()> {
         Err(VmError::Runtime(
@@ -1506,6 +1520,16 @@ pub trait GraphApi {
     /// Optional unified `RTXTTHK1` translation lookup for display and text measurement.
     fn resolve_text_hook(&self, _text: &str) -> Option<String> {
         None
+    }
+
+    /// Provenance-aware `RTXTTHK1` translation lookup supplying script & offset
+    /// provenance for collision-safe `by_id` resolution before `by_text` fallback.
+    fn resolve_text_hook_with_source(
+        &self,
+        _source: Option<&TextSource>,
+        text: &str,
+    ) -> Option<String> {
+        self.resolve_text_hook(text)
     }
 
     /// The message waits at the end of its text: `sub_433E40` runs
@@ -2564,6 +2588,10 @@ pub struct Vm {
     sjis_tunnel: Option<Arc<ethornell_script::sjis_tunnel::SjisTunnelTable>>,
     /// Code pages of BCS strings and derived buffers, including their NUL terminators.
     guest_strings: BTreeMap<u32, (u32, &'static encoding_rs::Encoding)>,
+    /// Non-serialized runtime script/offset provenance for guest strings (`RTXTTHK1` `by_id`).
+    guest_string_sources: BTreeMap<u32, (u32, TextSource)>,
+    /// Lightweight ring recording provenance of synthetic `Value::Str` literals pushed without a code buffer.
+    pushed_string_sources: VecDeque<(String, TextSource)>,
     pub stack: Vec<Value>,
     operand_slots: Vec<Value>,
     operand_slots_synced_len: usize,
@@ -3025,6 +3053,8 @@ impl Vm {
         self.call_stack.clear();
         self.program_free_stack.clear();
         self.mediation_programs.clear();
+        self.guest_string_sources.clear();
+        self.pushed_string_sources.clear();
         self.halted = false;
         self.scheduler_signal = None;
         self.scheduler_switch_target = None;
@@ -3574,6 +3604,18 @@ impl Vm {
                             self.bp_code_tag() | base.wrapping_add(target - start),
                         ));
                     } else {
+                        if let Some(script_name) = program.script_name.as_deref() {
+                            self.record_pushed_string_source(
+                                text,
+                                TextSource {
+                                    script: Arc::from(script_name),
+                                    explicit_id: None,
+                                    string_offset: None,
+                                    relative_offset: None,
+                                    opcode_ip: Some(instruction.offset as u32),
+                                },
+                            );
+                        }
                         self.push_value(Value::Str(text.clone()));
                     }
                 } else if let Some(BpOperand::Offset(offset)) = instruction.operands.first() {
@@ -3696,7 +3738,7 @@ impl Vm {
             BpOpcode::Known { code: 0x08, .. } => {
                 let width = read_op_u8(instruction);
                 let ptr = self.pop_ptr()?;
-                let value = self.read_value(ptr, width)?;
+                let value = self.read_value_tracking_source(ptr, width)?;
                 self.push_value(value);
             }
             BpOpcode::Known { code: 0x09, .. } => {
@@ -4263,7 +4305,9 @@ impl Vm {
             BpOpcode::Known { code: 0x67, .. } => {
                 let replacement = self.pop_guest_string()?;
                 let needle = self.pop_guest_string()?;
-                let mut haystack = self.pop_guest_string()?;
+                let haystack_val = self.pop_value()?;
+                let haystack_source = self.resolve_value_string_provenance(&haystack_val);
+                let mut haystack = self.guest_string_value(haystack_val)?;
                 let dst = self.pop_ptr()?;
                 let (bytes, count) = if let Some(limit) = self.native_string_probe_limit() {
                     use version_system::CharacterEncoding;
@@ -4305,14 +4349,31 @@ impl Vm {
                 };
                 haystack.bytes = bytes;
                 self.write_guest_string(dst, &haystack)?;
+                if count == 0
+                    && let Some(source) = haystack_source
+                {
+                    self.remember_guest_string_source(dst, haystack.bytes.len() + 1, source);
+                }
                 self.push_value(Value::Int(count));
             }
             BpOpcode::Known { code: 0x68, .. } => {
                 // The target runs C strlen over the raw buffer, so bytes that
                 // do not survive a Shift-JIS round trip (GBK fan patches)
                 // must be counted as stored.
-                let bytes = self.pop_native_string_bytes()?;
-                self.push_value(Value::Int(bytes.len() as i32));
+                let value = self.pop_value()?;
+                let provenance = self.resolve_value_string_provenance(&value);
+                let guest = self.guest_string_value(value)?;
+                if let Some(source) = provenance
+                    && !guest.bytes.is_empty()
+                {
+                    let decoded = guest.decode_with_tunnel(
+                        self.native_string_probe_limit().unwrap_or(6),
+                        self.system_encoding(),
+                        self.sjis_tunnel(),
+                    );
+                    self.record_pushed_string_source(&decoded, source);
+                }
+                self.push_value(Value::Int(guest.bytes.len() as i32));
             }
             BpOpcode::Known { code: 0x69, .. } => {
                 // 1.687's 1400CDD40 rejects NULL before converting each
@@ -4352,9 +4413,20 @@ impl Vm {
                 self.copy_c_string_value(left, right)?;
             }
             BpOpcode::Known { code: 0x6b, .. } => {
-                let right = self.pop_guest_string()?;
-                let mut left = self.pop_guest_string()?;
+                let right_val = self.pop_value()?;
+                let left_val = self.pop_value()?;
+                let right_source = self.resolve_value_string_provenance(&right_val);
+                let left_source = self.resolve_value_string_provenance(&left_val);
+                let right = self.guest_string_value(right_val)?;
+                let mut left = self.guest_string_value(left_val)?;
                 let dst = self.pop_ptr()?;
+                let propagated_source = if left.bytes.is_empty() || left.bytes == b"\x0c" {
+                    right_source
+                } else if right.bytes.is_empty() {
+                    left_source
+                } else {
+                    None
+                };
                 if (left.encoding.is_some() || right.encoding.is_some()) && left.encoding != right.encoding {
                     let system = self.system_encoding();
                     let text = left.decode(6, system) + &right.decode(6, system);
@@ -4363,6 +4435,9 @@ impl Vm {
                     left.bytes.extend_from_slice(&right.bytes);
                 }
                 self.write_guest_string(dst, &left)?;
+                if let Some(source) = propagated_source {
+                    self.remember_guest_string_source(dst, left.bytes.len() + 1, source);
+                }
             }
             BpOpcode::Known { code: 0x6c, .. } => {
                 let string = self.pop_guest_string()?;
@@ -4425,8 +4500,15 @@ impl Vm {
             BpOpcode::Known { code: 0x6f, .. } => {
                 let fmt = self.pop_guest_string()?;
                 let dst = self.pop_ptr()?;
+                let passthrough_source = sprintf_passthrough_s_arg_index(&fmt.bytes)
+                    .and_then(|slot| self.operand_from_top(slot))
+                    .map(|op| self.operand_value(op))
+                    .and_then(|val| self.resolve_value_string_provenance(&val));
                 let rendered = self.render_sprintf(&fmt)?;
                 self.write_guest_string(dst, &rendered)?;
+                if let Some(source) = passthrough_source {
+                    self.remember_guest_string_source(dst, rendered.bytes.len() + 1, source);
+                }
                 // EE7E0 performs its check after printf has written the bytes.
                 self.check_native_guarded_write(api, dst, rendered.bytes.len() + 1);
             }
@@ -5016,8 +5098,16 @@ impl Vm {
                             "無効な縦列数 [ {columns} ] が指定されました"
                         )));
                     }
-                    let items = self.read_counted_string_pointer_list(table, count as usize)?;
-                    if !api.draw_item_selection_grid(window, &items, columns, layout != 0, color) {
+                    let (items, item_sources) =
+                        self.read_counted_string_pointer_list_with_sources(table, count as usize)?;
+                    if !api.draw_item_selection_grid_with_sources(
+                        window,
+                        &items,
+                        &item_sources,
+                        columns,
+                        layout != 0,
+                        color,
+                    ) {
                         return Err(VmError::Runtime(
                             "無効なウィンドウハンドルが指定されました".into(),
                         ));
@@ -6048,6 +6138,7 @@ impl Vm {
                     Value::None
                 } else {
                     let text_encoding = self.graph_message_encoding(code, id);
+                    let text_source = self.graph_message_text_source(code, id);
                     self.normalize_graph_string_args(code, id)?;
                     let call_stack = self.take_dispatch_call_frame(code, id)?;
                     let (mut result, mut call_stack, procedure_start, mut procedure_completion) =
@@ -6068,6 +6159,7 @@ impl Vm {
                             let mut call =
                                 NativeCallFrame::new(NativeOpcode { group: code, id }, call_stack);
                             call.set_text_encoding(text_encoding);
+                            call.set_text_source(text_source);
                             let result = api.call_graph(&mut call)?;
                             let procedure_start = call.take_procedure_start();
                             let procedure_completion = call.take_procedure_completion();
@@ -9053,7 +9145,9 @@ impl Vm {
         let width_percent = self.pop_int()?;
         let font_size = self.pop_int()?;
         let font = self.pop_int()?;
-        let guest = self.pop_guest_string()?;
+        let text_val = self.pop_value()?;
+        let text_source = self.resolve_value_text_source(&text_val);
+        let guest = self.guest_string_value(text_val)?;
         let text = guest.bytes;
         let dest = self.pop_ptr()?;
         if !api.native_font_registered(font) {
@@ -9083,7 +9177,7 @@ impl Vm {
                 .map(Cow::Borrowed)
                 .unwrap_or_else(|_| encoding_rs::SHIFT_JIS.decode(&text).0);
             let measured = api
-                .resolve_text_hook(&decoded)
+                .resolve_text_hook_with_source(text_source.as_ref(), &decoded)
                 .map(Cow::Owned)
                 .unwrap_or(decoded);
             self.write_int(dest, 2, measure_utf16(&measured) as u32)?;
@@ -9098,7 +9192,9 @@ impl Vm {
                 Some(enc) => self.decode_bytes_with_encoding(&text, enc),
                 None => self.decode_bytes_with_encoding(&text, legacy_encoding),
             };
-            if let Some(translated) = api.resolve_text_hook(&decoded) {
+            if let Some(translated) =
+                api.resolve_text_hook_with_source(text_source.as_ref(), &decoded)
+            {
                 self.write_int(dest, 2, measure_utf16(&translated) as u32)?;
                 return Ok(Value::Int(0));
             }
@@ -9127,8 +9223,12 @@ impl Vm {
         let width_percent = self.pop_int()?;
         let font_size = self.pop_int()?;
         let font = self.pop_int()?;
-        let text = self.pop_string_lossy()?;
-        let text = api.resolve_text_hook(&text).unwrap_or(text);
+        let text_val = self.pop_value()?;
+        let text_source = self.resolve_value_text_source(&text_val);
+        let text = self.value_as_native_string_lossy(text_val)?;
+        let text = api
+            .resolve_text_hook_with_source(text_source.as_ref(), &text)
+            .unwrap_or(text);
         let count_destination = self.pop_ptr()?;
         let destination = self.pop_ptr()?;
         if !api.native_font_registered(font) {
@@ -9187,6 +9287,11 @@ impl Vm {
 
     #[inline(always)]
     fn write_value(&mut self, ptr: u32, width: u8, value: &Value) -> VmResult<()> {
+        let str_source = if width >= 2 && matches!(value, Value::Str(_)) {
+            self.resolve_value_string_provenance(value)
+        } else {
+            None
+        };
         // A native string value is still a non-NULL char pointer when its
         // DWORD is read by native code, exported in a structure, or copied
         // without typed shadows. Keep those bytes consistent with load2.
@@ -9200,6 +9305,9 @@ impl Vm {
         if width >= 2 && matches!(value, Value::Str(_) | Value::Program(_)) {
             let addr = self.value_key(ptr);
             self.mem_values.insert(addr, value.clone());
+            if let Some(source) = str_source {
+                self.remember_guest_string_source(ptr, 1usize << width.min(2), source);
+            }
         }
         Ok(())
     }
@@ -9573,7 +9681,15 @@ impl Vm {
 
     fn copy_c_string_value(&mut self, dst: u32, source: Value) -> VmResult<()> {
         match source {
-            Value::Str(text) => self.write_c_string(dst, &text),
+            Value::Str(text) => {
+                let provenance = self.resolve_value_string_provenance(&Value::Str(text.clone()));
+                self.write_c_string(dst, &text)?;
+                if let Some(provenance) = provenance {
+                    let len = self.encode_native_string(&text).len().saturating_add(1);
+                    self.remember_guest_string_source(dst, len, provenance);
+                }
+                Ok(())
+            }
             Value::Int(ptr) if ptr != 0 => {
                 let src = ptr as u32;
                 self.copy_c_string_pointer(dst, src)
@@ -9594,7 +9710,12 @@ impl Vm {
 
     fn copy_c_string_pointer(&mut self, dst: u32, src: u32) -> VmResult<()> {
         let source = self.read_guest_string(src)?;
-        self.write_guest_string(dst, &source)
+        let provenance = self.resolve_pointer_text_source(src);
+        self.write_guest_string(dst, &source)?;
+        if let Some(provenance) = provenance {
+            self.remember_guest_string_source(dst, source.bytes.len() + 1, provenance);
+        }
+        Ok(())
     }
 
     fn write_guest_string(&mut self, ptr: u32, string: &version_system::GuestStringBytes) -> VmResult<()> {
@@ -9779,24 +9900,40 @@ impl Vm {
         pointer: u32,
         count: usize,
     ) -> VmResult<Vec<String>> {
+        self.read_counted_string_pointer_list_with_sources(pointer, count)
+            .map(|(values, _)| values)
+    }
+
+    pub(crate) fn read_counted_string_pointer_list_with_sources(
+        &self,
+        pointer: u32,
+        count: usize,
+    ) -> VmResult<(Vec<String>, Vec<Option<TextSource>>)> {
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if pointer == 0 {
             return Err(VmError::Runtime(
                 "null counted native string-pointer list".into(),
             ));
         }
+        let fallback_source = self.current_script_text_source();
         let mut values = Vec::with_capacity(count);
+        let mut sources = Vec::with_capacity(count);
         for index in 0..count {
             let nested = self.read_int(pointer.wrapping_add(index as u32 * 4), 2)?;
-            values.push(if nested == 0 {
-                String::new()
+            if nested == 0 {
+                values.push(String::new());
+                sources.push(None);
             } else {
-                self.read_c_string(nested)?
-            });
+                values.push(self.read_c_string(nested)?);
+                sources.push(
+                    self.resolve_pointer_text_source(nested)
+                        .or_else(|| fallback_source.clone()),
+                );
+            }
         }
-        Ok(values)
+        Ok((values, sources))
     }
 
     fn read_zero_terminated_string_pointer_list(
@@ -10104,7 +10241,12 @@ impl Vm {
             self.memory[range].copy_from_slice(&slice[..count]);
             self.clear_shadow_values(buffer, count);
             if offset == 0 {
-                self.scenario_loaded_file_preprocess(file, buffer, &slice[..count])?;
+                let script_name = if is_named_archive_argument(archive) {
+                    format!("{archive}:{file}")
+                } else {
+                    file.to_string()
+                };
+                self.scenario_loaded_file_preprocess(&script_name, buffer, &slice[..count])?;
             }
         }
 
@@ -10213,7 +10355,10 @@ impl Vm {
             );
         }
         for index in 0..message_count {
-            let message = self.read_value(messages_ptr.saturating_add((index * 4) as u32), 2)?;
+            let message = self.read_value_tracking_source(
+                messages_ptr.saturating_add((index * 4) as u32),
+                2,
+            )?;
             self.post_async_program_message(thread_or_program.clone(), message, trace_events);
         }
         Ok(Value::None)
@@ -13342,6 +13487,178 @@ impl Vm {
         Ok(())
     }
 
+    pub(crate) fn record_pushed_string_source(&mut self, text: &str, source: TextSource) {
+        if self.pushed_string_sources.len() >= 64 {
+            self.pushed_string_sources.pop_front();
+        }
+        self.pushed_string_sources
+            .push_back((text.to_owned(), source));
+    }
+
+    pub(crate) fn read_value_tracking_source(&mut self, ptr: u32, width: u8) -> VmResult<Value> {
+        let value = self.read_value(ptr, width)?;
+        if let Value::Str(ref text) = value
+            && let Some(source) = self.resolve_pointer_text_source(ptr)
+        {
+            self.record_pushed_string_source(text, source);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn current_script_text_source(&self) -> Option<TextSource> {
+        let program = self.programs.get(self.current_program)?;
+        let script_name = program.script_name.as_deref()?;
+        if script_name.is_empty() {
+            return None;
+        }
+        Some(TextSource {
+            script: Arc::from(script_name),
+            explicit_id: None,
+            string_offset: None,
+            relative_offset: None,
+            opcode_ip: Some(self.thread.current_opcode_ip()),
+        })
+    }
+
+    fn bp_code_text_source_at(&self, ptr: u32) -> Option<TextSource> {
+        let code_offset = if self.modern_pointer_tags && (ptr >> 28) == 1 {
+            ptr & 0x0fff_ffff
+        } else if (ptr >> 26) == 1 {
+            ptr & 0x03ff_ffff
+        } else {
+            return None;
+        };
+        if code_offset >= CODE_WINDOW_SIZE {
+            return None;
+        }
+        for index in (0..self.programs.len()).rev() {
+            let base = self.program_code_bases.get(index).copied()?;
+            let program = self.programs.get(index)?;
+            let code_len = u32::try_from(program.code.len()).ok()?;
+            if code_len == 0 || code_offset < base || code_offset >= base.saturating_add(code_len) {
+                continue;
+            }
+            let script_name = program.script_name.as_deref()?;
+            if script_name.is_empty() {
+                return None;
+            }
+            let rel = code_offset.saturating_sub(base);
+            let file_offset = Self::program_parser_code_start(program).saturating_add(rel);
+            let opcode_ip = (index == self.current_program)
+                .then(|| self.thread.current_opcode_ip());
+            return Some(TextSource {
+                script: Arc::from(script_name),
+                explicit_id: None,
+                string_offset: Some(file_offset),
+                relative_offset: (rel != file_offset).then_some(rel),
+                opcode_ip,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn resolve_direct_pointer_text_source(&self, ptr: u32) -> Option<TextSource> {
+        if ptr == 0 {
+            return None;
+        }
+        self.bp_code_text_source_at(ptr)
+            .or_else(|| self.bcs_text_source_at(ptr))
+    }
+
+    pub(crate) fn resolve_pointer_text_source(&self, ptr: u32) -> Option<TextSource> {
+        if ptr == 0 {
+            return None;
+        }
+        self.guest_string_source(ptr)
+            .or_else(|| self.resolve_direct_pointer_text_source(ptr))
+    }
+
+    fn find_pushed_string_source(&self, text: &str) -> Option<TextSource> {
+        if self.pushed_string_sources.is_empty() || text.is_empty() {
+            return None;
+        }
+        if let Some((_, source)) = self
+            .pushed_string_sources
+            .iter()
+            .rev()
+            .find(|(recorded, _)| recorded == text)
+        {
+            return Some(source.clone());
+        }
+        let stripped = strip_bgi_leading_control_prefix(text);
+        if stripped != text && !stripped.is_empty() {
+            return self
+                .pushed_string_sources
+                .iter()
+                .rev()
+                .find(|(recorded, _)| {
+                    recorded == stripped
+                        || strip_bgi_leading_control_prefix(recorded) == stripped
+                })
+                .map(|(_, source)| source.clone());
+        }
+        None
+    }
+
+    fn resolve_pointer_string_provenance(&self, ptr: u32) -> Option<TextSource> {
+        if let Some(source) = self.resolve_pointer_text_source(ptr) {
+            return Some(source);
+        }
+        if self.pushed_string_sources.is_empty() {
+            return None;
+        }
+        let guest = self.read_guest_string(ptr).ok()?;
+        if guest.bytes.is_empty() {
+            return None;
+        }
+        let decoded = guest.decode_with_tunnel(
+            self.native_string_probe_limit().unwrap_or(6),
+            self.system_encoding(),
+            self.sjis_tunnel(),
+        );
+        self.find_pushed_string_source(&decoded)
+    }
+
+    fn resolve_value_string_provenance(&self, value: &Value) -> Option<TextSource> {
+        match value {
+            Value::Ptr(ptr) if *ptr != 0 => self.resolve_pointer_string_provenance(*ptr),
+            Value::Int(ptr) if *ptr != 0 => self.resolve_pointer_string_provenance(*ptr as u32),
+            Value::Func { offset, .. } if *offset != 0 => {
+                self.resolve_pointer_string_provenance(*offset)
+            }
+            Value::Str(text) => self.find_pushed_string_source(text),
+            _ => None,
+        }
+    }
+
+    fn resolve_value_text_source(&self, value: &Value) -> Option<TextSource> {
+        self.resolve_value_string_provenance(value)
+            .or_else(|| self.current_script_text_source())
+    }
+
+    fn graph_message_text_source(&mut self, group: u8, id: u16) -> Option<TextSource> {
+        let from_top = match (group, id) {
+            (0x90, 0x90) => Some(4),
+            (0x91, 0x90) => Some(8),
+            (0x91, 0x92) => Some(9),
+            (0x91, 0x91) => Some(3),
+            (0x91, 0x93) => Some(4),
+            (0x91, 0x9c) => Some(10),
+            (0x91, 0x9d) => Some(11),
+            (0x92, 0x90) => Some(13),
+            (0x92, 0x91) => Some(9),
+            (0x92, 0x9c) => Some(17),
+            _ => None,
+        };
+        if let Some(slot) = from_top
+            && let Some(operand) = self.operand_from_top(slot)
+        {
+            let value = self.operand_value(operand);
+            return self.resolve_value_text_source(&value);
+        }
+        self.current_script_text_source()
+    }
+
     fn graph_message_encoding(&mut self, group: u8, id: u16) -> Option<&'static encoding_rs::Encoding> {
         let from_top = match (group, id) {
             (0x92, 0x90) => 13,
@@ -14242,6 +14559,105 @@ impl Vm {
 
     pub(crate) fn value_key(&self, ptr: u32) -> u32 {
         self.memory_addr(ptr)
+    }
+}
+
+/// If a BGI `sprintf` / string-buffer format wraps a single `%s` argument solely
+/// with BGI control bytes (`< 0x20`), `%c`, and/or `<...>` markup tags (such as
+/// `"%s"`, `"\x0c%s"`, `"%c%s"`, `"<mxfs %d>%s"`, `"%c<mxfs %d>%s"`), returns
+/// the 0-based argument slot (from stack top) of that `%s` operand so string
+/// provenance propagates through formatting helpers like `scrmsg._bp`.
+pub(crate) fn sprintf_passthrough_s_arg_index(fmt: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut arg_index = 0usize;
+    let mut s_slot: Option<usize> = None;
+    let mut in_tag = false;
+    while i < fmt.len() && fmt[i] != 0 {
+        let ch = fmt[i];
+        if ch == b'%' {
+            i += 1;
+            if i >= fmt.len() || fmt[i] == 0 {
+                return None;
+            }
+            if fmt[i] == b'%' {
+                if !in_tag {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            // Skip standard flags / width / precision digits; reject `*` dynamic
+            // width/precision so slot counting stays exact.
+            while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+                i += 1;
+            }
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < fmt.len() && fmt[i] == b'.' {
+                i += 1;
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i >= fmt.len() {
+                return None;
+            }
+            let spec = fmt[i];
+            i += 1;
+            match spec {
+                b's' => {
+                    if in_tag || s_slot.is_some() {
+                        return None;
+                    }
+                    s_slot = Some(arg_index);
+                    arg_index += 1;
+                }
+                b'c' | b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                    arg_index += 1;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        if ch == b'<' && !in_tag {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if ch == b'>' && in_tag {
+            in_tag = false;
+            i += 1;
+            continue;
+        }
+        if !in_tag && ch >= 0x20 {
+            return None;
+        }
+        i += 1;
+    }
+    if in_tag {
+        return None;
+    }
+    s_slot
+}
+
+/// Strip leading BGI control bytes (`< 0x20`, e.g. `\x0c` page-feed or
+/// `\x03`..`\x08` indent markers) and leading `<mxfs ...>` font-size tags added
+/// by `scrmsg._bp` around a scenario dialogue line.
+fn strip_bgi_leading_control_prefix(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start_matches(|c: char| (c as u32) < 0x20 && c != '\n' && c != '\r' && c != '\t');
+        if trimmed.len() != text.len() {
+            text = trimmed;
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("<mxfs ")
+            && let Some(end) = rest.find('>')
+        {
+            text = &rest[end + 1..];
+            continue;
+        }
+        return text;
     }
 }
 
@@ -19802,6 +20218,269 @@ mod tests {
             .map(|i| utf8_vm.read_int(0x3000 + i * 4, 2).unwrap())
             .collect();
         assert_eq!(records, [0, 20, 0, 0, 20, 0, 0, 10, 0]);
+    }
+
+    #[test]
+    fn vm_tracks_and_propagates_bcs_and_bp_text_source_for_by_id_resolution() {
+        struct ScopedHookApi {
+            hook: ethornell_core::TextHook,
+            captured_sources: Vec<Option<super::TextSource>>,
+        }
+        impl super::SysApi for ScopedHookApi {
+            fn call_sys(&mut self, call: &mut super::NativeCallFrame) -> super::VmResult<Value> {
+                TraceApi.call_sys(call)
+            }
+        }
+        impl super::GraphApi for ScopedHookApi {
+            fn call_graph(&mut self, call: &mut super::NativeCallFrame) -> super::VmResult<Value> {
+                self.captured_sources.push(call.text_source().cloned());
+                TraceApi.call_graph(call)
+            }
+            fn has_text_hook(&self) -> bool {
+                self.hook.is_active()
+            }
+            fn resolve_text_hook(&self, text: &str) -> Option<String> {
+                self.hook.resolve_text(text)
+            }
+            fn resolve_text_hook_with_source(
+                &self,
+                source: Option<&super::TextSource>,
+                text: &str,
+            ) -> Option<String> {
+                let ids = source.map(super::TextSource::candidate_ids).unwrap_or_default();
+                let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                self.hook.resolve_text_with_sources(
+                    source.map(|s| s.script.as_ref()),
+                    &id_refs,
+                    text,
+                )
+            }
+        }
+        impl super::SoundApi for ScopedHookApi {
+            fn call_sound(&mut self, call: &mut super::NativeCallFrame) -> super::VmResult<Value> {
+                TraceApi.call_sound(call)
+            }
+        }
+
+        // Build a synthetic BCS binary with TWO identical strings ("あ") at two distinct offsets!
+        let mut bcs = Vec::new();
+        bcs.extend_from_slice(b"BurikoCompiledScriptVer1.00\0");
+        let header_size: u32 = 12; // 4 (header_size) + 4 (ns count=0) + 4 (sub count=0)
+        bcs.extend_from_slice(&header_size.to_le_bytes());
+        bcs.extend_from_slice(&0u32.to_le_bytes());
+        bcs.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = bcs.len(); // 0x28
+        // Two push_string (opcode 3) instructions + ret (0x1b).
+        let str1_rel: u32 = 24;
+        let str2_rel: u32 = 28;
+        bcs.extend_from_slice(&3u32.to_le_bytes());
+        bcs.extend_from_slice(&str1_rel.to_le_bytes());
+        bcs.extend_from_slice(&3u32.to_le_bytes());
+        bcs.extend_from_slice(&str2_rel.to_le_bytes());
+        bcs.extend_from_slice(&0x1bu32.to_le_bytes());
+        bcs.extend_from_slice(&0u32.to_le_bytes()); // pad to offset 24
+        assert_eq!(bcs.len() - body_start, str1_rel as usize);
+        let str1_file_off = bcs.len() as u32;
+        bcs.extend_from_slice(&[0x82, 0xa0, 0x00, 0x00]); // "あ\0" + pad
+        assert_eq!(bcs.len() - body_start, str2_rel as usize);
+        let str2_file_off = bcs.len() as u32;
+        bcs.extend_from_slice(&[0x82, 0xa0, 0x00, 0x00]); // identical "あ\0" at different offset!
+
+        // Build by_id-ONLY RTXTTHK1 table (empty by_text!) mapping str1 -> "短" (width 20)
+        // and str2 -> "长句测试" (width 80), plus a bare MTool collision key "1" -> "WRONG".
+        let mut payload = Vec::new();
+        payload.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // speakers = 0
+        let k1 = format!("data01000.arc:00_01\0{str1_file_off}");
+        let k2 = format!("00_01\00x{str2_file_off:x}");
+        let by_id = [
+            ("1", "MTool错位"),
+            (k1.as_str(), "短"),
+            (k2.as_str(), "长句测试"),
+        ];
+        payload.extend_from_slice(&(by_id.len() as u32).to_le_bytes());
+        for &(k, v) in &by_id {
+            payload.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            payload.extend_from_slice(k.as_bytes());
+            payload.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            payload.extend_from_slice(v.as_bytes());
+        }
+        payload.extend_from_slice(&0u32.to_le_bytes()); // by_text = 0!
+        let mut api = ScopedHookApi {
+            hook: ethornell_core::TextHook::parse(&payload).unwrap(),
+            captured_sources: Vec::new(),
+        };
+
+        let mut vm = Vm::new();
+        let bcs_base = 0x10000u32;
+        vm.memory[bcs_base as usize..bcs_base as usize + bcs.len()].copy_from_slice(&bcs);
+        vm.scenario_loaded_file_preprocess("data01000.arc:00_01", bcs_base, &bcs)
+            .unwrap();
+
+        let p1 = bcs_base + str1_file_off;
+        let p2 = bcs_base + str2_file_off;
+
+        // Propagate p1 via strcpy (copy_c_string_pointer) and p2 via memcpy (copy_buffer)!
+        let copy1 = 0x14000u32;
+        let copy2 = 0x14100u32;
+        vm.copy_c_string_pointer(copy1, p1).unwrap();
+        vm.copy_buffer(copy2, p2, 4).unwrap();
+
+        // Graph91:9B measurement disambiguates identical "あ" via propagated BCS by_id!
+        let measure = test_instruction(0, 0x91, "grp2", vec![0x91, 0x9b], Vec::new());
+        vm.stack = vec![
+            Value::Ptr(0x15000),
+            Value::Ptr(copy1),
+            Value::Int(0),
+            Value::Int(20),
+            Value::Int(100),
+            Value::Int(0),
+            Value::Int(0),
+        ];
+        vm.dispatch(&measure, &mut api).unwrap();
+        assert_eq!(vm.read_int(0x15000, 2).unwrap(), 20); // "短" => 1 full-width char = 20
+
+        vm.stack = vec![
+            Value::Ptr(0x15004),
+            Value::Ptr(copy2),
+            Value::Int(0),
+            Value::Int(20),
+            Value::Int(100),
+            Value::Int(0),
+            Value::Int(0),
+        ];
+        vm.dispatch(&measure, &mut api).unwrap();
+        assert_eq!(vm.read_int(0x15004, 2).unwrap(), 80); // "长句测试" => 4 full-width chars = 80
+
+        // Overwriting copy1 invalidates provenance cleanly (no stale leak!).
+        vm.write_c_string(copy1, "あ").unwrap();
+        assert!(vm.guest_string_source(copy1).is_none());
+
+        // BGI scrmsg._bp sprintf wrappers ("%c%s", "<mxfs %d>%s", "%c<mxfs %d>%s")
+        // preserve BCS provenance, while multi-string or literal wrappers do not.
+        assert_eq!(super::sprintf_passthrough_s_arg_index(b"%s"), Some(0));
+        assert_eq!(super::sprintf_passthrough_s_arg_index(b"\x0c%s"), Some(0));
+        assert_eq!(super::sprintf_passthrough_s_arg_index(b"%c%s"), Some(1));
+        assert_eq!(super::sprintf_passthrough_s_arg_index(b"<mxfs %d>%s"), Some(1));
+        assert_eq!(super::sprintf_passthrough_s_arg_index(b"%c<mxfs %d>%s"), Some(2));
+        assert_eq!(super::sprintf_passthrough_s_arg_index(b"[%s]"), None);
+        assert_eq!(super::sprintf_passthrough_s_arg_index(b"%s%s"), None);
+
+        let sprintf = test_instruction(0, 0x6f, "sprintf", vec![0x6f], Vec::new());
+        let wrapped1 = 0x14200u32;
+        vm.stack = vec![
+            Value::Ptr(p1),
+            Value::Int(24),
+            Value::Int(0x04),
+            Value::Ptr(wrapped1),
+            Value::Str("%c<mxfs %d>%s".into()),
+        ];
+        vm.dispatch(&sprintf, &mut api).unwrap();
+        let wrapped_src = vm
+            .resolve_pointer_text_source(wrapped1)
+            .expect("sprintf %c<mxfs %d>%s should retain BCS provenance");
+        assert_eq!(wrapped_src.string_offset, Some(str1_file_off));
+
+        // Byte-by-byte BP copy loop (like scrmsg._bp ReplacePlayerName after 0x68 strlen)
+        // recovers the most recently inspected BCS string provenance and still
+        // disambiguates identical "あ" strings at two distinct offsets.
+        let strlen = test_instruction(0, 0x68, "strlen", vec![0x68], Vec::new());
+        let manual_copy = 0x14300u32;
+        vm.stack = vec![Value::Ptr(p2)];
+        vm.dispatch(&strlen, &mut api).unwrap();
+        let _ = vm.pop_int().unwrap();
+        let raw_p2 = vm.read_c_string_bytes(p2).unwrap();
+        vm.memory[manual_copy as usize..manual_copy as usize + raw_p2.len()]
+            .copy_from_slice(&raw_p2);
+        vm.memory[manual_copy as usize + raw_p2.len()] = 0;
+        let recovered = vm
+            .resolve_value_string_provenance(&Value::Ptr(manual_copy))
+            .expect("manual byte copy after strlen should recover BCS provenance");
+        assert_eq!(recovered.string_offset, Some(str2_file_off));
+
+        // Switching to p1 updates the most recent provenance for identical "あ".
+        vm.stack = vec![Value::Ptr(p1)];
+        vm.dispatch(&strlen, &mut api).unwrap();
+        let _ = vm.pop_int().unwrap();
+        let recovered_p1 = vm
+            .resolve_value_string_provenance(&Value::Ptr(manual_copy))
+            .expect("subsequent strlen on p1 should update provenance to p1");
+        assert_eq!(recovered_p1.string_offset, Some(str1_file_off));
+    }
+
+    #[test]
+    fn sys81_sentence_table_and_native_buffers_propagate_text_source() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::ModernFused);
+        // Register a Sys81:D8 binary ._bsi sentence table with group "_LanguageSelect", key "000001".
+        let mut table = Vec::new();
+        table.extend_from_slice(&1u32.to_le_bytes());
+        table.extend_from_slice(b"_LanguageSelect\0");
+        table.extend_from_slice(&1u32.to_le_bytes());
+        table.extend_from_slice(b"000001\0");
+        table.extend_from_slice(b"Please select a language.\0");
+        let table_ptr = 0x16000u32;
+        vm.memory[table_ptr as usize..table_ptr as usize + table.len()].copy_from_slice(&table);
+        vm.stack = vec![Value::Ptr(table_ptr), Value::Int(table.len() as i32)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0xd8)
+                .unwrap(),
+            Some(Value::Int(1))
+        );
+
+        // Look up via Sys81:DA with computed key "000001" (no key_prov) ->
+        // synthesizes canonical TextSource ("_LanguageSelect", explicit_id="000001", offset=1).
+        let out_ptr = 0x16200u32;
+        vm.stack = vec![
+            Value::Ptr(out_ptr),
+            Value::Str("_LanguageSelect".into()),
+            Value::Str("000001".into()),
+        ];
+        let len = vm
+            .try_builtin_sys_with_api(&mut TraceApi, 0x81, 0xda)
+            .unwrap()
+            .unwrap()
+            .as_i32();
+        assert!(len > 0);
+        let src = vm
+            .resolve_pointer_text_source(out_ptr)
+            .expect("Sys81:DA should synthesize canonical sentence-table TextSource");
+        assert_eq!(src.script.as_ref(), "_LanguageSelect");
+        assert_eq!(src.explicit_id.as_deref(), Some("000001"));
+        assert_eq!(src.string_offset, Some(1));
+        assert_eq!(src.candidate_ids(), vec!["000001", "1"]);
+
+        // Sys81:21 UTF-8 conversion preserves TextSource.
+        let utf8_ptr = 0x16400u32;
+        vm.stack = vec![Value::Ptr(utf8_ptr), Value::Ptr(out_ptr)];
+        assert_eq!(
+            vm.try_builtin_sys_with_api(&mut TraceApi, 0x81, 0x21)
+                .unwrap(),
+            Some(Value::None)
+        );
+        assert_eq!(vm.resolve_pointer_text_source(utf8_ptr), Some(src.clone()));
+
+        // ModernFused native string buffer 0x88 + 0x8b("%c%s") preserves TextSource.
+        let handle_slot = 0x16600u32;
+        vm.stack = vec![Value::Ptr(handle_slot), Value::Ptr(utf8_ptr)];
+        assert_eq!(vm.execute_buffer_extension(0x88).unwrap(), 0);
+        let handle = vm.read_int(handle_slot, 2).unwrap();
+        assert_eq!(vm.resolve_pointer_text_source(handle), Some(src.clone()));
+
+        let handle_slot2 = 0x16604u32;
+        vm.stack = vec![Value::Ptr(handle_slot2), Value::Str(String::new())];
+        assert_eq!(vm.execute_buffer_extension(0x88).unwrap(), 0);
+        let handle2 = vm.read_int(handle_slot2, 2).unwrap();
+        vm.stack = vec![
+            Value::Ptr(handle),
+            Value::Int(0x0c),
+            Value::Int(handle2 as i32),
+            Value::Str("%c%s".into()),
+        ];
+        assert_eq!(vm.execute_buffer_extension(0x8b).unwrap(), 0);
+        assert_eq!(vm.resolve_pointer_text_source(handle2), Some(src));
     }
 
     #[test]

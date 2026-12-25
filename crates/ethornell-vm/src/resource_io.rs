@@ -298,7 +298,12 @@ impl Vm {
         let range = self.resolve_write_range(destination, bytes.len())?;
         self.memory[range].copy_from_slice(&bytes);
         self.clear_shadow_values(destination, bytes.len());
-        self.scenario_loaded_file_preprocess(&file, destination, &bytes)?;
+        let script_name = archive
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("{name}:{file}"))
+            .unwrap_or_else(|| file.clone());
+        self.scenario_loaded_file_preprocess(&script_name, destination, &bytes)?;
         tracing::info!(?archive, file, size = bytes.len(), "Sys80_30_ReadFileBytes");
         Ok(Value::Int(bytes.len() as i32))
     }
@@ -348,6 +353,14 @@ impl Vm {
         let range = self.resolve_write_range(destination, bytes.len())?;
         self.memory[range].copy_from_slice(&bytes);
         self.clear_shadow_values(destination, bytes.len());
+        if offset == 0 {
+            let script_name = archive
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map(|name| format!("{name}:{file}"))
+                .unwrap_or_else(|| file.clone());
+            self.scenario_loaded_file_preprocess(&script_name, destination, &bytes)?;
+        }
         Ok(Value::Int(0))
     }
 

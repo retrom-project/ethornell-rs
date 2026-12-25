@@ -34,7 +34,9 @@ pub(crate) enum ScenarioAction {
     },
     Message {
         speaker: Option<String>,
+        speaker_source: Option<ethornell_vm::TextSource>,
         text: String,
+        text_source: Option<ethornell_vm::TextSource>,
     },
     Wait {
         frames: u32,
@@ -56,6 +58,7 @@ pub(crate) enum ScriptTransfer {
 
 #[derive(Debug)]
 pub(crate) struct ScenarioPlayback {
+    script_name: Option<std::sync::Arc<str>>,
     program: BcsProgram,
     address_to_pc: HashMap<u32, usize>,
     pc: usize,
@@ -76,6 +79,7 @@ pub(crate) struct ScenarioPlayback {
 
 #[derive(Debug)]
 struct ExternalBcsFrame {
+    script_name: Option<std::sync::Arc<str>>,
     program: BcsProgram,
     address_to_pc: HashMap<u32, usize>,
     pc: usize,
@@ -125,10 +129,22 @@ impl BcsMemory {
 
 impl ScenarioPlayback {
     pub(crate) fn from_bcs(bytes: &[u8]) -> Option<Self> {
-        Self::from_program(parse_bcs(bytes)?)
+        Self::from_bcs_named(None, bytes)
     }
 
+    pub(crate) fn from_bcs_named(script_name: Option<String>, bytes: &[u8]) -> Option<Self> {
+        Self::from_program_named(script_name.map(std::sync::Arc::from), parse_bcs(bytes)?)
+    }
+
+    #[cfg(test)]
     fn from_program(program: BcsProgram) -> Option<Self> {
+        Self::from_program_named(None, program)
+    }
+
+    fn from_program_named(
+        script_name: Option<std::sync::Arc<str>>,
+        program: BcsProgram,
+    ) -> Option<Self> {
         if program.commands.is_empty() {
             return None;
         }
@@ -139,6 +155,7 @@ impl ScenarioPlayback {
             .map(|(pc, command)| (command.addr, pc))
             .collect();
         Some(Self {
+            script_name,
             program,
             address_to_pc,
             pc: 0,
@@ -167,13 +184,26 @@ impl ScenarioPlayback {
     }
 
     pub(crate) fn append_bcs(&mut self, bytes: &[u8]) -> Option<usize> {
-        self.append_program(parse_bcs(bytes)?)
+        self.append_bcs_named(None, bytes)
     }
 
+    pub(crate) fn append_bcs_named(&mut self, script_name: Option<String>, bytes: &[u8]) -> Option<usize> {
+        self.append_program_named(script_name.map(std::sync::Arc::from), parse_bcs(bytes)?)
+    }
+
+    #[cfg(test)]
     fn append_program(&mut self, program: BcsProgram) -> Option<usize> {
+        self.append_program_named(None, program)
+    }
+
+    fn append_program_named(
+        &mut self,
+        script_name: Option<std::sync::Arc<str>>,
+        program: BcsProgram,
+    ) -> Option<usize> {
         let command_count = program.commands.len();
         let pending = self.awaiting_external_script.take()?;
-        let mut next = Self::from_program(program)?;
+        let mut next = Self::from_program_named(script_name, program)?;
         if let Some(symbol) = pending.symbol.as_deref() {
             let address = next
                 .program
@@ -185,6 +215,7 @@ impl ScenarioPlayback {
         }
         if pending.transfer == ScriptTransfer::Call {
             self.external_call_stack.push(ExternalBcsFrame {
+                script_name: std::mem::replace(&mut self.script_name, next.script_name),
                 program: std::mem::replace(&mut self.program, next.program),
                 address_to_pc: std::mem::replace(&mut self.address_to_pc, next.address_to_pc),
                 pc: std::mem::replace(&mut self.pc, next.pc),
@@ -195,6 +226,7 @@ impl ScenarioPlayback {
                 resolved_symbol: self.resolved_symbol.take(),
             });
         } else {
+            self.script_name = next.script_name;
             self.program = next.program;
             self.address_to_pc = next.address_to_pc;
             self.pc = next.pc;
@@ -333,6 +365,7 @@ impl ScenarioPlayback {
                 if let Some(return_pc) = self.call_stack.pop() {
                     self.pc = return_pc;
                 } else if let Some(frame) = self.external_call_stack.pop() {
+                    self.script_name = frame.script_name;
                     self.program = frame.program;
                     self.address_to_pc = frame.address_to_pc;
                     self.pc = frame.pc;
@@ -482,7 +515,12 @@ impl ScenarioPlayback {
         } else {
             self.take_pending_args()
         };
-        self.decoder.observe_invocation(command, &args);
+        self.decoder.observe_invocation(
+            self.script_name.as_ref(),
+            self.program.code_start as u32,
+            command,
+            &args,
+        );
         if self
             .decoder
             .actions
@@ -699,7 +737,13 @@ struct ScenarioActionBuilder {
 }
 
 impl ScenarioActionBuilder {
-    fn observe_invocation(&mut self, command: &BcsCommand, args: &[BcsValue]) {
+    fn observe_invocation(
+        &mut self,
+        script_name: Option<&std::sync::Arc<str>>,
+        code_start: u32,
+        command: &BcsCommand,
+        args: &[BcsValue],
+    ) {
         if command.opcode == 0x1c {
             self.observe_script_call(args);
         } else if matches!(
@@ -716,7 +760,7 @@ impl ScenarioActionBuilder {
                 self.actions.push(ScenarioAction::Wait { frames: 0 });
             }
         } else if matches!(command.name, Some("say" | "msg")) {
-            self.observe_message(args);
+            self.observe_message(script_name, code_start, command, args);
         } else if matches!(command.name, Some("sound" | "sound_1a0" | "snd")) {
             self.observe_sound_command(command, args);
         } else if matches!(command.name, Some("exec_script")) || command.opcode == 0xf3 {
@@ -912,8 +956,33 @@ impl ScenarioActionBuilder {
         }
     }
 
-    fn observe_message(&mut self, args: &[BcsValue]) {
+    fn observe_message(
+        &mut self,
+        script_name: Option<&std::sync::Arc<str>>,
+        code_start: u32,
+        command: &BcsCommand,
+        args: &[BcsValue],
+    ) {
         let mut speaker = None;
+        let mut speaker_source = None;
+        let source_for = |text: &str| -> Option<ethornell_vm::TextSource> {
+            let script = script_name?;
+            let string_offset = command
+                .string_refs
+                .iter()
+                .find(|r| r.text == text)
+                .map(|r| r.offset);
+            let relative_offset = string_offset
+                .and_then(|off| off.checked_sub(code_start))
+                .filter(|&rel| Some(rel) != string_offset);
+            Some(ethornell_vm::TextSource {
+                script: std::sync::Arc::clone(script),
+                explicit_id: None,
+                string_offset,
+                relative_offset,
+                opcode_ip: Some(command.file_offset as u32),
+            })
+        };
         for text in strings(args) {
             if is_message_text(text) {
                 if is_message_marker(text) {
@@ -921,11 +990,14 @@ impl ScenarioActionBuilder {
                 }
                 if is_speaker_label(text) {
                     speaker = Some(text.to_string());
+                    speaker_source = source_for(text);
                     continue;
                 }
                 self.actions.push(ScenarioAction::Message {
                     speaker: speaker.take(),
+                    speaker_source: speaker_source.take(),
                     text: text.to_string(),
+                    text_source: source_for(text),
                 });
                 if should_wait_after_message(text) {
                     self.actions.push(ScenarioAction::WaitForInput);

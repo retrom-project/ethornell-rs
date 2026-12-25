@@ -1,5 +1,6 @@
-use crate::{Value, Vm, VmResult};
+use crate::{TextSource, Value, Vm, VmResult};
 use ethornell_script::bcs::{BcsCommand, BcsProgram, BcsValue, parse_bcs_with_tunnel};
+use std::sync::Arc;
 
 const BCS_MAGIC: &[u8] = b"BurikoCompiledScriptVer1.00\0";
 const BCS_RET_OPCODE: u32 = 0x1b;
@@ -29,7 +30,13 @@ impl Vm {
         };
 
         self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
-        let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
+        let direct_strings = self.shadow_bcs_string_refs(
+            script_name,
+            base,
+            bytes.as_ref(),
+            program.code_start as u32,
+            &program.commands,
+        );
         let (sound_strings, text_strings, visual_strings) =
             self.shadow_bcs_command_refs(base, &program.commands);
         let registered_subs = self.register_bcs_subs(base, &program)?;
@@ -76,7 +83,13 @@ impl Vm {
         };
 
         self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
-        let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
+        let direct_strings = self.shadow_bcs_string_refs(
+            script_name,
+            base,
+            bytes.as_ref(),
+            program.code_start as u32,
+            &program.commands,
+        );
         let (sound_strings, text_strings, visual_strings) =
             self.shadow_bcs_command_refs(base, &program.commands);
         let registered_subs = self.register_bcs_subs(base, &program)?;
@@ -199,17 +212,41 @@ impl Vm {
         )
     }
 
+    pub(crate) fn bcs_text_source_at(&self, ptr: u32) -> Option<TextSource> {
+        let addr = self.memory_addr(ptr);
+        if addr == u32::MAX {
+            return None;
+        }
+        // Newest loaded BCS covering `addr` owns the string bytes.
+        let range = self.loaded_bcs_ranges.iter().rev().find(|range| {
+            addr >= range.base && addr < range.base.saturating_add(range.total_len)
+        })?;
+        let file_offset = addr.saturating_sub(range.base);
+        let relative_offset = file_offset.checked_sub(range.code_start);
+        Some(TextSource {
+            script: Arc::from(range.script_name.as_str()),
+            explicit_id: None,
+            string_offset: Some(file_offset),
+            relative_offset: relative_offset.filter(|&rel| rel != file_offset),
+            opcode_ip: None,
+        })
+    }
+
     fn shadow_bcs_string_refs(
         &mut self,
+        script_name: &str,
         bcs_base: u32,
         bytes: &[u8],
+        code_start: u32,
         commands: &[BcsCommand],
     ) -> usize {
         let mut written = 0usize;
+        let script: Arc<str> = Arc::from(script_name);
         for command in commands {
             for string_ref in &command.string_refs {
                 let addr = bcs_base.saturating_add(string_ref.offset);
                 let offset = string_ref.offset as usize;
+                let mut byte_len = None;
                 if let Some(tail) = bytes.get(offset..)
                     && let Some(len) = tail.iter().position(|byte| *byte == 0)
                 {
@@ -222,8 +259,24 @@ impl Vm {
                         self.scenario_encoding()
                     };
                     self.remember_guest_string(addr, len + 1, string_encoding);
+                    byte_len = Some(len + 1);
                 }
                 if !string_ref.text.is_empty() {
+                    let relative_offset = string_ref
+                        .offset
+                        .checked_sub(code_start)
+                        .filter(|&rel| rel != string_ref.offset);
+                    self.remember_guest_string_source(
+                        addr,
+                        byte_len.unwrap_or(1),
+                        TextSource {
+                            script: Arc::clone(&script),
+                            explicit_id: None,
+                            string_offset: Some(string_ref.offset),
+                            relative_offset,
+                            opcode_ip: Some(command.file_offset as u32),
+                        },
+                    );
                     self.mem_values
                         .insert(self.value_key(addr), Value::Str(string_ref.text.clone()));
                     written += 1;

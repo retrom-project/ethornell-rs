@@ -29,7 +29,10 @@ impl Vm {
         let arg = |i| immediate(ins, i);
         match op {
             0xd4 => {
-                let value = self.read_value(self.modern_frame_offset(arg(0)? as u32)?, 2)?;
+                let value = self.read_value_tracking_source(
+                    self.modern_frame_offset(arg(0)? as u32)?,
+                    2,
+                )?;
                 self.push_value(value);
             }
             0xd5 | 0xd8 => {
@@ -44,7 +47,7 @@ impl Vm {
             }
             0xd6 => {
                 let pointer = self.fused_indirect(arg(0)?, arg(2)?)?;
-                let value = self.read_value(pointer, width(arg(1)? as u32))?;
+                let value = self.read_value_tracking_source(pointer, width(arg(1)? as u32))?;
                 self.push_value(value);
             }
             0xd7 => {
@@ -170,7 +173,7 @@ impl Vm {
                 // arrays can contain shadow strings/program handles (e.g.
                 // syswnd's module-name table); coercing them to i32 loses
                 // their value and turns the following LoadProgram into "".
-                let value = self.read_value(pointer, width(packed >> 14))?;
+                let value = self.read_value_tracking_source(pointer, width(packed >> 14))?;
                 self.push_value(value);
             }
             0xf7..=0xf9 => {

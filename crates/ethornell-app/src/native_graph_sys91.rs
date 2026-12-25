@@ -1030,6 +1030,7 @@ impl RuntimeTraceApi {
             return None;
         }
         let id = call.id();
+        let text_source = call.text_source().cloned();
         if matches!(id, 0x90 | 0x92) {
             let count = if id == 0x90 { 10 } else { 11 };
             let args = {
@@ -1045,7 +1046,11 @@ impl RuntimeTraceApi {
             }
             if let Some(text) = text.as_deref() {
                 self.native_message_surface_target = Some(target);
-                self.start_native_message(text.to_string(), Some(target));
+                self.start_native_message_with_source(
+                    text.to_string(),
+                    Some(target),
+                    text_source.as_ref(),
+                );
                 let mut config = self.native_message_procedure_config(
                     ethornell_vm::NativeMessageProcedureClass::DspMsgEx,
                     target,
@@ -1247,7 +1252,13 @@ impl RuntimeTraceApi {
                     let rgb = args.get(count - 3).map(value_to_i32).unwrap_or_default();
                     let no_shadow = id == 0x93
                         && args.get(2).map(value_to_i32).unwrap_or_default() != 0;
-                    self.draw_legacy_window_text(window, &text, rgb, no_shadow);
+                    self.draw_legacy_window_text_with_source(
+                        window,
+                        &text,
+                        text_source.as_ref(),
+                        rgb,
+                        no_shadow,
+                    );
                 }
                 ethornell_vm::Value::None
             }
@@ -1359,7 +1370,11 @@ impl RuntimeTraceApi {
             0x9c | 0x9d => {
                 let count = if id == 0x9c { 14 } else { 15 };
                 let args = pop_args(stack, count);
-                match self.graph91_draw_text(&args, usize::from(id == 0x9d)) {
+                match self.graph91_draw_text_with_source(
+                    &args,
+                    usize::from(id == 0x9d),
+                    text_source.as_ref(),
+                ) {
                     Ok(lines) => ethornell_vm::Value::Int(lines),
                     Err(error) => return Some(Err(error)),
                 }

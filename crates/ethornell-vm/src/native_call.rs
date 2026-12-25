@@ -39377,6 +39377,53 @@ pub fn scheduling_effect(opcode: NativeOpcode) -> NativeSchedulingEffect {
 }
 
 /// A validated native call frame.
+/// Source provenance of a script string or display call for `RTXTTHK1` `by_id`
+/// resolution. Purely runtime metadata — never written to guest memory or
+/// serialized save files, and never alters VM stack layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSource {
+    /// Owning script name (e.g. `"data01000.arc:00_01"`, `"system.arc:ipl._bp"`,
+    /// or a BGI sentence-table group like `"_LanguageSelect"`).
+    pub script: std::sync::Arc<str>,
+    /// Explicit string entry ID (e.g. BGI `Sys81:DA` sentence-table key like
+    /// `"000001"` or `"タイトルバー"`), when known.
+    pub explicit_id: Option<std::sync::Arc<str>>,
+    /// Exact string-pool byte offset in the owning script (file offset), when known.
+    pub string_offset: Option<u32>,
+    /// Secondary string offset (e.g. BCS body-relative offset or BP code-relative
+    /// offset) when distinct from `string_offset`.
+    pub relative_offset: Option<u32>,
+    /// Instruction / command IP in the owning script, when known.
+    pub opcode_ip: Option<u32>,
+}
+
+impl TextSource {
+    /// Prioritized candidate IDs for `TextHook::resolve_text_with_sources`:
+    /// explicit entry key first, then exact string-pool file offset, then
+    /// body/code-relative offset, then call-site opcode IP.
+    pub fn candidate_ids(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(4);
+        let mut push_str = |s: String| {
+            if !s.is_empty() && !out.iter().any(|existing| existing == &s) {
+                out.push(s);
+            }
+        };
+        if let Some(id) = self.explicit_id.as_deref() {
+            push_str(id.to_owned());
+        }
+        if let Some(off) = self.string_offset {
+            push_str(off.to_string());
+        }
+        if let Some(rel) = self.relative_offset {
+            push_str(rel.to_string());
+        }
+        if let Some(ip) = self.opcode_ip {
+            push_str(ip.to_string());
+        }
+        out
+    }
+}
+
 ///
 /// Arguments are stored in BP call order. `pop_*` consumes them from the end,
 /// matching the native handlers recovered from the original stack machine.
@@ -39387,6 +39434,7 @@ pub struct NativeCallFrame {
     opcode: NativeOpcode,
     args: Vec<Value>,
     text_encoding: Option<&'static encoding_rs::Encoding>,
+    text_source: Option<TextSource>,
     procedure_completion: Option<NativeProcedureCompletion>,
     procedure_start: Option<NativeProcedureStart>,
 }
@@ -39505,6 +39553,7 @@ impl NativeCallFrame {
             opcode,
             args,
             text_encoding: None,
+            text_source: None,
             procedure_completion: None,
             procedure_start: None,
         }
@@ -39517,6 +39566,15 @@ impl NativeCallFrame {
     /// Code page used by the guest message before it was normalized to Unicode.
     pub fn text_encoding(&self) -> Option<&'static encoding_rs::Encoding> {
         self.text_encoding
+    }
+
+    pub(crate) fn set_text_source(&mut self, source: Option<TextSource>) {
+        self.text_source = source;
+    }
+
+    /// Runtime script/offset provenance for the text argument of this native call.
+    pub fn text_source(&self) -> Option<&TextSource> {
+        self.text_source.as_ref()
     }
 
     pub fn opcode(&self) -> NativeOpcode {

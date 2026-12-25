@@ -130,6 +130,13 @@ impl Vm {
         vm.thread.set_root_thread_id(Some(self.thread.thread_id()));
         vm.mediation_programs = self.mediation_programs.clone();
         if !args.is_empty() {
+            for arg in &args {
+                if let Value::Str(text) = arg
+                    && let Some(source) = self.resolve_value_string_provenance(arg)
+                {
+                    vm.record_pushed_string_source(text, source);
+                }
+            }
             vm.thread.extend_messages(args);
         }
         self.async_tasks.push(AsyncProgramTask {
@@ -160,8 +167,16 @@ impl Vm {
                 .any(|task| !task.completed && task.vm.native_thread_exists(thread_id))
     }
 
-    fn post_native_thread_message(&mut self, thread_id: i32, message: Value) -> bool {
+    fn post_native_thread_message_with_source(
+        &mut self,
+        thread_id: i32,
+        message: Value,
+        str_source: Option<crate::TextSource>,
+    ) -> bool {
         if self.thread.thread_id() == thread_id {
+            if let (Value::Str(text), Some(source)) = (&message, str_source) {
+                self.record_pushed_string_source(text, source);
+            }
             self.thread.push_message(message);
             return true;
         }
@@ -169,10 +184,11 @@ impl Vm {
             if task.completed {
                 continue;
             }
-            if task
-                .vm
-                .post_native_thread_message(thread_id, message.clone())
-            {
+            if task.vm.post_native_thread_message_with_source(
+                thread_id,
+                message.clone(),
+                str_source.clone(),
+            ) {
                 task.runnable = true;
                 return true;
             }
@@ -226,13 +242,16 @@ impl Vm {
         message: Value,
         trace_events: bool,
     ) -> bool {
+        let str_source = matches!(message, Value::Str(_))
+            .then(|| self.resolve_value_string_provenance(&message))
+            .flatten();
         if matches!(program, Value::Int(_) | Value::Ptr(_)) {
             let thread_id = program.as_i32();
             if thread_id == MAIN_THREAD_ID && self.thread.thread_id() != MAIN_THREAD_ID {
                 self.pending_root_program_messages.push_back(message);
                 return true;
             }
-            return self.post_native_thread_message(thread_id, message);
+            return self.post_native_thread_message_with_source(thread_id, message, str_source);
         }
         let Some(key) = self.async_program_key(&program) else {
             if trace_events {
@@ -256,6 +275,9 @@ impl Vm {
         };
         if trace_events {
             tracing::debug!(program = key, ?message, "VM program message posted");
+        }
+        if let (Value::Str(text), Some(source)) = (&message, str_source) {
+            task.vm.record_pushed_string_source(text, source);
         }
         task.vm.thread.push_message(message);
         true
@@ -657,6 +679,18 @@ fn hand_over_memory(source: &mut Vm, destination: &mut Vm) {
 
     exchange_memory_shadows(&mut source.mem_values, &mut destination.mem_values);
     exchange_memory_shadows(&mut source.guest_strings, &mut destination.guest_strings);
+    exchange_memory_shadows(
+        &mut source.guest_string_sources,
+        &mut destination.guest_string_sources,
+    );
+    std::mem::swap(
+        &mut source.loaded_bcs_ranges,
+        &mut destination.loaded_bcs_ranges,
+    );
+    std::mem::swap(
+        &mut source.pushed_string_sources,
+        &mut destination.pushed_string_sources,
+    );
 }
 
 fn exchange_memory_shadows<T>(

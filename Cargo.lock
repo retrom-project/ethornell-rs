@@ -1674,6 +1674,7 @@ dependencies = [
  "ethornell-audio",
  "ethornell-core",
  "ethornell-image",
+ "ethornell-render",
  "ethornell-script",
  "ethornell-vm",
  "serde",

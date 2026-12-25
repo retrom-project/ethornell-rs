@@ -426,6 +426,8 @@ pub struct AppConfig {
     pub force_text_test: bool,
     pub headless: bool,
     pub script: Option<String>,
+    /// Optional binary `RTXTTHK1` text-hook table (strictly validated; fails fast on malformed input).
+    pub text_hook: Option<Vec<u8>>,
 }
 
 /// The game folder of a launch without one (a double-click on the program):
@@ -447,6 +449,11 @@ pub fn show_error(title: &str, text: &str) {
 }
 
 pub fn run(config: AppConfig) -> Result<()> {
+    let text_hook = match config.text_hook {
+        Some(bytes) => Some(std::sync::Arc::new(ethornell_core::TextHook::parse(&bytes)?)),
+        None => None,
+    };
+    let cjk_font_priority = text_hook.as_ref().is_some_and(|hook| hook.font_priority());
     let headless = config.headless || std::env::var_os("ETHORNELL_GUI_HEADLESS").is_some();
     // A full recursive magic probe opens every loose file in the game tree and
     // is diagnostic work, not runtime initialization. Keep it behind --trace;
@@ -477,7 +484,11 @@ pub fn run(config: AppConfig) -> Result<()> {
         "archive-backed resource manager ready"
     );
 
-    let font = snapshot::load_game_font(config.game_root.path(), encoding.use_cjk_font())?;
+    let font = snapshot::load_game_font_with_priority(
+        config.game_root.path(),
+        encoding.use_cjk_font(),
+        cjk_font_priority,
+    )?;
     let _font_session = snapshot::enter_font_session(&font);
     let bgm = load_runtime_bgm(&manager);
     let native_root = game_root_path(&manager);
@@ -503,7 +514,7 @@ pub fn run(config: AppConfig) -> Result<()> {
             "native bootstrap {startup_script} could not be loaded: {error}"
         ))
     })?;
-    let runtime = Some(RuntimeEngine::new(
+    let mut runtime = Some(RuntimeEngine::new(
         startup_script,
         &bytes,
         manager.clone(),
@@ -513,6 +524,9 @@ pub fn run(config: AppConfig) -> Result<()> {
         !headless,
         encoding,
     )?);
+    if let Some(runtime) = runtime.as_mut() {
+        runtime.api.set_text_hook(text_hook);
+    }
     let _glyph_session = runtime
         .as_ref()
         .map(|runtime| runtime.api.glyph_images.enter_session());
@@ -3797,7 +3811,12 @@ impl RuntimeTraceApi {
         if self.scenario_bootstrapped {
             return;
         }
-        let Some(playback) = ScenarioPlayback::from_bcs(bytes) else {
+        let script_name = if archive.is_empty() {
+            file.to_string()
+        } else {
+            format!("{archive}:{file}")
+        };
+        let Some(playback) = ScenarioPlayback::from_bcs_named(Some(script_name), bytes) else {
             return;
         };
         let instruction_count = playback.instruction_count();
@@ -4071,10 +4090,15 @@ impl RuntimeTraceApi {
             return;
         };
         self.scenario_loaded_scripts.insert(file.to_string());
+        let script_name = if archive.is_empty() {
+            file.to_string()
+        } else {
+            format!("{archive}:{file}")
+        };
         let Some(added) = self
             .scenario_playback
             .as_mut()
-            .and_then(|playback| playback.append_bcs(&bytes))
+            .and_then(|playback| playback.append_bcs_named(Some(script_name), &bytes))
         else {
             tracing::warn!(archive, file, "BCS scenario script parse failed");
             return;
@@ -8119,8 +8143,18 @@ impl RuntimeTraceApi {
             } => {
                 self.transform_scenario_sprite(slot, wait_frames, x, y, opacity);
             }
-            ScenarioAction::Message { speaker, text } => {
-                self.start_scenario_message(speaker, text);
+            ScenarioAction::Message {
+                speaker,
+                speaker_source,
+                text,
+                text_source,
+            } => {
+                self.start_scenario_message_with_sources(
+                    speaker,
+                    speaker_source.as_ref(),
+                    text,
+                    text_source.as_ref(),
+                );
             }
             ScenarioAction::Wait { .. } => {}
             ScenarioAction::WaitForInput => {}
@@ -27355,6 +27389,18 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
         self.draw_window_item_grid(window, items, columns, centered, color)
     }
 
+    fn draw_item_selection_grid_with_sources(
+        &mut self,
+        window: i32,
+        items: &[String],
+        sources: &[Option<ethornell_vm::TextSource>],
+        columns: i32,
+        centered: bool,
+        color: i32,
+    ) -> bool {
+        self.draw_window_item_grid_with_sources(window, items, sources, columns, centered, color)
+    }
+
     fn poll_native_graph_result(&mut self, opcode:ethornell_vm::NativeOpcode, cancel:bool) -> ethornell_vm::VmResult<Option<i32>> {
         if (opcode.group,opcode.id)!=(0x91,0xf8) { return Err(ethornell_vm::VmError::UnknownDispatch {group:opcode.group,id:opcode.id}); }
         if cancel { self.close_mf_movie(); return Ok(Some(-1)); }
@@ -27805,6 +27851,14 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
 
     fn resolve_text_hook(&self, text: &str) -> Option<String> {
         self.text_hook.as_deref()?.resolve_text(text)
+    }
+
+    fn resolve_text_hook_with_source(
+        &self,
+        source: Option<&ethornell_vm::TextSource>,
+        text: &str,
+    ) -> Option<String> {
+        self.resolve_hook_text_option_with_source(source, text)
     }
 
     fn graph91_landscape_hit_test(
@@ -28737,6 +28791,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
         }
         let (group, id) = (call.group(), call.id());
         let text_encoding = call.text_encoding();
+        let text_source = call.text_source().cloned();
         let stack = call.args_mut();
         match (group, id) {
             (0x90, 0xf0) => {
@@ -29280,7 +29335,11 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                         // CProcDspMsg.
                         let target = args.get(5).map(value_to_i32).unwrap_or_default();
                         self.native_message_surface_target = Some(target);
-                        self.start_native_message(text.to_string(), Some(target));
+                        self.start_native_message_with_source(
+                            text.to_string(),
+                            Some(target),
+                            text_source.as_ref(),
+                        );
                         let mut config = self.native_message_procedure_config(
                             ethornell_vm::NativeMessageProcedureClass::DspMsg,
                             target,
@@ -30905,7 +30964,12 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 self.surface_text_states.entry(target).or_default().alignment_reserve_cell =
                     args.get(5).map(value_to_i32).unwrap_or_default() != 0;
                 if let Some(text) = text.as_deref() {
-                    self.draw_formatted_window_text(target, text, text_encoding);
+                    self.draw_formatted_window_text_with_source(
+                        target,
+                        text,
+                        text_source.as_ref(),
+                        text_encoding,
+                    );
                 }
                 tracing::debug!(
                     target,
@@ -30980,7 +31044,12 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     // CDspObjWindow. The target has no title-departure or
                     // preselected-message-surface gate here.
                     self.native_message_surface_target = Some(target);
-                    self.start_native_message_with_encoding(text.clone(), Some(target), text_encoding);
+                    self.start_native_message_with_encoding_and_source(
+                        text.clone(),
+                        Some(target),
+                        text_encoding,
+                        text_source.as_ref(),
+                    );
                     let class = if self
                         .graph_surfaces
                         .get(&target)
@@ -31013,7 +31082,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     "GraphTextDrawStyled"
                 );
                 if text.is_some() {
-                    tracing::info!(?text, args = ?summarize_values(&args), "GraphTextDrawStyledText");
+                    tracing::info!(?text, ?text_source, args = ?summarize_values(&args), "GraphTextDrawStyledText");
                 }
             }
             (0x92, 0x8e) => {
@@ -31122,9 +31191,10 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 self.system92_text_fragment_records.clear();
                 let (lines, end) = match text.as_deref().filter(|text| !text.is_empty()) {
                     Some(text) => self
-                        .draw_wrapped_bitmap_text(
+                        .draw_wrapped_bitmap_text_with_source(
                             target,
                             text,
+                            text_source.as_ref(),
                             x,
                             y,
                             size as f32,
@@ -31161,7 +31231,7 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
             }
             (0x91, 0x9c) => {
                 let args = pop_args(stack, 14);
-                let lines = self.graph91_draw_text(&args, 0)?;
+                let lines = self.graph91_draw_text_with_source(&args, 0, text_source.as_ref())?;
                 return Ok(ethornell_vm::Value::Int(lines));
             }
             (0x90, 0x31) => {

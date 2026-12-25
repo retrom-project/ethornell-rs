@@ -22,6 +22,8 @@ pub struct TextHook {
     font_priority: bool,
     speakers: HashMap<String, String>,
     by_id: HashMap<String, String>,
+    by_id_scoped: HashMap<String, String>,
+    by_id_basename: HashMap<String, Option<String>>,
     by_text: HashMap<String, String>,
 }
 
@@ -57,11 +59,14 @@ impl TextHook {
         }
 
         let active = !speakers.is_empty() || !by_id.is_empty() || !by_text.is_empty();
+        let (by_id_scoped, by_id_basename) = build_scoped_id_index(&by_id);
         Ok(Self {
             active,
             font_priority,
             speakers,
             by_id,
+            by_id_scoped,
+            by_id_basename,
             by_text,
         })
     }
@@ -74,11 +79,154 @@ impl TextHook {
         self.font_priority
     }
 
+    pub fn speakers_len(&self) -> usize {
+        self.speakers.len()
+    }
+
+    pub fn by_id_len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn by_text_len(&self) -> usize {
+        self.by_text.len()
+    }
+
+    pub fn by_id_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.by_id.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     pub fn resolve_by_id(&self, id: &str) -> Option<&str> {
         if !self.active {
             return None;
         }
         self.by_id.get(id).map(String::as_str)
+    }
+
+    /// Collision-safe script-scoped `by_id` lookup.
+    ///
+    /// Matches ONLY script-qualified `<script>\0<id>` keys — never bare integer
+    /// keys and never `.json` script paths — so single-file MTool sequential IDs
+    /// cannot collide with BGI byte offsets.
+    pub fn resolve_scoped_by_id(&self, script: &str, id: &str) -> Option<&str> {
+        if !self.active || self.by_id_scoped.is_empty() {
+            return None;
+        }
+        let script_candidates = script_name_candidates(script);
+        if script_candidates.is_empty() {
+            return None;
+        }
+        let id_candidates = id_key_candidates(id);
+        if id_candidates.is_empty() {
+            return None;
+        }
+        for script_cand in &script_candidates {
+            for id_cand in &id_candidates {
+                let exact_key = format!("{script_cand}\0{id_cand}");
+                if let Some(mapped) = self.by_id.get(&exact_key) {
+                    return Some(mapped.as_str());
+                }
+                let lower_key = format!(
+                    "{}\0{}",
+                    script_cand.to_ascii_lowercase(),
+                    id_cand.to_ascii_lowercase()
+                );
+                if let Some(mapped) = self.by_id_scoped.get(&lower_key) {
+                    return Some(mapped.as_str());
+                }
+            }
+        }
+        // Unambiguous basename fallback (only matches when no two distinct
+        // script paths in `by_id` share the same basename + entry ID).
+        if let Some(basename) = script_basename_lower(script) {
+            for id_cand in &id_candidates {
+                let base_key = format!("{basename}\0{}", id_cand.to_ascii_lowercase());
+                if let Some(Some(mapped)) = self.by_id_basename.get(&base_key) {
+                    return Some(mapped.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    /// Provenance-aware display text lookup.
+    ///
+    /// When `script` and `id` are provided, checks script-qualified `by_id`
+    /// keys first (never bare IDs or `.json`), then falls back to
+    /// [`Self::resolve_text`].
+    pub fn resolve_text_with_source(
+        &self,
+        script: Option<&str>,
+        id: Option<&str>,
+        text: &str,
+    ) -> Option<String> {
+        match id {
+            Some(id) => self.resolve_text_with_sources(script, &[id], text),
+            None => self.resolve_text(text),
+        }
+    }
+
+    /// Provenance-aware display text lookup across prioritized entry IDs
+    /// (e.g. exact string-pool offset first, then call-site opcode IP).
+    pub fn resolve_text_with_sources(
+        &self,
+        script: Option<&str>,
+        ids: &[&str],
+        text: &str,
+    ) -> Option<String> {
+        if !self.active || text.is_empty() {
+            return None;
+        }
+        if let Some(script_name) = script
+            && !ids.is_empty()
+            && !text.trim_matches(|c: char| (c as u32) < 0x20).is_empty()
+        {
+            for &id in ids {
+                if let Some(mapped) = self.resolve_scoped_by_id(script_name, id) {
+                    let prefix = leading_bgi_display_prefix(text);
+                    if !prefix.is_empty() && !mapped.starts_with(prefix) {
+                        return Some(format!("{prefix}{mapped}"));
+                    }
+                    return Some(mapped.to_owned());
+                }
+            }
+        }
+        self.resolve_text(text)
+    }
+
+    /// Provenance-aware speaker name lookup.
+    ///
+    /// Checks script-qualified `by_id` first (never bare IDs or `.json`), then
+    /// falls back to [`Self::resolve_speaker`].
+    pub fn resolve_speaker_with_source(
+        &self,
+        script: Option<&str>,
+        id: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        match id {
+            Some(id) => self.resolve_speaker_with_sources(script, &[id], name),
+            None => self.resolve_speaker(name),
+        }
+    }
+
+    /// Provenance-aware speaker name lookup across prioritized entry IDs.
+    pub fn resolve_speaker_with_sources(
+        &self,
+        script: Option<&str>,
+        ids: &[&str],
+        name: &str,
+    ) -> Option<String> {
+        if !self.active || name.is_empty() {
+            return None;
+        }
+        if let Some(script_name) = script && !ids.is_empty() {
+            for &id in ids {
+                if let Some(mapped) = self.resolve_scoped_by_id(script_name, id) {
+                    return Some(mapped.to_owned());
+                }
+            }
+        }
+        self.resolve_speaker(name)
     }
 
     /// Resolve display text:
@@ -370,6 +518,34 @@ fn peel_outer_style_tag(s: &str) -> Option<(&str, &str, &str)> {
     (depth == 1).then_some((&s[..=open_end], inner, close_slice))
 }
 
+/// Extracts leading BGI display control bytes (`< 0x20` excluding `\n`/`\r`/`\t`,
+/// e.g. `\x0c` page-feed or `\x03`..`\x08` indent markers) and any leading
+/// `<mxfs ...>` font-size directive so `by_id` replacements preserve them.
+fn leading_bgi_display_prefix(text: &str) -> &str {
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let mut chars = rest.chars();
+        if let Some(c) = chars.next()
+            && (c as u32) < 0x20
+            && c != '\n'
+            && c != '\r'
+            && c != '\t'
+        {
+            cursor += c.len_utf8();
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<mxfs ")
+            && let Some(end) = after.find('>')
+        {
+            cursor += "<mxfs ".len() + end + 1;
+            continue;
+        }
+        break;
+    }
+    &text[..cursor]
+}
+
 /// Strips inline BGI ruby tags (`<r ...>` / `</r>`) for fallback dictionary matching.
 /// Aborts if the text contains timeline events (`<ev>`, `<t>`), link tags (`<l>`), or `</>`.
 fn strip_bgi_ruby_tags(s: &str) -> Option<String> {
@@ -418,6 +594,176 @@ fn strip_bgi_ruby_tags(s: &str) -> Option<String> {
     stripped_any.then_some(out)
 }
 
+fn normalize_script_path(script: &str) -> String {
+    let mut normalized = script.trim().replace('\\', "/");
+    while let Some(rest) = normalized
+        .strip_prefix("./")
+        .or_else(|| normalized.strip_prefix('/'))
+    {
+        normalized = rest.to_owned();
+    }
+    normalized
+}
+
+fn is_disallowed_script_path(path: &str) -> bool {
+    path.is_empty() || path.to_ascii_lowercase().ends_with(".json")
+}
+
+fn push_unique_candidate(out: &mut Vec<String>, candidate: String) {
+    if !is_disallowed_script_path(&candidate) && !out.iter().any(|existing| existing == &candidate) {
+        out.push(candidate);
+    }
+}
+
+fn script_name_candidates(script: &str) -> Vec<String> {
+    let normalized = normalize_script_path(script);
+    if is_disallowed_script_path(&normalized) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    push_unique_candidate(&mut out, normalized.clone());
+    push_unique_candidate(&mut out, normalized.to_ascii_lowercase());
+
+    if let Some((archive, raw_entry)) = normalized.rsplit_once(':') {
+        let entry = normalize_script_path(raw_entry);
+        if !is_disallowed_script_path(&entry) {
+            push_unique_candidate(&mut out, entry.clone());
+            push_unique_candidate(&mut out, entry.to_ascii_lowercase());
+            let archive_norm = normalize_script_path(archive);
+            if !archive_norm.is_empty() {
+                let archive_path = format!("{archive_norm}/{entry}");
+                push_unique_candidate(&mut out, archive_path.clone());
+                push_unique_candidate(&mut out, archive_path.to_ascii_lowercase());
+                if let Some((stem, _)) = archive_norm.rsplit_once('.')
+                    && !stem.is_empty()
+                {
+                    let stem_path = format!("{stem}/{entry}");
+                    push_unique_candidate(&mut out, stem_path.clone());
+                    push_unique_candidate(&mut out, stem_path.to_ascii_lowercase());
+                }
+            }
+            if let Some((_, basename)) = entry.rsplit_once('/') {
+                push_unique_candidate(&mut out, basename.to_owned());
+                push_unique_candidate(&mut out, basename.to_ascii_lowercase());
+            }
+        }
+    } else if let Some((_, basename)) = normalized.rsplit_once('/') {
+        push_unique_candidate(&mut out, basename.to_owned());
+        push_unique_candidate(&mut out, basename.to_ascii_lowercase());
+    }
+    out
+}
+
+fn script_basename_lower(script: &str) -> Option<String> {
+    let normalized = normalize_script_path(script);
+    if is_disallowed_script_path(&normalized) {
+        return None;
+    }
+    let tail = normalized
+        .rsplit_once(':')
+        .map(|(_, entry)| entry)
+        .unwrap_or(&normalized);
+    let tail = normalize_script_path(tail);
+    let basename = tail.rsplit_once('/').map(|(_, name)| name).unwrap_or(&tail);
+    if is_disallowed_script_path(basename) {
+        None
+    } else {
+        Some(basename.to_ascii_lowercase())
+    }
+}
+
+fn parse_offset_id(id: &str) -> Option<u64> {
+    let trimmed = id.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if !hex.is_empty() {
+            return u64::from_str_radix(hex, 16).ok();
+        }
+        return None;
+    }
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok();
+    }
+    None
+}
+
+fn id_key_candidates(id: &str) -> Vec<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push = |cand: String| {
+        if !cand.is_empty() && !out.iter().any(|existing| existing == &cand) {
+            out.push(cand);
+        }
+    };
+    push(trimmed.to_owned());
+    push(trimmed.to_ascii_lowercase());
+    if let Some(value) = parse_offset_id(trimmed) {
+        push(value.to_string());
+        push(format!("0x{value:x}"));
+        push(format!("0x{value:08x}"));
+    }
+    out
+}
+
+fn build_scoped_id_index(
+    by_id: &HashMap<String, String>,
+) -> (HashMap<String, String>, HashMap<String, Option<String>>) {
+    let mut scoped = HashMap::new();
+    let mut basename_index: HashMap<String, Option<String>> = HashMap::new();
+    let mut basename_owner: HashMap<String, String> = HashMap::new();
+
+    // Sort keys so duplicate normalization ties are deterministic.
+    let mut keys: Vec<&String> = by_id.keys().collect();
+    keys.sort();
+    for key in keys {
+        let Some((raw_script, raw_id)) = key.split_once('\0') else {
+            continue;
+        };
+        let norm_script = normalize_script_path(raw_script);
+        if is_disallowed_script_path(&norm_script) {
+            continue;
+        }
+        let norm_script_lower = norm_script.to_ascii_lowercase();
+        let norm_id_raw = raw_id.trim().to_ascii_lowercase();
+        if norm_id_raw.is_empty() {
+            continue;
+        }
+        let value = &by_id[key];
+        let mut id_forms = vec![norm_id_raw.clone()];
+        if let Some(num) = parse_offset_id(&norm_id_raw) {
+            for form in [num.to_string(), format!("0x{num:x}")] {
+                if !id_forms.iter().any(|existing| existing == &form) {
+                    id_forms.push(form);
+                }
+            }
+        }
+        let base_opt = script_basename_lower(&norm_script);
+        for id_form in id_forms {
+            let scoped_key = format!("{norm_script_lower}\0{id_form}");
+            scoped.entry(scoped_key).or_insert_with(|| value.clone());
+            if let Some(ref base) = base_opt {
+                let base_key = format!("{base}\0{id_form}");
+                match basename_owner.get(&base_key) {
+                    None => {
+                        basename_owner.insert(base_key.clone(), norm_script_lower.clone());
+                        basename_index.insert(base_key, Some(value.clone()));
+                    }
+                    Some(prev_script) if prev_script != &norm_script_lower => {
+                        basename_index.insert(base_key, None);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    (scoped, basename_index)
+}
+
 fn read_section(
     bytes: &[u8],
     pos: &mut usize,
@@ -444,36 +790,46 @@ fn read_section(
     }
     let mut map = HashMap::with_capacity(count);
     for index in 0..count {
-        let key = read_utf8_string(bytes, pos, label, index)?;
-        let value = read_utf8_string(bytes, pos, label, index)?;
+        let key = read_utf8_string(bytes, pos, label, index, "key")?;
+        let value = read_utf8_string(bytes, pos, label, index, "value")?;
         map.insert(key, value);
     }
     Ok(map)
 }
 
-fn read_utf8_string(bytes: &[u8], pos: &mut usize, label: &str, index: usize) -> Result<String> {
+fn read_utf8_string(
+    bytes: &[u8],
+    pos: &mut usize,
+    label: &str,
+    index: usize,
+    field: &str,
+) -> Result<String> {
     if *pos + 4 > bytes.len() {
         return Err(EthornellError::Parse(format!(
-            "RTXTTHK1 truncated reading {label}[{index}] length"
+            "RTXTTHK1 truncated reading {label}[{index}] {field} length"
         )));
     }
     let len = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().expect("4-byte len")) as usize;
     *pos += 4;
     if len > MAX_STRING_BYTES {
         return Err(EthornellError::Parse(format!(
-            "RTXTTHK1 {label}[{index}] exceeds string byte limit"
+            "RTXTTHK1 {label}[{index}] {field} exceeds string byte limit"
         )));
     }
     let end = pos.checked_add(len).ok_or_else(|| {
-        EthornellError::Parse(format!("RTXTTHK1 offset overflow in {label}[{index}]"))
+        EthornellError::Parse(format!(
+            "RTXTTHK1 offset overflow in {label}[{index}] {field}"
+        ))
     })?;
     if end > bytes.len() {
         return Err(EthornellError::Parse(format!(
-            "RTXTTHK1 {label}[{index}] extends past payload end"
+            "RTXTTHK1 {label}[{index}] {field} extends past payload end"
         )));
     }
     let text = std::str::from_utf8(&bytes[*pos..end]).map_err(|err| {
-        EthornellError::Parse(format!("RTXTTHK1 {label}[{index}] is invalid UTF-8: {err}"))
+        EthornellError::Parse(format!(
+            "RTXTTHK1 {label}[{index}] {field} is invalid UTF-8: {err}"
+        ))
     })?;
     *pos = end;
     Ok(text.to_owned())
@@ -619,31 +975,212 @@ mod tests {
 
     #[test]
     fn rejects_invalid_rtxtthk1_payloads() {
-        assert!(TextHook::parse(b"BADMAGIC").is_err());
+        let assert_prefixed_err = |bytes: &[u8], expected_substr: &str| {
+            let err = TextHook::parse(bytes)
+                .expect_err("invalid RTXTTHK1 payload must fail fast")
+                .to_string();
+            assert!(
+                err.contains("RTXTTHK1"),
+                "error must carry RTXTTHK1 prefix: {err}"
+            );
+            assert!(
+                err.contains(expected_substr),
+                "expected {expected_substr:?} in {err:?}"
+            );
+        };
 
+        // 0-byte and short payloads.
+        assert_prefixed_err(&[], "payload size 0 is out of bounds");
+        assert_prefixed_err(b"BADMAGIC", "payload size 8 is out of bounds");
+
+        // 28-byte payload with bad magic.
+        let mut bad_magic = encode_text_hook(false, &[], &[], &[]);
+        bad_magic[0..8].copy_from_slice(b"BADMAGIC");
+        assert_prefixed_err(&bad_magic, "invalid magic");
+
+        // Unsupported version.
         let mut wrong_version = encode_text_hook(true, &[], &[], &[]);
         wrong_version[8..12].copy_from_slice(&2u32.to_le_bytes());
-        assert!(TextHook::parse(&wrong_version).is_err());
+        assert_prefixed_err(&wrong_version, "unsupported version 2");
 
+        // Trailing garbage bytes.
         let mut trailing = encode_text_hook(false, &[], &[], &[]);
         trailing.push(0);
-        assert!(TextHook::parse(&trailing).is_err());
+        assert_prefixed_err(&trailing, "trailing bytes");
 
-        // Truncated section with huge forged count must error cleanly without OOM.
+        // Truncated section with huge forged count (exceeds MAX_SECTION_ENTRIES).
+        let mut too_many = encode_text_hook(false, &[], &[], &[]);
+        too_many[16..20].copy_from_slice(&2_000_001u32.to_le_bytes());
+        assert_prefixed_err(&too_many, "speakers entry count 2000001 exceeds limit");
+
+        // Truncated section entries (forged count within limit).
         let mut forged = encode_text_hook(false, &[], &[], &[]);
-        forged[16..20].copy_from_slice(&2_000_000u32.to_le_bytes());
-        assert!(TextHook::parse(&forged).is_err());
+        forged[16..20].copy_from_slice(&100u32.to_le_bytes());
+        assert_prefixed_err(&forged, "truncated reading speakers entries");
 
-        // Invalid UTF-8 in key/value must error.
-        let mut bad_utf8 = encode_text_hook(false, &[], &[], &[("ab", "cd")]);
-        let last = bad_utf8.len() - 1;
-        bad_utf8[last] = 0xff;
-        assert!(TextHook::parse(&bad_utf8).is_err());
+        // Truncated reading section count (cut before by_text count).
+        let mut truncated_section = encode_text_hook(false, &[("a", "b")], &[], &[]);
+        truncated_section.truncate(truncated_section.len() - 2);
+        assert_prefixed_err(&truncated_section, "truncated reading by_text count");
+
+        // String length exceeding MAX_STRING_BYTES.
+        let mut huge_str = encode_text_hook(false, &[], &[], &[("ab", "cd")]);
+        // speakers count(4) + by_id count(4) + by_text count(4) = 12 bytes after 16-byte header
+        huge_str[28..32].copy_from_slice(&(MAX_STRING_BYTES as u32 + 1).to_le_bytes());
+        assert_prefixed_err(&huge_str, "by_text[0] key exceeds string byte limit");
+
+        // String extending past payload end.
+        let mut past_end = encode_text_hook(false, &[], &[], &[("ab", "cd")]);
+        past_end.pop();
+        assert_prefixed_err(&past_end, "by_text[0] value extends past payload end");
+
+        // Invalid UTF-8 in key vs value must be distinguished.
+        let mut bad_utf8_key = encode_text_hook(false, &[], &[], &[("ab", "cd")]);
+        bad_utf8_key[32] = 0xff;
+        assert_prefixed_err(&bad_utf8_key, "by_text[0] key is invalid UTF-8");
+
+        let mut bad_utf8_val = encode_text_hook(false, &[], &[], &[("ab", "cd")]);
+        let last = bad_utf8_val.len() - 1;
+        bad_utf8_val[last] = 0xff;
+        assert_prefixed_err(&bad_utf8_val, "by_text[0] value is invalid UTF-8");
 
         // Empty valid table is inactive but preserves font_priority flag.
         let empty = encode_text_hook(true, &[], &[], &[]);
         let parsed = TextHook::parse(&empty).expect("empty valid table");
         assert!(!parsed.is_active());
         assert!(parsed.font_priority());
+    }
+
+    #[test]
+    fn scoped_by_id_disambiguates_and_prevents_mtool_collisions() {
+        let payload = encode_text_hook(
+            true,
+            &[("アリス", "爱丽丝（全局）")],
+            &[
+                // Bare MTool sequential IDs MUST NEVER collide with script-scoped lookups!
+                ("1", "MTool错位句1"),
+                ("64", "MTool错位句64"),
+                ("ManualTransFile.json\01", "MTool JSON 错位"),
+                // Script-scoped BGI entries (identical JP text "……" at two offsets, empty by_text!).
+                ("data01000.arc:00_01\064", "（沉默片刻）"),
+                ("00_01\00x0080", "（欲言又止）"),
+                ("scripts\\00_02\00x100", "来自子目录的译文"),
+                ("00_01\00x200", "爱丽丝（首章）"),
+                // Ambiguous basename across two scripts must NOT leak across scripts.
+                ("ch1/common\0512", "第一章通用"),
+                ("ch2/common\0512", "第二章通用"),
+            ],
+            &[],
+        );
+        let hook = TextHook::parse(&payload).expect("valid RTXTTHK1");
+
+        // Exact & normalized archive:entry matching with decimal + hex interop.
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:00_01"), Some("64"), "……")
+                .as_deref(),
+            Some("（沉默片刻）")
+        );
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:00_01"), Some("0x40"), "……")
+                .as_deref(),
+            Some("（沉默片刻）")
+        );
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:00_01"), Some("128"), "……")
+                .as_deref(),
+            Some("（欲言又止）")
+        );
+        // Preserves leading BGI page-feed \x0c when by_id translation omits it.
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:00_01"), Some("128"), "\x0c……")
+                .as_deref(),
+            Some("\x0c（欲言又止）")
+        );
+        // Lone page-feed control string is never replaced by by_id.
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:00_01"), Some("128"), "\x0c"),
+            None
+        );
+
+        // Unambiguous basename fallback matches extractor subdir prefix.
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:00_02"), Some("256"), "原文")
+                .as_deref(),
+            Some("来自子目录的译文")
+        );
+
+        // Priority order: string offset (first ID) wins over opcode IP (second ID).
+        assert_eq!(
+            hook.resolve_text_with_sources(
+                Some("data01000.arc:00_01"),
+                &["64", "128"],
+                "……"
+            )
+            .as_deref(),
+            Some("（沉默片刻）")
+        );
+        // Falls back to second ID (e.g. opcode IP) when string offset misses.
+        assert_eq!(
+            hook.resolve_text_with_sources(
+                Some("data01000.arc:00_01"),
+                &["9999", "128"],
+                "……"
+            )
+            .as_deref(),
+            Some("（欲言又止）")
+        );
+
+        // Speaker scoped by_id overrides global speakers table; miss falls back to speakers.
+        assert_eq!(
+            hook.resolve_speaker_with_source(Some("data01000.arc:00_01"), Some("512"), "アリス")
+                .as_deref(),
+            Some("爱丽丝（首章）")
+        );
+        assert_eq!(
+            hook.resolve_speaker_with_source(Some("data01000.arc:00_01"), Some("999"), "アリス")
+                .as_deref(),
+            Some("爱丽丝（全局）")
+        );
+
+        // Collision safety: bare MTool IDs ("1", "64") and ".json" MUST NEVER match!
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:other_script"), Some("1"), "原文"),
+            None
+        );
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:other_script"), Some("64"), "原文"),
+            None
+        );
+        assert_eq!(
+            hook.resolve_text_with_source(Some("ManualTransFile.json"), Some("1"), "原文"),
+            None
+        );
+        // Ambiguous basename does not match unrelated path, only exact paths.
+        assert_eq!(
+            hook.resolve_text_with_source(Some("data01000.arc:common"), Some("512"), "原文"),
+            None
+        );
+        assert_eq!(
+            hook.resolve_text_with_source(Some("ch1/common"), Some("512"), "原文")
+                .as_deref(),
+            Some("第一章通用")
+        );
+        assert_eq!(
+            hook.resolve_text_with_source(Some("ch2/common"), Some("512"), "原文")
+                .as_deref(),
+            Some("第二章通用")
+        );
+
+        // Leading BGI display controls (\x03 indent, <mxfs N> font size) are
+        // preserved when by_id translates the body string.
+        assert_eq!(
+            hook.resolve_text_with_source(
+                Some("data01000.arc:00_01"),
+                Some("64"),
+                "\x04<mxfs 24>……"
+            )
+            .as_deref(),
+            Some("\x04<mxfs 24>（沉默片刻）")
+        );
     }
 }

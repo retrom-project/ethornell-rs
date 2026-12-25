@@ -52,6 +52,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Statically audit bundled fonts (SC graded+region probe), BGI script by_id offsets, and RTXTTHK1 tables")]
+    TranslationAudit {
+        #[arg(long)]
+        game: Option<PathBuf>,
+        #[arg(long)]
+        font: Option<PathBuf>,
+        #[arg(long)]
+        text_hook: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     Info {
         file: PathBuf,
     },
@@ -129,6 +140,8 @@ enum Command {
         headless: bool,
         #[arg(long)]
         script: Option<String>,
+        #[arg(long, help = "Path to a binary RTXTTHK1 text-hook table (strict fail-fast)")]
+        text_hook: Option<PathBuf>,
     },
     ArcList {
         archive: Option<PathBuf>,
@@ -340,6 +353,7 @@ fn play(
             force_text_test: false,
             headless: false,
             script: None,
+            text_hook: None,
         })
         .map_err(anyhow::Error::from)
     });
@@ -366,6 +380,12 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::ProfileAudit { game, exe, json } => run_profile_audit(game, exe, json)?,
+        Command::TranslationAudit {
+            game,
+            font,
+            text_hook,
+            json,
+        } => run_translation_audit(game, font, text_hook, json)?,
         Command::Info { file } => {
             let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
             let metadata = std::fs::metadata(&file)?;
@@ -437,8 +457,16 @@ fn main() -> anyhow::Result<()> {
             force_text_test,
             headless,
             script,
+            text_hook,
         } => {
             let game_root = GameRoot::new(game)?;
+            let text_hook = match text_hook {
+                Some(path) => Some(
+                    std::fs::read(&path)
+                        .with_context(|| format!("read RTXTTHK1 table {}", path.display()))?,
+                ),
+                None => None,
+            };
             ethornell_app::run(ethornell_app::AppConfig {
                 text_encoding: cli.text_encoding,
                 game_root,
@@ -447,6 +475,7 @@ fn main() -> anyhow::Result<()> {
                 force_text_test,
                 headless,
                 script,
+                text_hook,
             })?;
         }
         Command::ArcList {
@@ -1916,6 +1945,298 @@ fn run_profile_audit(game: Option<PathBuf>, exe: Option<PathBuf>, json: bool) ->
     }
     if output.status == "error" {
         bail!("{}", output.error.unwrap_or_else(|| "profile audit failed".into()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct FontFaceAudit {
+    face_index: u32,
+    core_covered: usize,
+    core_total: usize,
+    extended_covered: usize,
+    extended_total: usize,
+    region: &'static str,
+    acceptable_sc: bool,
+    sc_rank: Option<(u8, usize)>,
+}
+
+#[derive(Debug, Serialize)]
+struct FontFileAudit {
+    path: String,
+    faces: Vec<FontFaceAudit>,
+    best_sc_face: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScriptInventoryAudit {
+    archives_scanned: usize,
+    bcs_scripts: usize,
+    bp_scripts: usize,
+    bcs_string_refs: usize,
+    bcs_duplicate_text_entries: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct TextHookFileAudit {
+    path: String,
+    active: bool,
+    font_priority: bool,
+    speakers: usize,
+    by_id_total: usize,
+    by_id_script_qualified: usize,
+    by_id_bare: usize,
+    by_id_json: usize,
+    by_text: usize,
+    matched_game_bcs_refs: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct TranslationAuditOutput {
+    fonts: Vec<FontFileAudit>,
+    scripts: Option<ScriptInventoryAudit>,
+    text_hook: Option<TextHookFileAudit>,
+}
+
+fn audit_font_bytes(path: String, bytes: &[u8]) -> FontFileAudit {
+    let count = ethornell_render::font_face_count(bytes);
+    let mut faces = Vec::with_capacity(count as usize);
+    let mut best: Option<((u8, usize), u32)> = None;
+    for index in 0..count {
+        if let Some(assess) = ethornell_render::assess_sc_font_bytes(bytes, index) {
+            let region = match assess.region {
+                ethornell_render::CjkFontRegion::SimplifiedChinese => "SimplifiedChinese",
+                ethornell_render::CjkFontRegion::NonScCjk => "NonScCjk",
+                ethornell_render::CjkFontRegion::Neutral => "Neutral",
+            };
+            let rank = assess.sc_rank();
+            if let Some(r) = rank
+                && best.is_none_or(|(best_r, _)| r > best_r)
+            {
+                best = Some((r, index));
+            }
+            faces.push(FontFaceAudit {
+                face_index: index,
+                core_covered: assess.core_covered,
+                core_total: assess.core_total,
+                extended_covered: assess.extended_covered,
+                extended_total: assess.extended_total,
+                region,
+                acceptable_sc: assess.is_acceptable_sc(),
+                sc_rank: rank,
+            });
+        }
+    }
+    FontFileAudit {
+        path,
+        faces,
+        best_sc_face: best.map(|(_, idx)| idx),
+    }
+}
+
+fn run_translation_audit(
+    game: Option<PathBuf>,
+    font: Option<PathBuf>,
+    text_hook_path: Option<PathBuf>,
+    json: bool,
+) -> anyhow::Result<()> {
+    if game.is_none() && font.is_none() && text_hook_path.is_none() {
+        bail!("specify at least one of --game <dir>, --font <file>, or --text-hook <file>");
+    }
+    let parsed_hook = match &text_hook_path {
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("read RTXTTHK1 table {}", path.display()))?;
+            let hook = ethornell_core::TextHook::parse(&bytes)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some((path.display().to_string(), hook))
+        }
+        None => None,
+    };
+
+    let mut fonts = Vec::new();
+    if let Some(font_path) = &font {
+        let bytes = std::fs::read(font_path)
+            .with_context(|| format!("read font {}", font_path.display()))?;
+        fonts.push(audit_font_bytes(font_path.display().to_string(), &bytes));
+    }
+
+    let mut scripts = None;
+    let mut matched_game_bcs_refs: Option<usize> = parsed_hook.as_ref().map(|_| 0usize);
+
+    if let Some(game_dir) = &game {
+        for file in walk_files(game_dir)? {
+            let ext = file
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc"))
+                && let Ok(bytes) = std::fs::read(&file)
+            {
+                let rel = file
+                    .strip_prefix(game_dir)
+                    .unwrap_or(&file)
+                    .display()
+                    .to_string();
+                fonts.push(audit_font_bytes(rel, &bytes));
+            }
+        }
+        let manager = ResourceManager::open_game(game_dir)?;
+        let mut bcs_scripts = 0usize;
+        let mut bp_scripts = 0usize;
+        let mut bcs_string_refs = 0usize;
+        let mut bcs_duplicate_text_entries = 0usize;
+        let mut matched_refs = 0usize;
+        let archives_scanned = manager.archives().archives.len();
+        for archive in &manager.archives().archives {
+            let arc_name = archive
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            for entry in &archive.entries {
+                if entry.name.to_ascii_lowercase().ends_with("._bp") {
+                    bp_scripts += 1;
+                    continue;
+                }
+                if entry.packed_size == 0 || entry.packed_size > 4 * 1024 * 1024 {
+                    continue;
+                }
+                let Ok(raw) = read_entry_raw(&archive.path, entry) else {
+                    continue;
+                };
+                let bytes = if raw.starts_with(b"BurikoCompiledScriptVer1.00\0") {
+                    raw
+                } else if raw.starts_with(b"DSC FORMAT 1.00") {
+                    let Ok(decoded) = manager.read_decoded_from_archive(arc_name, &entry.name)
+                    else {
+                        continue;
+                    };
+                    if !decoded.starts_with(b"BurikoCompiledScriptVer1.00\0") {
+                        continue;
+                    }
+                    decoded
+                } else {
+                    continue;
+                };
+                let Some(program) = parse_bcs(&bytes) else {
+                    continue;
+                };
+                bcs_scripts += 1;
+                let script_id = format!("{arc_name}:{}", entry.name);
+                let mut seen_texts: BTreeMap<String, usize> = BTreeMap::new();
+                for cmd in &program.commands {
+                    for sref in &cmd.string_refs {
+                        if sref.text.is_empty() {
+                            continue;
+                        }
+                        bcs_string_refs += 1;
+                        *seen_texts.entry(sref.text.clone()).or_default() += 1;
+                        if let Some((_, hook)) = &parsed_hook {
+                            let off_s = sref.offset.to_string();
+                            if hook.resolve_scoped_by_id(&script_id, &off_s).is_some() {
+                                matched_refs += 1;
+                            }
+                        }
+                    }
+                }
+                bcs_duplicate_text_entries += seen_texts
+                    .values()
+                    .filter(|&&count| count > 1)
+                    .copied()
+                    .sum::<usize>();
+            }
+        }
+        if matched_game_bcs_refs.is_some() {
+            matched_game_bcs_refs = Some(matched_refs);
+        }
+        scripts = Some(ScriptInventoryAudit {
+            archives_scanned,
+            bcs_scripts,
+            bp_scripts,
+            bcs_string_refs,
+            bcs_duplicate_text_entries,
+        });
+    }
+
+    let text_hook = parsed_hook.map(|(path, hook)| {
+        let mut qualified = 0usize;
+        let mut bare = 0usize;
+        let mut json_keys = 0usize;
+        for (k, _) in hook.by_id_entries() {
+            if let Some((script_part, _)) = k.split_once('\0') {
+                if script_part.to_ascii_lowercase().ends_with(".json") {
+                    json_keys += 1;
+                } else {
+                    qualified += 1;
+                }
+            } else {
+                bare += 1;
+            }
+        }
+        TextHookFileAudit {
+            path,
+            active: hook.is_active(),
+            font_priority: hook.font_priority(),
+            speakers: hook.speakers_len(),
+            by_id_total: hook.by_id_len(),
+            by_id_script_qualified: qualified,
+            by_id_bare: bare,
+            by_id_json: json_keys,
+            by_text: hook.by_text_len(),
+            matched_game_bcs_refs,
+        }
+    });
+
+    let output = TranslationAuditOutput {
+        fonts,
+        scripts,
+        text_hook,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        for f in &output.fonts {
+            println!("font={} faces={} best_sc_face={:?}", f.path, f.faces.len(), f.best_sc_face);
+            for face in &f.faces {
+                println!(
+                    "  face[{}]: core={}/{} ext={}/{} region={} acceptable_sc={} rank={:?}",
+                    face.face_index,
+                    face.core_covered,
+                    face.core_total,
+                    face.extended_covered,
+                    face.extended_total,
+                    face.region,
+                    face.acceptable_sc,
+                    face.sc_rank
+                );
+            }
+        }
+        if let Some(s) = &output.scripts {
+            println!(
+                "scripts: archives={} bcs={} bp={} bcs_string_refs={} dup_text_entries={}",
+                s.archives_scanned,
+                s.bcs_scripts,
+                s.bp_scripts,
+                s.bcs_string_refs,
+                s.bcs_duplicate_text_entries
+            );
+        }
+        if let Some(h) = &output.text_hook {
+            println!(
+                "text_hook={}: active={} font_priority={} speakers={} by_id={} (qualified={} bare={} json={}) by_text={} matched_bcs_refs={:?}",
+                h.path,
+                h.active,
+                h.font_priority,
+                h.speakers,
+                h.by_id_total,
+                h.by_id_script_qualified,
+                h.by_id_bare,
+                h.by_id_json,
+                h.by_text,
+                h.matched_game_bcs_refs
+            );
+        }
     }
     Ok(())
 }

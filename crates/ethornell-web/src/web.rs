@@ -202,6 +202,62 @@ fn message(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
 
+fn is_js_array_buffer(value: &JsValue) -> bool {
+    if value.is_instance_of::<js_sys::ArrayBuffer>() {
+        return true;
+    }
+    if !value.is_object() {
+        return false;
+    }
+    let obj = js_sys::Object::new();
+    let Ok(to_string_val) = js_sys::Reflect::get(&obj, &JsValue::from_str("toString")) else {
+        return false;
+    };
+    let Ok(to_string_fn) = to_string_val.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    to_string_fn
+        .call0(value)
+        .ok()
+        .and_then(|tag| tag.as_string())
+        .is_some_and(|tag| tag == "[object ArrayBuffer]")
+}
+
+fn parse_js_text_hook(text_hook: &JsValue) -> Result<Option<Vec<u8>>, JsValue> {
+    if text_hook.is_undefined() || text_hook.is_null() {
+        return Ok(None);
+    }
+    if js_sys::ArrayBuffer::is_view(text_hook) {
+        let buffer = js_sys::Reflect::get(text_hook, &JsValue::from_str("buffer"))
+            .map_err(|_| JsValue::from_str("RTXTTHK1 failed to read ArrayBufferView.buffer"))?;
+        let byte_offset_f64 = js_sys::Reflect::get(text_hook, &JsValue::from_str("byteOffset"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u32::MAX as f64)
+            .ok_or_else(|| JsValue::from_str("RTXTTHK1 invalid ArrayBufferView byteOffset"))?;
+        let byte_length_f64 = js_sys::Reflect::get(text_hook, &JsValue::from_str("byteLength"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u32::MAX as f64)
+            .ok_or_else(|| JsValue::from_str("RTXTTHK1 invalid ArrayBufferView byteLength"))?;
+        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
+            &buffer,
+            byte_offset_f64 as u32,
+            byte_length_f64 as u32,
+        );
+        // Preserve empty buffers as Some(vec![]) so TextHook::parse fails fast
+        // with "RTXTTHK1 payload size 0 is out of bounds" instead of silently ignoring.
+        return Ok(Some(view.to_vec()));
+    }
+    if is_js_array_buffer(text_hook) {
+        let bytes = js_sys::Uint8Array::new(text_hook).to_vec();
+        return Ok(Some(bytes));
+    }
+    Err(JsValue::from_str(
+        "RTXTTHK1 textHook must be a Uint8Array, ArrayBufferView, or ArrayBuffer",
+    ))
+}
+
 #[wasm_bindgen]
 impl WebEngine {
     /// `files`: `[path, size]` pairs of the picked folder, in the order of
@@ -253,12 +309,7 @@ impl WebEngine {
             let bytes = js_sys::Uint8Array::new(&overlay_font).to_vec();
             (!bytes.is_empty()).then_some(bytes)
         };
-        let parsed_text_hook: Option<Vec<u8>> = if text_hook.is_undefined() || text_hook.is_null() {
-            None
-        } else {
-            let bytes = js_sys::Uint8Array::new(&text_hook).to_vec();
-            (!bytes.is_empty()).then_some(bytes)
-        };
+        let parsed_text_hook = parse_js_text_hook(&text_hook)?;
         let files = files
             .iter()
             .enumerate()
