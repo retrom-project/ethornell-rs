@@ -1,9 +1,24 @@
-use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont, VariableFont};
 use ethornell_core::{EthornellError, Result};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// Canonical 24-character Simplified Chinese coverage probe used to decide
+/// whether a game-bundled or overlay font natively covers Simplified Chinese
+/// under `font_priority`.
+pub const SC_COVERAGE_PROBE: &[char] = &[
+    '这', '们', '说', '没', '对', '让', '还', '进',
+    '给', '过', '会', '来', '着', '里', '么', '为',
+    '种', '样', '点', '头', '鲷', '邋', '遢', '骤',
+];
+
+/// Returns `true` when every character in [`SC_COVERAGE_PROBE`] resolves to a
+/// non-zero glyph ID in `font`.
+pub fn font_supports_sc(font: &impl Font) -> bool {
+    SC_COVERAGE_PROBE.iter().all(|&ch| font.glyph_id(ch).0 != 0)
+}
 
 /// How deep to descend into font directories. Distro layouts nest one or two
 /// levels (`truetype/noto`, `opentype/noto`), vendor bundles rarely more.
@@ -54,9 +69,32 @@ impl FontProvider {
     }
 
     pub fn load_bytes(bytes: Vec<u8>, face_index: u32) -> Result<FontArc> {
-        FontVec::try_from_vec_and_index(bytes, face_index)
-            .map(FontArc::new)
-            .map_err(|_| EthornellError::Other(format!("invalid font or face index {face_index}")))
+        let mut font = FontVec::try_from_vec_and_index(bytes, face_index).map_err(|_| {
+            EthornellError::Other(format!("invalid font or face index {face_index}"))
+        })?;
+        // Variable fallback/game fonts can default to their thinnest face;
+        // pin regular weight. Static fonts ignore the absent axis.
+        let _ = font.set_variation(b"wght", 400.0);
+        Ok(FontArc::new(font))
+    }
+
+    /// Loads `bytes`, selecting the first collection face that satisfies
+    /// [`SC_COVERAGE_PROBE`] when `bytes` is a multi-face TTC/OTC, or face 0
+    /// otherwise.
+    pub fn load_bytes_preferring_sc(bytes: Vec<u8>) -> Result<FontArc> {
+        let face_index = ttf_parser::fonts_in_collection(&bytes)
+            .filter(|&count| count > 1)
+            .and_then(|count| {
+                (0..count.min(MAX_COLLECTION_FACES)).find(|&index| {
+                    ttf_parser::Face::parse(&bytes, index).is_ok_and(|face| {
+                        SC_COVERAGE_PROBE.iter().all(|&ch| {
+                            face.glyph_index(ch).is_some_and(|id| id.0 != 0)
+                        })
+                    })
+                })
+            })
+            .unwrap_or(0);
+        Self::load_bytes(bytes, face_index)
     }
 
     /// Unique missing printable codepoints, in deterministic order. This is a
@@ -621,5 +659,192 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         assert!(FontProvider::load_bytes(bytes.clone(), 0).is_ok());
         assert!(FontProvider::load_bytes(bytes, u32::MAX).is_err());
+    }
+
+    fn build_synthetic_ttf(chars: &str, advance_width: u16) -> Vec<u8> {
+        let mut unique: Vec<u32> = chars
+            .chars()
+            .map(u32::from)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        unique.sort_unstable();
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&10u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        let sub_len = 16u32 + (unique.len() as u32) * 12;
+        cmap.extend_from_slice(&12u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&(unique.len() as u32).to_be_bytes());
+        for cp in unique {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&1u32.to_be_bytes());
+        }
+
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes());
+        for bound in [100i16, 100, 700, 700] {
+            glyf.extend_from_slice(&bound.to_be_bytes());
+        }
+        glyf.extend_from_slice(&3u16.to_be_bytes());
+        glyf.extend_from_slice(&0u16.to_be_bytes());
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        for dx in [100i16, 600, 0, -600] {
+            glyf.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [100i16, 0, 600, 0] {
+            glyf.extend_from_slice(&dy.to_be_bytes());
+        }
+        assert_eq!(glyf.len(), 34);
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&100i16.to_be_bytes());
+        head[38..40].copy_from_slice(&100i16.to_be_bytes());
+        head[40..42].copy_from_slice(&700i16.to_be_bytes());
+        head[42..44].copy_from_slice(&700i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&880i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-120i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&advance_width.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::with_capacity(8);
+        hmtx.extend_from_slice(&advance_width.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&advance_width.to_be_bytes());
+        hmtx.extend_from_slice(&100i16.to_be_bytes());
+
+        let mut loca = Vec::with_capacity(6);
+        for offset in [0u16, 0, (glyf.len() / 2) as u16] {
+            loca.extend_from_slice(&offset.to_be_bytes());
+        }
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let tables: [(&[u8; 4], Vec<u8>); 8] = [
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"post", post),
+        ];
+
+        let num_tables = tables.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&128u16.to_be_bytes());
+        out.extend_from_slice(&3u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut offset = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    fn build_synthetic_ttc(faces: &[Vec<u8>]) -> Vec<u8> {
+        let header_len = 12 + faces.len() * 4;
+        let mut offsets = Vec::with_capacity(faces.len());
+        let mut cursor = header_len;
+        for face in faces {
+            offsets.push(cursor);
+            cursor += (face.len() + 3) & !3;
+        }
+        let mut out = Vec::with_capacity(cursor);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        for &off in &offsets {
+            out.extend_from_slice(&(off as u32).to_be_bytes());
+        }
+        for (face, &base) in faces.iter().zip(&offsets) {
+            let mut shifted = face.clone();
+            let count = u16::from_be_bytes([shifted[4], shifted[5]]) as usize;
+            for i in 0..count {
+                let rec = 12 + i * 16;
+                let table_off =
+                    u32::from_be_bytes(shifted[rec + 8..rec + 12].try_into().unwrap());
+                shifted[rec + 8..rec + 12]
+                    .copy_from_slice(&(table_off + base as u32).to_be_bytes());
+            }
+            out.extend_from_slice(&shifted);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sc_coverage_probe_accepts_full_sc_and_rejects_subset_and_jp_fonts() {
+        assert_eq!(SC_COVERAGE_PROBE.len(), 24);
+        let probe_str: String = SC_COVERAGE_PROBE.iter().collect();
+
+        let full_sc = FontProvider::load_bytes(
+            build_synthetic_ttf(&format!("A{probe_str}鱼烧"), 900),
+            0,
+        )
+        .unwrap();
+        assert!(font_supports_sc(&full_sc));
+
+        // Covers common SC chars + 鱼烧, but missing 鲷 (U+9CB7) and 邋 (U+908B).
+        let subset_str: String = SC_COVERAGE_PROBE
+            .iter()
+            .copied()
+            .filter(|&ch| ch != '鲷' && ch != '邋')
+            .collect();
+        let subset_sc = FontProvider::load_bytes(
+            build_synthetic_ttf(&format!("A{subset_str}鱼烧"), 850),
+            0,
+        )
+        .unwrap();
+        assert!(!font_supports_sc(&subset_sc));
+
+        let jp_only =
+            FontProvider::load_bytes(build_synthetic_ttf("A日本語あいう漢字", 800), 0).unwrap();
+        assert!(!font_supports_sc(&jp_only));
+
+        // Multi-face TTC: face 0 is JP-only, face 1 is full SC -> prefers face 1.
+        let ttc_bytes = build_synthetic_ttc(&[
+            build_synthetic_ttf("A日本語あいう", 800),
+            build_synthetic_ttf(&format!("A{probe_str}"), 920),
+        ]);
+        let selected = FontProvider::load_bytes_preferring_sc(ttc_bytes).unwrap();
+        assert!(font_supports_sc(&selected));
+        assert_eq!(selected.h_advance_unscaled(selected.glyph_id('鲷')), 920.0);
     }
 }

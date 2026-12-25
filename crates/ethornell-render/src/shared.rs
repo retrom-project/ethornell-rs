@@ -332,10 +332,7 @@ pub fn load_system_cjk_font() -> Result<FontArc> {
 pub fn load_text_font(requested: Option<std::ffi::OsString>) -> Result<FontArc> {
     if let Some(path) = requested {
         let path = std::path::PathBuf::from(path);
-        match std::fs::read(&path)
-            .map_err(|err| err.to_string())
-            .and_then(|bytes| FontArc::try_from_vec(bytes).map_err(|err| err.to_string()))
-        {
+        match FontProvider::load_file(&path, 0) {
             Ok(font) => {
                 tracing::info!(path = %path.display(), "loaded text font from ETHORNELL_FONT");
                 return Ok(font);

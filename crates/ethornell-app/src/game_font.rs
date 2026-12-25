@@ -19,6 +19,23 @@ fn font_directory(name: &str) -> bool {
 }
 
 pub(super) fn load(root: &Path, required: &str, allow_partial: bool) -> Option<FontArc> {
+    load_inner(root, required, allow_partial, false)
+}
+
+pub(super) fn load_for_cjk_priority(
+    root: &Path,
+    required: &str,
+    allow_partial: bool,
+) -> Option<FontArc> {
+    load_inner(root, required, allow_partial, true)
+}
+
+fn load_inner(
+    root: &Path,
+    required: &str,
+    allow_partial: bool,
+    prefer_sc: bool,
+) -> Option<FontArc> {
     let policy = file_policy::active();
     let mut names = if let Some(policy) = &policy {
         let mut names = policy
@@ -71,6 +88,7 @@ pub(super) fn load(root: &Path, required: &str, allow_partial: bool) -> Option<F
     names.retain(|name| font_name(name));
     names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
     let mut remaining = 64 * 1024 * 1024u64;
+    let mut required_match = None;
     let mut partial = None;
     for name in names.into_iter().take(128) {
         let limit = remaining.min(32 * 1024 * 1024);
@@ -104,12 +122,36 @@ pub(super) fn load(root: &Path, required: &str, allow_partial: bool) -> Option<F
             continue;
         };
         remaining -= bytes.len() as u64;
-        // Match the web's game-folder policy: collection face zero. A host
+        // Match the web's game-folder policy: collection face zero unless CJK
+        // priority probes for a Simplified Chinese collection face. A host
         // explicitly selecting another face still uses HostConfig instead.
-        let Ok(font) = ethornell_render::FontProvider::load_bytes(bytes, 0) else {
+        let loaded = if prefer_sc {
+            ethornell_render::FontProvider::load_bytes_preferring_sc(bytes)
+        } else {
+            ethornell_render::FontProvider::load_bytes(bytes, 0)
+        };
+        let Ok(font) = loaded else {
             tracing::warn!(name, "invalid game font; trying the next candidate");
             continue;
         };
+        if prefer_sc {
+            if ethornell_render::font_supports_sc(&font) {
+                tracing::info!(name, "loaded game-folder SC font");
+                return Some(font);
+            }
+            if required_match.is_none()
+                && ethornell_render::FontProvider::missing_glyphs(&font, required).is_empty()
+            {
+                required_match = Some(font);
+            } else if partial.is_none() {
+                partial = Some(font);
+            }
+            tracing::warn!(
+                name,
+                "game font lacks full SC coverage; checking remaining candidates"
+            );
+            continue;
+        }
         if ethornell_render::FontProvider::missing_glyphs(&font, required).is_empty() {
             tracing::info!(name, "loaded game-folder font");
             return Some(font);
@@ -119,7 +161,7 @@ pub(super) fn load(root: &Path, required: &str, allow_partial: bool) -> Option<F
         }
         tracing::warn!(name, "game font lacks the session's required glyphs");
     }
-    partial
+    required_match.or(partial)
 }
 
 #[cfg(test)]
