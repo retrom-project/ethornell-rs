@@ -1,4 +1,7 @@
 pub mod clock;
+pub mod text_hook;
+
+pub use text_hook::TextHook;
 
 use std::path::{Path, PathBuf};
 

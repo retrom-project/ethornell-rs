@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import {create} from './bridge.mjs';
 import {attachInput} from './input.mjs';
 import {MAX_DIRECT_READ_BYTES, readDirectChunked} from './direct-read.mjs';
@@ -176,6 +177,61 @@ test('overlayRoots filters inactive metadata, prioritizes active overlay files, 
 test('rejects invalid traversal overlayRoots before starting worker',async t=>{
   const e=environment(t,async()=>new Uint8Array(4),{overlayRoots:['../escape']});
   await assert.rejects(()=>create(e.options),/BGI_OVERLAY_ROOTS_INVALID/);
+});
+test('forwards and transfers cloned Uint8Array subarray and ArrayBuffer textHook without neutering caller',async t=>{
+  const backing=new Uint8Array([0,0,0x52,0x54,0x58,0x54,0x54,0x48,0x4b,0x31,99]);
+  const slice=backing.subarray(2,10);
+  const e1=environment(t,async()=>new Uint8Array(4),{textHook:slice});
+  const game1=await create(e1.options);
+  const startMsg1=e1.worker().messages.find(m=>m.type==='start');
+  assert.ok(startMsg1.textHook instanceof ArrayBuffer);
+  assert.notEqual(startMsg1.textHook,backing.buffer);
+  assert.deepEqual([...new Uint8Array(startMsg1.textHook)],[0x52,0x54,0x58,0x54,0x54,0x48,0x4b,0x31]);
+  assert.ok(e1.worker().transfers[0].includes(startMsg1.textHook));
+  assert.equal(slice.byteLength,8);
+  await game1.close();
+
+  const rawBuf=new Uint8Array([1,2,3,4]).buffer;
+  const e2=environment(t,async()=>new Uint8Array(4),{textHook:rawBuf});
+  const game2=await create(e2.options);
+  const startMsg2=e2.worker().messages.find(m=>m.type==='start');
+  assert.ok(startMsg2.textHook instanceof ArrayBuffer);
+  assert.notEqual(startMsg2.textHook,rawBuf);
+  assert.deepEqual([...new Uint8Array(startMsg2.textHook)],[1,2,3,4]);
+  assert.ok(e2.worker().transfers[0].includes(startMsg2.textHook));
+  assert.equal(rawBuf.byteLength,4);
+  await game2.close();
+
+  const e3=environment(t,async()=>new Uint8Array(4),{textHook:new Uint8Array(0)});
+  const game3=await create(e3.options);
+  const startMsg3=e3.worker().messages.find(m=>m.type==='start');
+  assert.equal(startMsg3.textHook,null);
+  await game3.close();
+});
+test('rejects invalid textHook option type before starting worker',async t=>{
+  const e=environment(t,async()=>new Uint8Array(4),{textHook:'RTXTTHK1'});
+  await assert.rejects(()=>create(e.options),/BGI_TEXT_HOOK_INVALID/);
+});
+test('accepts cross-realm Uint8Array and ArrayBuffer textHook payloads',async t=>{
+  const foreignU8=vm.runInNewContext('new Uint8Array([0x52,0x54,0x58,0x54,0x54,0x48,0x4b,0x31])');
+  assert.equal(foreignU8 instanceof Uint8Array,false);
+  const e1=environment(t,async()=>new Uint8Array(4),{textHook:foreignU8});
+  const game1=await create(e1.options);
+  const startMsg1=e1.worker().messages.find(m=>m.type==='start');
+  assert.ok(startMsg1.textHook instanceof ArrayBuffer);
+  assert.deepEqual([...new Uint8Array(startMsg1.textHook)],[0x52,0x54,0x58,0x54,0x54,0x48,0x4b,0x31]);
+  assert.ok(e1.worker().transfers[0].includes(startMsg1.textHook));
+  await game1.close();
+
+  const foreignBuf=vm.runInNewContext('new Uint8Array([9,8,7,6]).buffer');
+  assert.equal(foreignBuf instanceof ArrayBuffer,false);
+  const e2=environment(t,async()=>new Uint8Array(4),{textHook:foreignBuf});
+  const game2=await create(e2.options);
+  const startMsg2=e2.worker().messages.find(m=>m.type==='start');
+  assert.ok(startMsg2.textHook instanceof ArrayBuffer);
+  assert.deepEqual([...new Uint8Array(startMsg2.textHook)],[9,8,7,6]);
+  assert.ok(e2.worker().transfers[0].includes(startMsg2.textHook));
+  await game2.close();
 });
 test('early startup failure surfaces readable reason to onFailure and rejects create cleanly',async t=>{
   const e=environment(t,async()=>new Uint8Array(4));

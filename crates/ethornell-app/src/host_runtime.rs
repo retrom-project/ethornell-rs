@@ -98,6 +98,8 @@ pub struct HostConfig {
     pub overlay_font_data: Option<Vec<u8>>,
     /// Ordered relative overlay root prefixes (earlier entry = highest priority).
     pub overlay_roots: Vec<String>,
+    /// Optional binary `RTXTTHK1` text-hook table for zero-latency in-core translation.
+    pub text_hook: Option<Vec<u8>>,
     pub font_face_index: u32,
     pub gbk: bool,
     pub text_encoding: Option<crate::TextEncoding>,
@@ -318,44 +320,77 @@ impl HostRuntime {
         } else if config.gbk && encoding.nls.is_none() {
             encoding.nls = Some(TextEncoding::Gbk);
         }
-        let base_font = match (config.font_data, config.font_path.as_deref()) {
-            (Some(bytes), _) => {
-                ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?
-            }
-            (None, Some(path)) => {
-                ethornell_render::FontProvider::load_file(path, config.font_face_index)?
-            }
+        let text_hook = match config.text_hook {
+            Some(bytes) => Some(std::sync::Arc::new(ethornell_core::TextHook::parse(&bytes)?)),
+            None => None,
+        };
+        let cjk_font_priority = text_hook
+            .as_ref()
+            .is_some_and(|hook| hook.font_priority());
+        let (base_font, base_fallback) = match (config.font_data, config.font_path.as_deref()) {
+            (Some(bytes), _) => (
+                ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?,
+                None,
+            ),
+            (None, Some(path)) => (
+                ethornell_render::FontProvider::load_file(path, config.font_face_index)?,
+                None,
+            ),
             (None, None) => {
-                let required = if encoding.use_cjk_font() {
+                let required = if cjk_font_priority || encoding.use_cjk_font() {
                     "A日本語中文简体繁體"
                 } else {
                     "A日本語中文"
                 };
                 let game_font = file_policy::scope(&policy, || {
-                    game_font::load(&policy.resource, required, cfg!(target_os = "ios"))
+                    if cjk_font_priority {
+                        game_font::load_for_cjk_priority(
+                            &policy.resource,
+                            required,
+                            cfg!(target_os = "ios"),
+                        )
+                    } else {
+                        game_font::load(&policy.resource, required, cfg!(target_os = "ios"))
+                    }
                 });
-                match game_font {
-                    Some(font) => font,
+                select_base_fonts(cjk_font_priority, game_font, || {
                     #[cfg(target_os = "ios")]
-                    None => FontFallback::ios_primary(encoding.scenario() == encoding_rs::GBK)?,
+                    {
+                        FontFallback::ios_primary(
+                            cjk_font_priority || encoding.scenario() == encoding_rs::GBK,
+                        )
+                    }
                     #[cfg(not(target_os = "ios"))]
-                    None => ethornell_render::FontProvider::load_system_for_text_preferring(
-                        &[crate::native_user::STOCK_FONT_FACES[0]],
-                        required,
-                    )?,
-                }
+                    {
+                        if cjk_font_priority {
+                            let mut sc_required = String::from("A");
+                            sc_required.extend(ethornell_render::SC_COVERAGE_PROBE.iter().copied());
+                            ethornell_render::FontProvider::load_system_for_text_preferring(
+                                &[crate::native_user::STOCK_FONT_FACES[0]],
+                                &sc_required,
+                            )
+                            .or_else(|_| {
+                                ethornell_render::FontProvider::load_system_for_text_preferring(
+                                    &[crate::native_user::STOCK_FONT_FACES[0]],
+                                    required,
+                                )
+                            })
+                        } else {
+                            ethornell_render::FontProvider::load_system_for_text_preferring(
+                                &[crate::native_user::STOCK_FONT_FACES[0]],
+                                required,
+                            )
+                        }
+                    }
+                })?
             }
         };
-        let (font, fallback_font) = match config.overlay_font_data {
-            Some(bytes) => match ethornell_render::FontProvider::load_bytes(bytes, 0) {
-                Ok(overlay_font) => (overlay_font, Some(base_font)),
-                Err(error) => {
-                    tracing::warn!(%error, "invalid overlay font; falling back to default font");
-                    (base_font, None)
-                }
-            },
-            None => (base_font, None),
-        };
+        let (font, fallback_font) = apply_overlay_font(
+            base_font,
+            base_fallback,
+            config.overlay_font_data,
+            cjk_font_priority,
+        );
         let font_fallback = if fallback_font.is_some() {
             FontFallback::with_fallback_font(config.strict, fallback_font.clone())
         } else {
@@ -395,6 +430,7 @@ impl HostRuntime {
             })
         })?;
         runtime.use_host_clock();
+        runtime.api.set_text_hook(text_hook);
         // Hosted web/mobile canvases resize dynamically to any BGI display mode
         // and scale into the host viewport, so expose at least a 1080p virtual
         // desktop to Sys81:0E before scripts pick their startup resolution.
@@ -1299,6 +1335,63 @@ impl RuntimeEngine {
     }
 }
 
+fn select_base_fonts<F>(
+    cjk_font_priority: bool,
+    game_font: Option<FontArc>,
+    load_system_cjk: F,
+) -> Result<(FontArc, Option<FontArc>)>
+where
+    F: FnOnce() -> Result<FontArc>,
+{
+    if cjk_font_priority {
+        if let Some(gf) = game_font {
+            if ethornell_render::font_supports_sc(&gf) {
+                return Ok((gf, load_system_cjk().ok()));
+            }
+            return match load_system_cjk() {
+                Ok(system) => Ok((system, Some(gf))),
+                Err(_) => Ok((gf, None)),
+            };
+        }
+        return Ok((load_system_cjk()?, None));
+    }
+    match game_font {
+        Some(font) => Ok((font, None)),
+        None => Ok((load_system_cjk()?, None)),
+    }
+}
+
+fn apply_overlay_font(
+    base_font: FontArc,
+    base_fallback: Option<FontArc>,
+    overlay_font_data: Option<Vec<u8>>,
+    cjk_font_priority: bool,
+) -> (FontArc, Option<FontArc>) {
+    match overlay_font_data {
+        Some(bytes) => {
+            let loaded = if cjk_font_priority {
+                ethornell_render::FontProvider::load_bytes_preferring_sc(bytes)
+            } else {
+                ethornell_render::FontProvider::load_bytes(bytes, 0)
+            };
+            match loaded {
+                Ok(overlay_font) => {
+                    if cjk_font_priority && !ethornell_render::font_supports_sc(&overlay_font) {
+                        (base_font, Some(overlay_font))
+                    } else {
+                        (overlay_font, Some(base_font))
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "invalid overlay font; falling back to default font");
+                    (base_font, base_fallback)
+                }
+            }
+        }
+        None => (base_font, base_fallback),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1475,6 +1568,7 @@ mod tests {
                 font_data: None,
                 overlay_font_data: None,
                 overlay_roots: Vec::new(),
+                text_hook: None,
                 font_face_index: 0,
                 gbk: false,
                 text_encoding: None,
@@ -1577,6 +1671,7 @@ mod tests {
                 font_data: None,
                 overlay_font_data: None,
                 overlay_roots: Vec::new(),
+                text_hook: None,
                 font_face_index: 0,
                 gbk: true,
                 text_encoding: None,
@@ -1863,6 +1958,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk,
             text_encoding: None,
@@ -2199,6 +2295,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::Auto),
@@ -2226,6 +2323,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: vec![".retrom/patches/chs".into()],
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::Auto),
@@ -2299,6 +2397,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::ShiftJis),
@@ -2401,6 +2500,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::ShiftJis),
@@ -2464,6 +2564,7 @@ mod tests {
             font_data: None,
             overlay_font_data: None,
             overlay_roots: Vec::new(),
+            text_hook: None,
             font_face_index: 0,
             gbk: false,
             text_encoding: Some(crate::TextEncoding::ShiftJis),
@@ -2508,6 +2609,542 @@ mod tests {
             sentinel_event.text
         );
         drop(sentinel_host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn text_hook_font_priority_keeps_cjk_base_font_primary_and_survives_restart() {
+        use ab_glyph::Font;
+        static N: AtomicU64 = AtomicU64::new(0);
+        fn make_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PackFile    ");
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            let mut offset = 0u32;
+            for (name, data) in entries {
+                let mut entry = [0u8; 32];
+                entry[..name.len()].copy_from_slice(name.as_bytes());
+                entry[16..20].copy_from_slice(&offset.to_le_bytes());
+                entry[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&entry);
+                offset += data.len() as u32;
+            }
+            for (_, data) in entries {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+        fn encode_hook(font_priority: bool, by_text: &[(&str, &str)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&u32::from(font_priority).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // speakers
+            out.extend_from_slice(&0u32.to_le_bytes()); // by_id
+            out.extend_from_slice(&(by_text.len() as u32).to_le_bytes());
+            for &(key, val) in by_text {
+                out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                out.extend_from_slice(key.as_bytes());
+                out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                out.extend_from_slice(val.as_bytes());
+            }
+            out
+        }
+        fn strip_cmap(bytes: &[u8]) -> Vec<u8> {
+            let mut copy = bytes.to_vec();
+            let face = if copy.starts_with(b"ttcf") {
+                u32::from_be_bytes(copy[12..16].try_into().unwrap()) as usize
+            } else {
+                0
+            };
+            let tables = u16::from_be_bytes(copy[face + 4..face + 6].try_into().unwrap()) as usize;
+            let cmap = (0..tables)
+                .map(|index| face + 12 + index * 16)
+                .find(|offset| &copy[*offset..*offset + 4] == b"cmap")
+                .expect("cmap table");
+            let cmap_offset =
+                u32::from_be_bytes(copy[cmap + 8..cmap + 12].try_into().unwrap()) as usize;
+            copy[cmap_offset + 2..cmap_offset + 4].copy_from_slice(&[0, 0]);
+            copy
+        }
+
+        let base_font = std::env::var_os("ETHORNELL_FONT")
+            .and_then(|path| ethornell_render::FontProvider::load_file(Path::new(&path), 0).ok())
+            .or_else(|| ethornell_render::FontProvider::load_system_cjk_font().ok())
+            .or_else(|| {
+                ethornell_render::FontProvider::load_system_for_text_preferring(&[], "A").ok()
+            })
+            .expect("usable test font");
+        assert_ne!(base_font.glyph_id('A').0, 0);
+        let base_bytes = base_font.font_data().to_vec();
+        let overlay_bytes = strip_cmap(&base_bytes);
+
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-text-hook-font-priority-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let resource = root.join("resource");
+        let user_default = root.join("user-default");
+        let user_priority = root.join("user-priority");
+        std::fs::create_dir_all(&resource).unwrap();
+        std::fs::create_dir_all(&user_default).unwrap();
+        std::fs::create_dir_all(&user_priority).unwrap();
+        std::fs::write(
+            resource.join("system.arc"),
+            make_pack(&[("ipl._bp", &[0x80, 0x6a, 0x17])]),
+        )
+        .unwrap();
+
+        // Invalid RTXTTHK1 payload is rejected cleanly.
+        assert!(HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: user_default.clone(),
+            font_path: None,
+            font_data: Some(base_bytes.clone()),
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
+            text_hook: Some(b"BADMAGIC".to_vec()),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .is_err());
+
+        // Without font_priority: overlay font is primary, base font is fallback.
+        let host_default = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: user_default,
+            font_path: None,
+            font_data: Some(base_bytes.clone()),
+            overlay_font_data: Some(overlay_bytes.clone()),
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(false, &[("hello", "你好")])),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(host_default.font().glyph_id('A').0, 0);
+        assert_ne!(host_default.fallback_font().unwrap().glyph_id('A').0, 0);
+        assert_eq!(
+            host_default.runtime.api.resolve_hook_text("hello").as_ref(),
+            "你好"
+        );
+        drop(host_default);
+
+        // With font_priority: bundled CJK base font stays primary, overlay font is demoted to fallback.
+        let mut host_priority = HostRuntime::create(HostConfig {
+            resource_root: resource,
+            user_root: user_priority,
+            font_path: None,
+            font_data: Some(base_bytes),
+            overlay_font_data: Some(overlay_bytes),
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(true, &[("hello", "你好")])),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_ne!(host_priority.font().glyph_id('A').0, 0);
+        assert_eq!(host_priority.fallback_font().unwrap().glyph_id('A').0, 0);
+        assert_eq!(
+            host_priority.runtime.api.resolve_hook_text("hello").as_ref(),
+            "你好"
+        );
+
+        // Verify text_hook is preserved across in-process bootstrap restart.
+        host_priority.runtime.api.native_system.bootstrap_request =
+            Some((None, "system.arc".into(), "ipl._bp".into()));
+        let restarted = host_priority.scope(|h| h.runtime.take_restart()).unwrap();
+        assert_eq!(restarted.api.resolve_hook_text("hello").as_ref(), "你好");
+
+        drop(host_priority);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn text_hook_font_priority_probes_sc_coverage_for_overlay_and_game_fonts() {
+        use ab_glyph::Font;
+        use std::collections::BTreeSet;
+        static N: AtomicU64 = AtomicU64::new(0);
+
+        const ANOMALY_STRINGS: &[&str] = &[
+            "鲷鱼烧",
+            "邋遢",
+            "【Retrom外置简中】ONScripter-Yuri",
+            "『你从以前起就有一位未婚妻。』",
+            "「…欢迎光临星象馆」",
+        ];
+
+        fn make_pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PackFile    ");
+            out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            let mut offset = 0u32;
+            for (name, data) in entries {
+                let mut entry = [0u8; 32];
+                entry[..name.len()].copy_from_slice(name.as_bytes());
+                entry[16..20].copy_from_slice(&offset.to_le_bytes());
+                entry[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&entry);
+                offset += data.len() as u32;
+            }
+            for (_, data) in entries {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+
+        fn encode_hook(font_priority: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&u32::from(font_priority).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out
+        }
+
+        fn build_synthetic_ttf(chars: &str, advance_width: u16) -> Vec<u8> {
+            let unique: Vec<u32> = chars
+                .chars()
+                .map(u32::from)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+            cmap.extend_from_slice(&1u16.to_be_bytes());
+            cmap.extend_from_slice(&3u16.to_be_bytes());
+            cmap.extend_from_slice(&10u16.to_be_bytes());
+            cmap.extend_from_slice(&12u32.to_be_bytes());
+            let sub_len = 16u32 + (unique.len() as u32) * 12;
+            cmap.extend_from_slice(&12u16.to_be_bytes());
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+            cmap.extend_from_slice(&sub_len.to_be_bytes());
+            cmap.extend_from_slice(&0u32.to_be_bytes());
+            cmap.extend_from_slice(&(unique.len() as u32).to_be_bytes());
+            for cp in unique {
+                cmap.extend_from_slice(&cp.to_be_bytes());
+                cmap.extend_from_slice(&cp.to_be_bytes());
+                cmap.extend_from_slice(&1u32.to_be_bytes());
+            }
+
+            let mut glyf = Vec::new();
+            glyf.extend_from_slice(&1i16.to_be_bytes());
+            for bound in [100i16, 100, 700, 700] {
+                glyf.extend_from_slice(&bound.to_be_bytes());
+            }
+            glyf.extend_from_slice(&3u16.to_be_bytes());
+            glyf.extend_from_slice(&0u16.to_be_bytes());
+            glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+            for dx in [100i16, 600, 0, -600] {
+                glyf.extend_from_slice(&dx.to_be_bytes());
+            }
+            for dy in [100i16, 0, 600, 0] {
+                glyf.extend_from_slice(&dy.to_be_bytes());
+            }
+
+            let mut head = vec![0u8; 54];
+            head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+            head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+            head[36..38].copy_from_slice(&100i16.to_be_bytes());
+            head[38..40].copy_from_slice(&100i16.to_be_bytes());
+            head[40..42].copy_from_slice(&700i16.to_be_bytes());
+            head[42..44].copy_from_slice(&700i16.to_be_bytes());
+
+            let mut hhea = vec![0u8; 36];
+            hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            hhea[4..6].copy_from_slice(&880i16.to_be_bytes());
+            hhea[6..8].copy_from_slice(&(-120i16).to_be_bytes());
+            hhea[10..12].copy_from_slice(&advance_width.to_be_bytes());
+            hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+            let mut hmtx = Vec::with_capacity(8);
+            hmtx.extend_from_slice(&advance_width.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+            hmtx.extend_from_slice(&advance_width.to_be_bytes());
+            hmtx.extend_from_slice(&100i16.to_be_bytes());
+
+            let mut loca = Vec::with_capacity(6);
+            for offset in [0u16, 0, (glyf.len() / 2) as u16] {
+                loca.extend_from_slice(&offset.to_be_bytes());
+            }
+
+            let mut maxp = vec![0u8; 32];
+            maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+            maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+            maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+            let mut post = vec![0u8; 32];
+            post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+            let tables: [(&[u8; 4], Vec<u8>); 8] = [
+                (b"cmap", cmap),
+                (b"glyf", glyf),
+                (b"head", head),
+                (b"hhea", hhea),
+                (b"hmtx", hmtx),
+                (b"loca", loca),
+                (b"maxp", maxp),
+                (b"post", post),
+            ];
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+            out.extend_from_slice(&128u16.to_be_bytes());
+            out.extend_from_slice(&3u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            let mut offset = 12usize + tables.len() * 16;
+            for (tag, data) in &tables {
+                out.extend_from_slice(*tag);
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&(offset as u32).to_be_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                offset += (data.len() + 3) & !3;
+            }
+            for (_, data) in &tables {
+                out.extend_from_slice(data);
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+            }
+            out
+        }
+
+        fn assert_anomaly_strings_resolve_cleanly(
+            primary: &FontArc,
+            fallback_font: Option<FontArc>,
+        ) {
+            let fallback = FontFallback::with_fallback_font(true, fallback_font);
+            for text in ANOMALY_STRINGS {
+                for ch in text.chars() {
+                    let resolved = fallback.resolve(primary, ch);
+                    assert!(
+                        !resolved.missing,
+                        "missing glyph for {ch:?} (U+{:04X}) in {text:?}",
+                        ch as u32
+                    );
+                    assert_ne!(resolved.id.0, 0, "zero glyph id for {ch:?}");
+                    if !ch.is_whitespace() {
+                        let glyph = resolved.id.with_scale_and_position(
+                            resolved.scale(24.0),
+                            ab_glyph::point(0.0, 20.0),
+                        );
+                        let outlined = resolved
+                            .font
+                            .outline_glyph(glyph)
+                            .unwrap_or_else(|| panic!("no outline for {ch:?} in {text:?}"));
+                        let mut inked = 0usize;
+                        outlined.draw(|_, _, cov| {
+                            if cov > 0.0 {
+                                inked += 1;
+                            }
+                        });
+                        assert!(inked > 0, "empty rasterization for {ch:?} in {text:?}");
+                    }
+                }
+            }
+        }
+
+        let probe_str: String = ethornell_render::SC_COVERAGE_PROBE.iter().collect();
+        let all_anomaly: String = ANOMALY_STRINGS.concat();
+        let host_cjk_chars = format!("A日本語中文简体繁體?{probe_str}{all_anomaly}");
+        let full_sc_chars = format!("A?{probe_str}鲷鱼烧邋遢『你从以前起就有一位未婚妻。』");
+        let subset_sc_chars: String = format!(
+            "A日本語中文简体繁體鱼烧?{}",
+            ethornell_render::SC_COVERAGE_PROBE
+                .iter()
+                .copied()
+                .filter(|&ch| ch != '鲷' && ch != '邋')
+                .collect::<String>()
+        );
+        let jp_only_chars = "A日本語あいうえお漢字?";
+
+        // Distinct advance widths uniquely identify each synthetic face.
+        let host_cjk_bytes = build_synthetic_ttf(&host_cjk_chars, 1000);
+        let full_sc_bytes = build_synthetic_ttf(&full_sc_chars, 920);
+        let subset_sc_bytes = build_synthetic_ttf(&subset_sc_chars, 860);
+        let jp_only_bytes = build_synthetic_ttf(jp_only_chars, 800);
+
+        let host_cjk_font =
+            ethornell_render::FontProvider::load_bytes(host_cjk_bytes.clone(), 0).unwrap();
+        let full_sc_font =
+            ethornell_render::FontProvider::load_bytes(full_sc_bytes.clone(), 0).unwrap();
+        let subset_sc_font =
+            ethornell_render::FontProvider::load_bytes(subset_sc_bytes.clone(), 0).unwrap();
+        let jp_only_font =
+            ethornell_render::FontProvider::load_bytes(jp_only_bytes.clone(), 0).unwrap();
+
+        assert!(ethornell_render::font_supports_sc(&host_cjk_font));
+        assert!(ethornell_render::font_supports_sc(&full_sc_font));
+        assert!(!ethornell_render::font_supports_sc(&subset_sc_font));
+        assert!(!ethornell_render::font_supports_sc(&jp_only_font));
+
+        let advance_of = |font: &FontArc, ch: char| font.h_advance_unscaled(font.glyph_id(ch));
+
+        // 1. Direct game_font selection via select_base_fonts (native/package path):
+        // (a) Full-SC game_font preserved as primary, system_cjk kept as fallback.
+        let (primary, fallback) = select_base_fonts(true, Some(full_sc_font.clone()), || {
+            Ok(host_cjk_font.clone())
+        })
+        .unwrap();
+        assert_eq!(advance_of(&primary, '鲷'), 920.0);
+        assert_eq!(advance_of(fallback.as_ref().unwrap(), '鲷'), 1000.0);
+        assert_anomaly_strings_resolve_cleanly(&primary, fallback);
+
+        // (b) Subsetted SC game_font (missing 鲷/邋) rejected -> switches to system_cjk primary.
+        let (primary, fallback) = select_base_fonts(true, Some(subset_sc_font.clone()), || {
+            Ok(host_cjk_font.clone())
+        })
+        .unwrap();
+        assert_eq!(advance_of(&primary, '鲷'), 1000.0);
+        assert_eq!(advance_of(fallback.as_ref().unwrap(), '鱼'), 860.0);
+        assert_anomaly_strings_resolve_cleanly(&primary, fallback);
+
+        // (c) Non-SC (JP-only) game_font rejected -> switches to system_cjk primary.
+        let (primary, fallback) = select_base_fonts(true, Some(jp_only_font.clone()), || {
+            Ok(host_cjk_font.clone())
+        })
+        .unwrap();
+        assert_eq!(advance_of(&primary, '鲷'), 1000.0);
+        assert_eq!(advance_of(fallback.as_ref().unwrap(), '日'), 800.0);
+        assert_anomaly_strings_resolve_cleanly(&primary, fallback);
+
+        // 2. End-to-end HostRuntime::create with overlay_font_data + game_font directory loading:
+        let root = std::env::temp_dir().join(format!(
+            "ethornell-sc-probe-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let resource = root.join("resource");
+        std::fs::create_dir_all(&resource).unwrap();
+        std::fs::write(
+            resource.join("system.arc"),
+            make_pack(&[("ipl._bp", &[0x80, 0x6a, 0x17])]),
+        )
+        .unwrap();
+
+        let make_user = |label: &str| {
+            let dir = root.join(label);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+
+        // (a) Full-SC overlay_font preserved as primary under cjk_font_priority=true,
+        // with base_font kept as fallback for any extra glyphs like 「…欢迎光临星象馆」.
+        let host_full = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: make_user("user-overlay-full"),
+            font_path: None,
+            font_data: Some(host_cjk_bytes.clone()),
+            overlay_font_data: Some(full_sc_bytes.clone()),
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(true)),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(advance_of(&host_full.font(), '鲷'), 920.0);
+        assert_eq!(advance_of(&host_full.fallback_font().unwrap(), '鲷'), 1000.0);
+        assert_anomaly_strings_resolve_cleanly(&host_full.font(), host_full.fallback_font());
+        drop(host_full);
+
+        // (b) Subsetted SC overlay_font (missing 鲷/邋) rejected -> base_font stays primary.
+        let host_subset = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: make_user("user-overlay-subset"),
+            font_path: None,
+            font_data: Some(host_cjk_bytes.clone()),
+            overlay_font_data: Some(subset_sc_bytes.clone()),
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(true)),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(advance_of(&host_subset.font(), '鲷'), 1000.0);
+        assert_eq!(advance_of(&host_subset.fallback_font().unwrap(), '鱼'), 860.0);
+        assert_anomaly_strings_resolve_cleanly(&host_subset.font(), host_subset.fallback_font());
+        drop(host_subset);
+
+        // (c) Non-SC (JP-only) overlay_font rejected -> base_font stays primary.
+        let host_jp = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: make_user("user-overlay-jp"),
+            font_path: None,
+            font_data: Some(host_cjk_bytes),
+            overlay_font_data: Some(jp_only_bytes.clone()),
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(true)),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(advance_of(&host_jp.font(), '鲷'), 1000.0);
+        assert_eq!(advance_of(&host_jp.fallback_font().unwrap(), '日'), 800.0);
+        assert_anomaly_strings_resolve_cleanly(&host_jp.font(), host_jp.fallback_font());
+        drop(host_jp);
+
+        // (d) Game-folder font discovery under cjk_font_priority=true: skips alphabetically
+        // earlier subsetted/JP fonts and preserves a full-SC game font as primary.
+        std::fs::write(resource.join("00_subset.ttf"), &subset_sc_bytes).unwrap();
+        std::fs::write(resource.join("01_jp.ttf"), &jp_only_bytes).unwrap();
+        std::fs::write(resource.join("02_full_sc.ttf"), &full_sc_bytes).unwrap();
+        let host_pkg_full = HostRuntime::create(HostConfig {
+            resource_root: resource.clone(),
+            user_root: make_user("user-pkg-full"),
+            font_path: None,
+            font_data: None,
+            overlay_font_data: None,
+            overlay_roots: Vec::new(),
+            text_hook: Some(encode_hook(true)),
+            font_face_index: 0,
+            gbk: false,
+            text_encoding: Some(crate::TextEncoding::ShiftJis),
+            backend: 0,
+            strict: false,
+            trace: false,
+            silent: true,
+        })
+        .unwrap();
+        assert_eq!(advance_of(&host_pkg_full.font(), '鲷'), 920.0);
+        assert!(ethornell_render::font_supports_sc(&host_pkg_full.font()));
+        drop(host_pkg_full);
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -77,7 +77,7 @@ impl RuntimeTraceApi {
             request,
         };
         self.clear_selection_overlays(window);
-        match &state.request.data {
+        match &mut state.request.data {
             NativeSelectionData::Items {
                 text,
                 columns,
@@ -101,7 +101,12 @@ impl RuntimeTraceApi {
                 {
                     return Err(error("Window font is not configured"));
                 }
-                if !self.draw_window_item_grid(window, text, *columns, *centered, *color) {
+                for item in text.iter_mut() {
+                    if let Some(translated) = self.resolve_hook_text_option(item) {
+                        *item = translated;
+                    }
+                }
+                if !self.draw_window_item_grid_resolved(window, text, *columns, *centered, *color) {
                     return Err(error("could not draw selection text"));
                 }
                 let glyph = self
@@ -945,5 +950,53 @@ mod tests {
         assert_eq!(completion.count, 3);
         assert_eq!(completion.values, [0, 0, 0]);
         assert!(api.native_selections.states.is_empty());
+    }
+
+    #[test]
+    fn native_selection_items_translate_grid_hitbox_and_highlight_consistently() {
+        let (mut api, window) = runtime();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // speakers
+        payload.extend_from_slice(&0u32.to_le_bytes()); // by_id
+        payload.extend_from_slice(&2u32.to_le_bytes()); // by_text
+        for (k, v) in [("One", "选项一"), ("Two", "选择第二项")] {
+            payload.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            payload.extend_from_slice(k.as_bytes());
+            payload.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            payload.extend_from_slice(v.as_bytes());
+        }
+        api.set_text_hook(Some(std::sync::Arc::new(
+            ethornell_core::TextHook::parse(&payload).unwrap(),
+        )));
+
+        let id = api.start_selection(items(window, 0xA0)).unwrap();
+        // Base grid nodes are translated.
+        let grid_texts: Vec<String> = api.item_grid_nodes[&window]
+            .iter()
+            .map(|node_id| api.text_nodes[node_id].text.clone())
+            .collect();
+        assert_eq!(grid_texts, vec!["选项一", "选择第二项", "Three"]);
+        // Hitbox width matches translated CJK glyph width (3 * 20 = 60, 5 * 20 = 100).
+        let state = &api.native_selections.states[&id];
+        assert_eq!(state.rects[0][2] - state.rects[0][0] + 1, 60);
+        assert_eq!(state.rects[1][2] - state.rects[1][0] + 1, 100);
+
+        // Polling initializes highlight overlay node with translated text.
+        assert!(api.poll_selection(id, &[], false).is_none());
+        let highlight_id = api.native_selections.overlays[&(window, 0)];
+        assert_eq!(api.text_nodes[&highlight_id].text, "选项一");
+
+        // Navigating to item 1 updates highlight overlay to "选择第二项" and returns index 1.
+        apply_runtime_input_event(&mut api, RuntimeInputEvent::KeyPress { descriptor: 39 });
+        assert!(api.poll_selection(id, &[], false).is_none());
+        assert_eq!(api.text_nodes[&highlight_id].text, "选择第二项");
+        apply_runtime_input_event(&mut api, RuntimeInputEvent::KeyPress { descriptor: 13 });
+        assert_eq!(
+            api.poll_selection(id, &[], false).unwrap().values,
+            [1, 1, 0]
+        );
     }
 }

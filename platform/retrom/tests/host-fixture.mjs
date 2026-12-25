@@ -70,6 +70,7 @@ export async function execute(page, inputs, script, resources = [], colors = [],
       true,
       options.overlayRoots ?? [],
       options.overlayFont ? bytes(options.overlayFont) : null,
+      options.textHook ? bytes(options.textHook) : null,
     );
     try {
       const initialSize = [engine.width(), engine.height()];

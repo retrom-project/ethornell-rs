@@ -1074,6 +1074,7 @@ struct RuntimeTraceApi {
     game_id: String,
     text_state: TextState,
     text_runtime: TextRuntime,
+    text_hook: Option<std::sync::Arc<ethornell_core::TextHook>>,
     graph_defaults: GraphRuntimeDefaults,
     /// Target dword_565D34/dword_565D38, updated by Graph92:9C and
     /// copied through the VM-owned Graph92:9B pointer bridge.
@@ -1623,6 +1624,7 @@ impl RuntimeTraceApi {
             game_id,
             text_state: TextState::default(),
             text_runtime: TextRuntime::default(),
+            text_hook: None,
             graph_defaults: GraphRuntimeDefaults::default(),
             system92_text_output_pair: [0, 0],
             system92_text_colour: 0,
@@ -11015,6 +11017,7 @@ impl RuntimeEngine {
             self.api.title_compatibility_render_fallback;
         engine.api.legacy_scenario_mode_input = self.api.legacy_scenario_mode_input;
         engine.api.call_coverage_enabled = self.api.call_coverage_enabled;
+        engine.api.text_hook = self.api.text_hook.clone();
         engine.api.bootstrap_restarted = true;
         tracing::info!(
             archive,
@@ -27794,6 +27797,14 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
 
     fn text_character_spacing(&self) -> i32 {
         self.graph_defaults.text_layout.character_spacing
+    }
+
+    fn has_text_hook(&self) -> bool {
+        self.text_hook.as_ref().is_some_and(|hook| hook.is_active())
+    }
+
+    fn resolve_text_hook(&self, text: &str) -> Option<String> {
+        self.text_hook.as_deref()?.resolve_text(text)
     }
 
     fn graph91_landscape_hit_test(

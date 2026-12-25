@@ -1498,6 +1498,16 @@ pub trait GraphApi {
         0
     }
 
+    /// Whether an active unified `RTXTTHK1` text hook is installed on the host.
+    fn has_text_hook(&self) -> bool {
+        false
+    }
+
+    /// Optional unified `RTXTTHK1` translation lookup for display and text measurement.
+    fn resolve_text_hook(&self, _text: &str) -> Option<String> {
+        None
+    }
+
     /// The message waits at the end of its text: `sub_433E40` runs
     /// `sub_433F40`, which cycles the Graph90:98 caret frames every Graph90:99
     /// delay as a child sprite of the message window. Called on every tick of
@@ -9043,7 +9053,8 @@ impl Vm {
         let width_percent = self.pop_int()?;
         let font_size = self.pop_int()?;
         let font = self.pop_int()?;
-        let text = self.pop_native_string_bytes()?;
+        let guest = self.pop_guest_string()?;
+        let text = guest.bytes;
         let dest = self.pop_ptr()?;
         if !api.native_font_registered(font) {
             return Ok(Value::Int(0x8000_0003_u32 as i32));
@@ -9056,22 +9067,43 @@ impl Vm {
         }
         let cell = font_size * width_percent / 100;
         let spacing = api.text_character_spacing();
-        let mut width = 0i32;
-        if self.native_utf8_enabled() {
-            // BP code literals still contain CP932 bytes in the Japanese release.
-            let text = std::str::from_utf8(&text)
-                .map(Cow::Borrowed)
-                .unwrap_or_else(|_| encoding_rs::SHIFT_JIS.decode(&text).0);
-            for unit in text.encode_utf16() {
+        let measure_utf16 = |s: &str| -> i32 {
+            let mut width = 0i32;
+            for unit in s.encode_utf16() {
                 let narrow = unit < 0x80 || (0xff61..=0xff9f).contains(&unit);
                 width = width
                     .wrapping_add(if narrow { cell / 2 } else { cell })
                     .wrapping_add(spacing);
             }
-            self.write_int(dest, 2, width.wrapping_sub(spacing) as u32)?;
+            width.wrapping_sub(spacing)
+        };
+        if self.native_utf8_enabled() {
+            // BP code literals still contain CP932 bytes in the Japanese release.
+            let decoded = std::str::from_utf8(&text)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|_| encoding_rs::SHIFT_JIS.decode(&text).0);
+            let measured = api
+                .resolve_text_hook(&decoded)
+                .map(Cow::Owned)
+                .unwrap_or(decoded);
+            self.write_int(dest, 2, measure_utf16(&measured) as u32)?;
             return Ok(Value::Int(0));
         }
         let legacy_encoding = self.active_display_encoding();
+        if api.has_text_hook() {
+            let decoded = match guest.encoding {
+                Some(enc) if enc == encoding_rs::UTF_8 => std::str::from_utf8(&text)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|_| self.decode_bytes_with_encoding(&text, legacy_encoding)),
+                Some(enc) => self.decode_bytes_with_encoding(&text, enc),
+                None => self.decode_bytes_with_encoding(&text, legacy_encoding),
+            };
+            if let Some(translated) = api.resolve_text_hook(&decoded) {
+                self.write_int(dest, 2, measure_utf16(&translated) as u32)?;
+                return Ok(Value::Int(0));
+            }
+        }
+        let mut width = 0i32;
         let mut index = 0;
         while index < text.len() {
             let double = version_system::is_legacy_lead(text[index], legacy_encoding)
@@ -9096,6 +9128,7 @@ impl Vm {
         let font_size = self.pop_int()?;
         let font = self.pop_int()?;
         let text = self.pop_string_lossy()?;
+        let text = api.resolve_text_hook(&text).unwrap_or(text);
         let count_destination = self.pop_ptr()?;
         let destination = self.pop_ptr()?;
         if !api.native_font_registered(font) {
@@ -19679,6 +19712,96 @@ mod tests {
         vm.dispatch(&instruction, &mut TraceApi).unwrap();
         assert_eq!(vm.stack, [Value::Int(0x8000_0001_u32 as i32)]);
         assert_eq!(vm.read_int(0x3100, 2).unwrap(), 123);
+    }
+
+    #[test]
+    fn text_measure_and_character_widths_use_text_hook_translation() {
+        struct HookedApi(ethornell_core::TextHook);
+        impl super::SysApi for HookedApi {
+            fn call_sys(&mut self, call: &mut super::NativeCallFrame) -> super::VmResult<Value> {
+                TraceApi.call_sys(call)
+            }
+        }
+        impl super::GraphApi for HookedApi {
+            fn call_graph(&mut self, call: &mut super::NativeCallFrame) -> super::VmResult<Value> {
+                TraceApi.call_graph(call)
+            }
+            fn has_text_hook(&self) -> bool {
+                self.0.is_active()
+            }
+            fn resolve_text_hook(&self, text: &str) -> Option<String> {
+                self.0.resolve_text(text)
+            }
+        }
+        impl super::SoundApi for HookedApi {
+            fn call_sound(&mut self, call: &mut super::NativeCallFrame) -> super::VmResult<Value> {
+                TraceApi.call_sound(call)
+            }
+        }
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(ethornell_core::text_hook::TEXT_HOOK_MAGIC);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        // speakers = 0, by_id = 0, by_text = 1 ("あ" -> "你好A")
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        let key = "あ";
+        let val = "你好A";
+        payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        payload.extend_from_slice(key.as_bytes());
+        payload.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        payload.extend_from_slice(val.as_bytes());
+        let mut api = HookedApi(ethornell_core::TextHook::parse(&payload).unwrap());
+
+        // Legacy CP932 Graph91:9B measurement: "あ" (0x82 0xA0) -> "你好A" => 20 + 20 + 10 = 50.
+        let mut legacy_vm = Vm::new();
+        let measure = test_instruction(0, 0x91, "grp2", vec![0x91, 0x9b], Vec::new());
+        legacy_vm.memory[0x3300..0x3303].copy_from_slice(&[0x82, 0xa0, 0]);
+        legacy_vm.stack = vec![
+            Value::Ptr(0x3200),
+            Value::Ptr(0x3300),
+            Value::Int(0),
+            Value::Int(20),
+            Value::Int(100),
+            Value::Int(0),
+            Value::Int(0),
+        ];
+        legacy_vm.dispatch(&measure, &mut api).unwrap();
+        assert_eq!(legacy_vm.read_int(0x3200, 2).unwrap(), 50);
+
+        // UTF-8 Amachoco Graph91:9B and Graph92:99 character widths.
+        let mut utf8_vm = Vm::new();
+        utf8_vm.set_native_abi_profile(super::NativeAbiProfile::Amachoco);
+        utf8_vm.stack = vec![
+            Value::Ptr(0x3200),
+            Value::Str("あ".into()),
+            Value::Int(0),
+            Value::Int(20),
+            Value::Int(100),
+            Value::Int(0),
+            Value::Int(0),
+        ];
+        utf8_vm.dispatch(&measure, &mut api).unwrap();
+        assert_eq!(utf8_vm.read_int(0x3200, 2).unwrap(), 50);
+
+        let widths = test_instruction(0, 0x92, "grp3", vec![0x92, 0x99], Vec::new());
+        utf8_vm.stack = vec![
+            Value::Ptr(0x3000),
+            Value::Ptr(0x3100),
+            Value::Str("あ".into()),
+            Value::Int(0),
+            Value::Int(20),
+            Value::Int(100),
+            Value::Int(0),
+        ];
+        utf8_vm.dispatch(&widths, &mut api).unwrap();
+        assert_eq!(utf8_vm.read_int(0x3100, 2).unwrap(), 3);
+        let records: Vec<_> = (0..9)
+            .map(|i| utf8_vm.read_int(0x3000 + i * 4, 2).unwrap())
+            .collect();
+        assert_eq!(records, [0, 20, 0, 0, 20, 0, 0, 10, 0]);
     }
 
     #[test]

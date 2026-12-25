@@ -216,6 +216,7 @@ impl WebEngine {
         silent: bool,
         overlay_roots: JsValue,
         overlay_font: JsValue,
+        text_hook: JsValue,
     ) -> Result<WebEngine, JsValue> {
         install_panic_hook();
         clock::install(browser_clock);
@@ -252,6 +253,12 @@ impl WebEngine {
             let bytes = js_sys::Uint8Array::new(&overlay_font).to_vec();
             (!bytes.is_empty()).then_some(bytes)
         };
+        let parsed_text_hook: Option<Vec<u8>> = if text_hook.is_undefined() || text_hook.is_null() {
+            None
+        } else {
+            let bytes = js_sys::Uint8Array::new(&text_hook).to_vec();
+            (!bytes.is_empty()).then_some(bytes)
+        };
         let files = files
             .iter()
             .enumerate()
@@ -284,6 +291,7 @@ impl WebEngine {
             font_data: Some(font),
             overlay_font_data: parsed_overlay_font,
             overlay_roots: parsed_overlay_roots,
+            text_hook: parsed_text_hook,
             font_face_index: 0,
             gbk: parsed_encoding == ethornell_app::TextEncoding::Gbk,
             text_encoding: Some(parsed_encoding),
