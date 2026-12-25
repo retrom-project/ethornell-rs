@@ -89,13 +89,57 @@ impl Vm {
         self.guest_strings.insert(start, (end, encoding));
     }
 
+    pub(crate) fn guest_string_source(&self, ptr: u32) -> Option<crate::TextSource> {
+        let address = self.value_key(ptr);
+        self.guest_string_sources
+            .get(&address)
+            .map(|(_, source)| source.clone())
+    }
+
+    pub(crate) fn remember_guest_string_source(
+        &mut self,
+        ptr: u32,
+        size: usize,
+        source: crate::TextSource,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let start = self.value_key(ptr);
+        if start == u32::MAX {
+            return;
+        }
+        let end = start.saturating_add(size as u32);
+        self.guest_string_sources
+            .extract_if(start..end, |_, _| true)
+            .for_each(drop);
+        self.guest_string_sources.insert(start, (end, source));
+    }
+
+    pub(crate) fn clear_guest_string_sources(&mut self, ptr: u32, size: usize) {
+        let start = self.value_key(ptr);
+        let end = start.saturating_add(size as u32);
+        if let Some((&previous, (previous_end, _))) =
+            self.guest_string_sources.range(..start).next_back()
+            && *previous_end > start
+        {
+            self.guest_string_sources.remove(&previous);
+        }
+        self.guest_string_sources
+            .extract_if(start..end, |_, _| true)
+            .for_each(drop);
+    }
+
     #[inline(always)]
     pub(crate) fn clear_shadow_values(&mut self, ptr: u32, size: usize) {
         if size == 0 {
             return;
         }
         self.trace_watch_write(ptr, size, 0, "clear_shadow_values");
-        if self.mem_values.is_empty() && self.guest_strings.is_empty() {
+        if self.mem_values.is_empty()
+            && self.guest_strings.is_empty()
+            && self.guest_string_sources.is_empty()
+        {
             return;
         }
         if !self.mem_values.is_empty() {
@@ -107,6 +151,9 @@ impl Vm {
         }
         if !self.guest_strings.is_empty() {
             self.clear_guest_strings(ptr, size);
+        }
+        if !self.guest_string_sources.is_empty() {
+            self.clear_guest_string_sources(ptr, size);
         }
     }
 
@@ -125,12 +172,37 @@ impl Vm {
     }
 
     pub(crate) fn copy_shadow_values(&mut self, src: u32, dst: u32, size: usize) {
-        if size == 0 || (self.mem_values.is_empty() && self.guest_strings.is_empty()) {
+        if size == 0 {
+            return;
+        }
+        let direct_source = self
+            .resolve_direct_pointer_text_source(src)
+            .filter(|_| {
+                self.resolve_range(dst, size)
+                    .ok()
+                    .is_some_and(|range| self.memory[range].contains(&0))
+            });
+        if self.mem_values.is_empty()
+            && self.guest_strings.is_empty()
+            && self.guest_string_sources.is_empty()
+            && direct_source.is_none()
+        {
             return;
         }
         let src_start = self.value_key(src);
         let dst_start = self.value_key(dst);
         let end = src_start.saturating_add(size as u32);
+        let mut string_sources: Vec<(u32, u32, crate::TextSource)> = self
+            .guest_string_sources
+            .range(src_start..end)
+            .filter(|(_, (source_end, _))| *source_end <= end)
+            .map(|(&start, (source_end, source))| (start, *source_end, source.clone()))
+            .collect();
+        if let Some(source) = direct_source
+            && !string_sources.iter().any(|(start, _, _)| *start == src_start)
+        {
+            string_sources.push((src_start, end, source));
+        }
         let copied: Vec<_> = self
             .mem_values
             .range(src_start..end)
@@ -202,6 +274,13 @@ impl Vm {
         }
         if let Some((start, len, encoding)) = partial_string {
             self.remember_guest_string(start, len, encoding);
+        }
+        for (start, end, source) in string_sources {
+            self.remember_guest_string_source(
+                dst.wrapping_add(start - src_start),
+                (end - start) as usize,
+                source,
+            );
         }
     }
 

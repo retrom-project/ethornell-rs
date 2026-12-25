@@ -129,15 +129,20 @@ impl Vm {
         }
         Ok(self.memory[self.resolve_range(buffer.pointer, buffer.size as usize)?].to_vec())
     }
-    fn pop_nullable_buffer_string(&mut self) -> VmResult<version_system::GuestStringBytes> {
+    fn pop_nullable_buffer_string_with_source(
+        &mut self,
+    ) -> VmResult<(version_system::GuestStringBytes, Option<crate::TextSource>)> {
         match self.pop_value()? {
             Value::None | Value::Int(0) | Value::Ptr(0) => {
-                Ok(version_system::GuestStringBytes::default())
+                Ok((version_system::GuestStringBytes::default(), None))
             }
             Value::Program(_) => Err(VmError::Runtime(
                 "program is not a native string buffer".into(),
             )),
-            value => self.guest_string_value(value),
+            value => {
+                let source = self.resolve_value_string_provenance(&value);
+                Ok((self.guest_string_value(value)?, source))
+            }
         }
     }
 
@@ -146,14 +151,18 @@ impl Vm {
         handle: u32,
         bytes: &[u8],
         encoding: Option<&'static encoding_rs::Encoding>,
+        source: Option<crate::TextSource>,
     ) -> VmResult<bool> {
         if !self.publish_buffer(handle, bytes, &[])? {
             return Ok(false);
         }
-        if let Some(encoding) = encoding
-            && let Some(buffer) = self.native_buffer_kind(handle, 1)
-        {
-            self.remember_guest_string(buffer.pointer, bytes.len(), encoding);
+        if let Some(buffer) = self.native_buffer_kind(handle, 1) {
+            if let Some(encoding) = encoding {
+                self.remember_guest_string(buffer.pointer, bytes.len(), encoding);
+            }
+            if let Some(source) = source {
+                self.remember_guest_string_source(buffer.pointer, bytes.len(), source);
+            }
         }
         Ok(true)
     }
@@ -249,12 +258,12 @@ impl Vm {
                     // Native operator new leaves this uninitialized. Zero
                     // new bytes deliberately, including resize tails, so guest
                     // reads cannot expose prior host allocations.
-                    (vec![0; size as usize], output, 0, None)
+                    (vec![0; size as usize], output, 0, None, None)
                 } else {
-                    let mut text = self.pop_nullable_buffer_string()?;
+                    let (mut text, source) = self.pop_nullable_buffer_string_with_source()?;
                     let output = self.pop_ptr()?;
                     text.bytes.push(0);
-                    (text.bytes, output, 1, text.encoding)
+                    (text.bytes, output, 1, text.encoding, source)
                 };
                 self.resolve_write_range(bytes.1, 4)?;
                 let handle = self
@@ -264,7 +273,7 @@ impl Vm {
                     .native_buffers
                     .reserve(bytes.2);
                 if let Some(handle) = handle {
-                    if self.publish_string_buffer(handle, &bytes.0, bytes.3)? {
+                    if self.publish_string_buffer(handle, &bytes.0, bytes.3, bytes.4)? {
                         self.write_int(bytes.1, 2, handle)?;
                         0
                     } else {
@@ -399,7 +408,7 @@ impl Vm {
                 }
             }
             0x8a | 0x8b => {
-                let format = self.pop_nullable_buffer_string()?;
+                let (format, format_source) = self.pop_nullable_buffer_string_with_source()?;
                 let format_text = format.decode(6, self.system_encoding());
                 let offset = if id == 0x8a { self.pop_int()? } else { 0 };
                 let handle = self.pop_int()? as u32;
@@ -419,7 +428,32 @@ impl Vm {
                 if offset >= bytes.len() {
                     return Ok(2);
                 }
+                let passthrough_source = if bytes == [0] || bytes == [0x0c, 0] {
+                    if let Some(slot) = crate::sprintf_passthrough_s_arg_index(format_text.as_bytes()) {
+                        self.operand_from_top(slot)
+                            .map(|op| self.operand_value(op))
+                            .and_then(|val| self.resolve_value_string_provenance(&val))
+                    } else if !format_text.contains('%') {
+                        format_source
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let existing_source = if id == 0x8a {
+                    self.guest_string_source(buffer.pointer)
+                } else {
+                    None
+                };
                 let mut text = self.render_buffer_format(&format_text, format.encoding)?;
+                let passthrough_source = passthrough_source.or_else(|| {
+                    if text.bytes.is_empty() {
+                        existing_source
+                    } else {
+                        None
+                    }
+                });
                 let existing = if id == 0x8a {
                     self.guest_string_encoding(buffer.pointer)
                 } else {
@@ -456,7 +490,7 @@ impl Vm {
                     return Ok(4);
                 }
                 bytes.splice(offset..offset, text.bytes);
-                if self.publish_string_buffer(handle, &bytes, encoding)? {
+                if self.publish_string_buffer(handle, &bytes, encoding, passthrough_source)? {
                     0
                 } else {
                     4

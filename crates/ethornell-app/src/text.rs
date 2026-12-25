@@ -189,25 +189,72 @@ impl RuntimeTraceApi {
     }
 
     pub(crate) fn resolve_hook_text_option(&self, text: &str) -> Option<String> {
-        self.text_hook.as_deref()?.resolve_text(text)
+        self.resolve_hook_text_option_with_source(None, text)
+    }
+
+    pub(crate) fn resolve_hook_text_option_with_source(
+        &self,
+        source: Option<&ethornell_vm::TextSource>,
+        text: &str,
+    ) -> Option<String> {
+        let hook = self.text_hook.as_deref()?;
+        if let Some(src) = source {
+            let ids = src.candidate_ids();
+            let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            hook.resolve_text_with_sources(Some(&src.script), &id_refs, text)
+        } else {
+            hook.resolve_text(text)
+        }
     }
 
     pub(crate) fn resolve_hook_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        match self.resolve_hook_text_option(text) {
+        self.resolve_hook_text_with_source(None, text)
+    }
+
+    pub(crate) fn resolve_hook_text_with_source<'a>(
+        &self,
+        source: Option<&ethornell_vm::TextSource>,
+        text: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        match self.resolve_hook_text_option_with_source(source, text) {
             Some(translated) => std::borrow::Cow::Owned(translated),
             None => std::borrow::Cow::Borrowed(text),
         }
     }
 
     pub(crate) fn resolve_hook_text_owned(&self, text: String) -> String {
-        self.resolve_hook_text_option(&text).unwrap_or(text)
+        self.resolve_hook_text_owned_with_source(None, text)
+    }
+
+    pub(crate) fn resolve_hook_text_owned_with_source(
+        &self,
+        source: Option<&ethornell_vm::TextSource>,
+        text: String,
+    ) -> String {
+        self.resolve_hook_text_option_with_source(source, &text)
+            .unwrap_or(text)
     }
 
     pub(crate) fn resolve_hook_speaker_owned(&self, name: String) -> String {
-        self.text_hook
-            .as_deref()
-            .and_then(|hook| hook.resolve_speaker(&name))
-            .unwrap_or(name)
+        self.resolve_hook_speaker_owned_with_source(None, name)
+    }
+
+    pub(crate) fn resolve_hook_speaker_owned_with_source(
+        &self,
+        source: Option<&ethornell_vm::TextSource>,
+        name: String,
+    ) -> String {
+        let Some(hook) = self.text_hook.as_deref() else {
+            return name;
+        };
+        let resolved = if let Some(src) = source {
+            let ids = src.candidate_ids();
+            let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            hook.resolve_speaker_with_sources(Some(&src.script), &id_refs, &name)
+        } else {
+            hook.resolve_speaker(&name)
+        };
+        resolved.unwrap_or(name)
     }
 
     pub(crate) fn observe_user_message(
@@ -231,6 +278,14 @@ impl RuntimeTraceApi {
     }
 
     pub(crate) fn render_graph_text(&mut self, args: &[ethornell_vm::Value]) {
+        self.render_graph_text_with_source(args, None);
+    }
+
+    pub(crate) fn render_graph_text_with_source(
+        &mut self,
+        args: &[ethornell_vm::Value],
+        text_source: Option<&ethornell_vm::TextSource>,
+    ) {
         let text = match args.len() {
             // Graph91:9C/9D immediate bitmap text. pop_args stores native
             // arguments in top-to-bottom pop order; 9D has one additional
@@ -251,7 +306,7 @@ impl RuntimeTraceApi {
         if text.is_empty() {
             return;
         }
-        let text = self.resolve_hook_text_owned(text);
+        let text = self.resolve_hook_text_owned_with_source(text_source, text);
         if args.len() == 21 {
             let target = args.get(20).map(value_to_i32).unwrap_or_default();
             if target != -1 && self.graph_surfaces.contains_key(&target) {
@@ -423,7 +478,47 @@ impl RuntimeTraceApi {
         font: i32,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) -> Option<(i32, (i32, i32))> {
-        let translated_text = self.resolve_hook_text_option(raw_text);
+        self.draw_wrapped_bitmap_text_with_source(
+            bitmap,
+            raw_text,
+            None,
+            x,
+            y,
+            size,
+            horizontal_scale,
+            pitch_percent,
+            kinsoku,
+            color,
+            ruby_enabled,
+            ruby_records,
+            ruby_color,
+            shadow,
+            font,
+            encoding,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_wrapped_bitmap_text_with_source(
+        &mut self,
+        bitmap: i32,
+        raw_text: &str,
+        text_source: Option<&ethornell_vm::TextSource>,
+        x: i32,
+        y: i32,
+        size: f32,
+        horizontal_scale: f32,
+        pitch_percent: i32,
+        kinsoku: bool,
+        color: [f32; 4],
+        ruby_enabled: bool,
+        ruby_records: Option<&str>,
+        ruby_color: [f32; 4],
+        shadow: Option<crate::snapshot::TextShadow>,
+        font: i32,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> Option<(i32, (i32, i32))> {
+        let translated_text = self.resolve_hook_text_option_with_source(text_source, raw_text);
         let was_translated = translated_text.is_some();
         let raw_text = translated_text.as_deref().unwrap_or(raw_text);
         let link_color = (self.system92_text_render_override != -1)
@@ -617,6 +712,15 @@ impl RuntimeTraceApi {
         args: &[ethornell_vm::Value],
         shift: usize,
     ) -> ethornell_vm::VmResult<i32> {
+        self.graph91_draw_text_with_source(args, shift, None)
+    }
+
+    pub(crate) fn graph91_draw_text_with_source(
+        &mut self,
+        args: &[ethornell_vm::Value],
+        shift: usize,
+        text_source: Option<&ethornell_vm::TextSource>,
+    ) -> ethornell_vm::VmResult<i32> {
         let at = |index: usize| {
             args.get(index + shift)
                 .map(value_to_i32)
@@ -660,9 +764,10 @@ impl RuntimeTraceApi {
         let ruby_records = args.get(8 + shift).and_then(value_to_text_string);
         let lines = match text.as_deref().filter(|text| !text.is_empty()) {
             Some(text) => self
-                .draw_wrapped_bitmap_text(
+                .draw_wrapped_bitmap_text_with_source(
                     target,
                     text,
+                    text_source,
                     x,
                     y,
                     size as f32,
@@ -1054,11 +1159,28 @@ impl RuntimeTraceApi {
         centered: bool,
         color: i32,
     ) -> bool {
+        self.draw_window_item_grid_with_sources(window, items, &[], columns, centered, color)
+    }
+
+    pub(crate) fn draw_window_item_grid_with_sources(
+        &mut self,
+        window: i32,
+        items: &[String],
+        sources: &[Option<ethornell_vm::TextSource>],
+        columns: i32,
+        centered: bool,
+        color: i32,
+    ) -> bool {
         let resolved: Vec<String>;
         let items = if self.text_hook.as_ref().is_some_and(|hook| hook.is_active()) {
             resolved = items
                 .iter()
-                .map(|item| self.resolve_hook_text(item).into_owned())
+                .enumerate()
+                .map(|(index, item)| {
+                    let source = sources.get(index).and_then(|s| s.as_ref());
+                    self.resolve_hook_text_with_source(source, item)
+                        .into_owned()
+                })
                 .collect();
             resolved.as_slice()
         } else {
@@ -1247,11 +1369,22 @@ impl RuntimeTraceApi {
     }
 
     pub(crate) fn start_scenario_message(&mut self, speaker: Option<String>, text: String) {
+        self.start_scenario_message_with_sources(speaker, None, text, None);
+    }
+
+    pub(crate) fn start_scenario_message_with_sources(
+        &mut self,
+        speaker: Option<String>,
+        speaker_source: Option<&ethornell_vm::TextSource>,
+        text: String,
+        text_source: Option<&ethornell_vm::TextSource>,
+    ) {
         if text.is_empty() {
             return;
         }
-        let speaker = speaker.map(|name| self.resolve_hook_speaker_owned(name));
-        let text = self.resolve_hook_text_owned(text);
+        let speaker =
+            speaker.map(|name| self.resolve_hook_speaker_owned_with_source(speaker_source, name));
+        let text = self.resolve_hook_text_owned_with_source(text_source, text);
         self.text_state = TextState::message_window();
         self.ensure_message_window_layer();
         self.ensure_message_control_layers();
@@ -1658,7 +1791,17 @@ impl RuntimeTraceApi {
         text: &str,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) {
-        let text = self.resolve_hook_text(text);
+        self.draw_formatted_window_text_with_source(target, text, None, encoding);
+    }
+
+    pub(crate) fn draw_formatted_window_text_with_source(
+        &mut self,
+        target: i32,
+        text: &str,
+        text_source: Option<&ethornell_vm::TextSource>,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) {
+        let text = self.resolve_hook_text_with_source(text_source, text);
         let text = text.as_ref();
         let state = self.window_text_state(Some(target));
         if !text.is_empty() {
@@ -1728,6 +1871,17 @@ impl RuntimeTraceApi {
         rgb: i32,
         no_shadow: bool,
     ) {
+        self.draw_legacy_window_text_with_source(target, text, None, rgb, no_shadow);
+    }
+
+    pub(crate) fn draw_legacy_window_text_with_source(
+        &mut self,
+        target: i32,
+        text: &str,
+        text_source: Option<&ethornell_vm::TextSource>,
+        rgb: i32,
+        no_shadow: bool,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -1744,7 +1898,7 @@ impl RuntimeTraceApi {
             .message_style = Some(crate::graph_defaults::MessageTextStyle::from_operands(
             rgb, style, size,
         ));
-        self.draw_formatted_window_text(target, text, None);
+        self.draw_formatted_window_text_with_source(target, text, text_source, None);
     }
 
     pub(crate) fn start_native_message(
@@ -1752,7 +1906,16 @@ impl RuntimeTraceApi {
         text: String,
         target_surface: Option<i32>,
     ) -> i32 {
-        self.start_native_message_with_encoding(text, target_surface, None)
+        self.start_native_message_with_encoding_and_source(text, target_surface, None, None)
+    }
+
+    pub(crate) fn start_native_message_with_source(
+        &mut self,
+        text: String,
+        target_surface: Option<i32>,
+        text_source: Option<&ethornell_vm::TextSource>,
+    ) -> i32 {
+        self.start_native_message_with_encoding_and_source(text, target_surface, None, text_source)
     }
 
     pub(crate) fn start_native_message_with_encoding(
@@ -1761,7 +1924,17 @@ impl RuntimeTraceApi {
         target_surface: Option<i32>,
         encoding: Option<&'static encoding_rs::Encoding>,
     ) -> i32 {
-        let text = self.resolve_hook_text_owned(text);
+        self.start_native_message_with_encoding_and_source(text, target_surface, encoding, None)
+    }
+
+    pub(crate) fn start_native_message_with_encoding_and_source(
+        &mut self,
+        text: String,
+        target_surface: Option<i32>,
+        encoding: Option<&'static encoding_rs::Encoding>,
+        text_source: Option<&ethornell_vm::TextSource>,
+    ) -> i32 {
+        let text = self.resolve_hook_text_owned_with_source(text_source, text);
         let (state, parsed, committed_chars) = match target_surface {
             Some(window) => self.continue_message_page(window, &text, encoding),
             None => {
@@ -3592,5 +3765,127 @@ mod tests {
         api.reveal_text_on_input();
         assert_eq!(api.text_nodes[&MESSAGE_NAME_TEXT_NODE_ID].text, "爱丽丝");
         assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "早上好。");
+    }
+
+    #[test]
+    fn text_hook_by_id_disambiguates_identical_dialogue_speaker_and_choices_with_empty_by_text() {
+        use super::{MESSAGE_NAME_TEXT_NODE_ID, MESSAGE_TEXT_NODE_ID, RuntimeTraceApi};
+        use ethornell_vm::TextSource;
+        let manager = crate::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        // Empty by_text + empty speakers: translation MUST come purely from scoped by_id!
+        api.set_text_hook(Some(encode_test_text_hook(
+            true,
+            &[],
+            &[
+                ("1", "MTool裸ID禁止碰撞"),
+                ("data01000.arc:00_01\064", "（沉默片刻……）"),
+                ("00_01\00x80", "（轻轻点头……）"),
+                ("00_01\0200", "爱丽丝"),
+                ("00_01\0300", "同意前往"),
+                ("00_01\0320", "原地等待"),
+            ],
+            &[],
+        )));
+        let window = api.alloc_window_surface(400, 120).unwrap();
+        api.surface_text_states.entry(window).or_default().font_size = 24;
+
+        let src_a = TextSource {
+            script: std::sync::Arc::from("data01000.arc:00_01"),
+            explicit_id: None,
+            string_offset: Some(64),
+            relative_offset: Some(24),
+            opcode_ip: Some(1),
+        };
+        let src_b = TextSource {
+            script: std::sync::Arc::from("data01000.arc:00_01"),
+            explicit_id: None,
+            string_offset: Some(128),
+            relative_offset: Some(88),
+            opcode_ip: Some(1),
+        };
+        let src_unmapped = TextSource {
+            script: std::sync::Arc::from("data01000.arc:00_02"),
+            explicit_id: None,
+            string_offset: Some(1),
+            relative_offset: None,
+            opcode_ip: Some(1),
+        };
+
+        // Identical original text "……" translates differently by offset!
+        api.start_native_message_with_encoding_and_source(
+            "\x0c……".into(),
+            Some(window),
+            None,
+            Some(&src_a),
+        );
+        api.reveal_text_on_input();
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "（沉默片刻……）");
+
+        api.start_native_message_with_encoding_and_source(
+            "\x0c……".into(),
+            Some(window),
+            None,
+            Some(&src_b),
+        );
+        api.reveal_text_on_input();
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "（轻轻点头……）");
+
+        // Unmapped script with offset 1 MUST NOT collide with bare MTool key "1".
+        api.start_native_message_with_encoding_and_source(
+            "\x0c……".into(),
+            Some(window),
+            None,
+            Some(&src_unmapped),
+        );
+        api.reveal_text_on_input();
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "……");
+
+        // Item grid choices resolve via per-item TextSource.
+        let choice_a = TextSource {
+            script: std::sync::Arc::from("data01000.arc:00_01"),
+            explicit_id: None,
+            string_offset: Some(300),
+            relative_offset: None,
+            opcode_ip: None,
+        };
+        let choice_b = TextSource {
+            script: std::sync::Arc::from("data01000.arc:00_01"),
+            explicit_id: None,
+            string_offset: Some(320),
+            relative_offset: None,
+            opcode_ip: None,
+        };
+        assert!(api.draw_window_item_grid_with_sources(
+            window,
+            &["はい".into(), "はい".into()],
+            &[Some(choice_a), Some(choice_b)],
+            1,
+            false,
+            0x00ff_ffff,
+        ));
+        let grid_texts: Vec<String> = api.item_grid_nodes[&window]
+            .iter()
+            .map(|id| api.text_nodes[id].text.clone())
+            .collect();
+        assert_eq!(grid_texts, vec!["同意前往", "原地等待"]);
+
+        // Scenario speaker + body via scoped by_id.
+        let speaker_src = TextSource {
+            script: std::sync::Arc::from("data01000.arc:00_01"),
+            explicit_id: None,
+            string_offset: Some(200),
+            relative_offset: None,
+            opcode_ip: None,
+        };
+        api.start_scenario_message_with_sources(
+            Some("アリス".into()),
+            Some(&speaker_src),
+            "……".into(),
+            Some(&src_a),
+        );
+        api.reveal_text_on_input();
+        assert_eq!(api.text_nodes[&MESSAGE_NAME_TEXT_NODE_ID].text, "爱丽丝");
+        assert_eq!(api.text_nodes[&MESSAGE_TEXT_NODE_ID].text, "（沉默片刻……）");
     }
 }

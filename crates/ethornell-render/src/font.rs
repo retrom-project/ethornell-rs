@@ -5,19 +5,483 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Canonical 24-character Simplified Chinese coverage probe used to decide
-/// whether a game-bundled or overlay font natively covers Simplified Chinese
-/// under `font_priority`.
+/// High-frequency 20-character Simplified Chinese core coverage probe.
+/// Every character in this set MUST exist in `cmap` for a font to be accepted
+/// as a primary Simplified Chinese font under `font_priority`.
+pub const SC_CORE_COVERAGE_PROBE: &[char] = &[
+    '这', '们', '说', '没', '对', '让', '还', '进',
+    '给', '过', '会', '来', '着', '里', '么', '为',
+    '种', '样', '点', '头',
+];
+
+/// Rare 4-character Simplified Chinese extended coverage probe used for
+/// graded scoring/ranking rather than an all-or-nothing cliff, because
+/// `FontFallback` supplies per-glyph fallback from the system/base CJK font.
+pub const SC_EXTENDED_COVERAGE_PROBE: &[char] = &['鲷', '邋', '遢', '骤'];
+
+/// Canonical 24-character Simplified Chinese coverage probe (`SC_CORE_COVERAGE_PROBE`
+/// + `SC_EXTENDED_COVERAGE_PROBE`), retained for backward compatibility.
 pub const SC_COVERAGE_PROBE: &[char] = &[
     '这', '们', '说', '没', '对', '让', '还', '进',
     '给', '过', '会', '来', '着', '里', '么', '为',
     '种', '样', '点', '头', '鲷', '邋', '遢', '骤',
 ];
 
-/// Returns `true` when every character in [`SC_COVERAGE_PROBE`] resolves to a
-/// non-zero glyph ID in `font`.
+/// OpenType CJK region classification derived from the `name` table and
+/// `OS/2` `ulCodePageRange1` bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CjkFontRegion {
+    /// Explicitly declares Simplified Chinese (`name` SC tag or `OS/2` CP936 bit 18).
+    SimplifiedChinese,
+    /// Explicitly declares a non-SC CJK region (JP/KR/TC/HK) without SC.
+    NonScCjk,
+    /// No CJK region declared in `name` or `OS/2` codepage bits (e.g., synthetic/neutral TTF).
+    Neutral,
+}
+
+/// Graded Simplified Chinese suitability assessment for a single font face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScFontAssessment {
+    pub core_covered: usize,
+    pub core_total: usize,
+    pub extended_covered: usize,
+    pub extended_total: usize,
+    pub region: CjkFontRegion,
+}
+
+impl ScFontAssessment {
+    /// Whether this face is acceptable as a primary Simplified Chinese font
+    /// under `font_priority`: requires 100% of [`SC_CORE_COVERAGE_PROBE`]
+    /// (20/20) and rejects faces explicitly tagged as non-SC CJK (JP/KR/TC/HK).
+    pub fn is_acceptable_sc(&self) -> bool {
+        self.core_covered == self.core_total && self.region != CjkFontRegion::NonScCjk
+    }
+
+    /// Deterministic ranking tuple for comparing SC candidates (higher wins):
+    /// SC-region + full extended > SC-region + partial extended >
+    /// neutral + full extended > neutral + partial extended.
+    pub fn sc_rank(&self) -> Option<(u8, usize)> {
+        if !self.is_acceptable_sc() {
+            return None;
+        }
+        let region_tier = match self.region {
+            CjkFontRegion::SimplifiedChinese => 2,
+            CjkFontRegion::Neutral => 1,
+            CjkFontRegion::NonScCjk => return None,
+        };
+        Some((region_tier, self.extended_covered))
+    }
+}
+
+const OS2_CP_JIS_JP: u32 = 1 << 17;
+const OS2_CP_SC: u32 = 1 << 18;
+const OS2_CP_KR: u32 = 1 << 19;
+const OS2_CP_TC: u32 = 1 << 20;
+
+fn classify_name_table_region(name_bytes: &[u8]) -> (bool, bool) {
+    let Some(table) = ttf_parser::name::Table::parse(name_bytes) else {
+        return (false, false);
+    };
+    let mut has_sc = false;
+    let mut has_non_sc = false;
+    for record in table.names {
+        if !matches!(
+            record.name_id,
+            ttf_parser::name_id::FAMILY
+                | ttf_parser::name_id::SUBFAMILY
+                | ttf_parser::name_id::FULL_NAME
+                | ttf_parser::name_id::POST_SCRIPT_NAME
+                | ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+        ) {
+            continue;
+        }
+        let Some(raw) = record.to_string() else {
+            continue;
+        };
+        let (sc, non_sc) = classify_font_name_markers(&raw);
+        has_sc |= sc;
+        has_non_sc |= non_sc;
+    }
+    (has_sc, has_non_sc)
+}
+
+fn classify_font_name_markers(raw: &str) -> (bool, bool) {
+    let lower = raw.trim().to_lowercase();
+    if lower.is_empty() {
+        return (false, false);
+    }
+    let spaced: String = lower
+        .chars()
+        .map(|ch| if matches!(ch, '-' | '_' | '.' | '/') { ' ' } else { ch })
+        .collect();
+
+    const SC_PHRASES: &[&str] = &[
+        "cjk sc",
+        "cjksc",
+        "sans sc",
+        "serif sc",
+        "mono sc",
+        "source han sans sc",
+        "source han serif sc",
+        "source han sans cn",
+        "source han serif cn",
+        "notosanssc",
+        "notoserifsc",
+        "notosanscjksc",
+        "notoserifcjksc",
+        "sourcehansanssc",
+        "sourcehanserifsc",
+        "sourcehansanscn",
+        "sourcehanserifcn",
+        "hans",
+        "simsun",
+        "nsimsun",
+        "simhei",
+        "fangsong",
+        "kaiti",
+        "microsoft yahei",
+        "yahei",
+        "pingfang sc",
+        "pingfangsc",
+        "heiti sc",
+        "songti sc",
+        "kaiti sc",
+        "siyuan",
+        "wenquanyi",
+        "wqy",
+        "gb2312",
+        "gb18030",
+        "gbk",
+        "zh cn",
+        "zh hans",
+        "简体",
+        "简中",
+        "思源黑体 cn",
+        "思源宋体 cn",
+        "微软雅黑",
+        "黑体",
+        "宋体",
+        "楷体",
+        "仿宋",
+        "华文",
+        "方正",
+        "霞鹜",
+    ];
+    const NON_SC_PHRASES: &[&str] = &[
+        "cjk jp",
+        "cjkjp",
+        "sans jp",
+        "serif jp",
+        "mono jp",
+        "source han sans jp",
+        "source han serif jp",
+        "source han sans j",
+        "source han serif j",
+        "notosansjp",
+        "notoserifjp",
+        "notosanscjkjp",
+        "notoserifcjkjp",
+        "sourcehansansjp",
+        "sourcehanserifjp",
+        "ms gothic",
+        "ms pgothic",
+        "ms ui gothic",
+        "ms mincho",
+        "ms pmincho",
+        "msgothic",
+        "msmincho",
+        "yu gothic",
+        "yugothic",
+        "yu mincho",
+        "yumincho",
+        "meiryo",
+        "hiragino",
+        "ipaex",
+        "ipagothic",
+        "ipamincho",
+        "ipapgothic",
+        "ipapmincho",
+        "vl gothic",
+        "vlgothic",
+        "takao",
+        "mplus",
+        "kozuka",
+        "biz udgothic",
+        "biz udmincho",
+        "hggothic",
+        "hgmincho",
+        "hgsgothic",
+        "hgsmincho",
+        "motoya",
+        "genjyuu",
+        "genshin",
+        "ja jp",
+        "ｍｓ ゴシック",
+        "ｍｓ 明朝",
+        "游ゴシック",
+        "游明朝",
+        "メイリオ",
+        "ヒラギノ",
+        "小塚",
+        "源ノ角ゴシック",
+        "源ノ明朝",
+        "cjk kr",
+        "cjkkr",
+        "sans kr",
+        "serif kr",
+        "mono kr",
+        "source han sans kr",
+        "source han serif kr",
+        "source han sans k",
+        "source han serif k",
+        "notosanskr",
+        "notoserifkr",
+        "notosanscjkkr",
+        "notoserifcjkkr",
+        "sourcehansanskr",
+        "sourcehanserifkr",
+        "malgun",
+        "gulim",
+        "dotum",
+        "batang",
+        "gungsuh",
+        "nanum",
+        "apple sd gothic",
+        "pretendard",
+        "spoqa",
+        "ko kr",
+        "cjk tc",
+        "cjktc",
+        "cjk hk",
+        "cjkhk",
+        "sans tc",
+        "serif tc",
+        "mono tc",
+        "sans hk",
+        "serif hk",
+        "mono hk",
+        "source han sans tc",
+        "source han sans tw",
+        "source han sans hk",
+        "source han serif tc",
+        "source han serif tw",
+        "source han serif hk",
+        "notosanstc",
+        "notoseriftc",
+        "notosanshk",
+        "notoserifhk",
+        "notosanscjktc",
+        "notosanscjkhk",
+        "notoserifcjktc",
+        "notoserifcjkhk",
+        "sourcehansanstc",
+        "sourcehansanshk",
+        "hant",
+        "mingliu",
+        "pmingliu",
+        "microsoft jhenghei",
+        "jhenghei",
+        "dfkai",
+        "biaukai",
+        "pingfang tc",
+        "pingfang hk",
+        "pingfangtc",
+        "pingfanghk",
+        "heiti tc",
+        "songti tc",
+        "zh tw",
+        "zh hk",
+        "zh hant",
+        "繁體",
+        "正黑體",
+        "新細明體",
+        "細明體",
+        "標楷體",
+    ];
+
+    let mut has_sc = SC_PHRASES
+        .iter()
+        .any(|p| spaced.contains(p) || lower.contains(p));
+    let mut has_non_sc = NON_SC_PHRASES
+        .iter()
+        .any(|p| spaced.contains(p) || lower.contains(p));
+
+    for token in spaced.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        match token {
+            "sc" | "cn" | "chs" | "gb" | "gbk" | "gb2312" | "gb18030" => has_sc = true,
+            "jp" | "jpn" | "ja" | "kr" | "kor" | "ko" | "tc" | "tw" | "hk" | "cht" | "big5"
+            | "jis" | "sjis" | "cp932" | "cp949" | "cp950" => has_non_sc = true,
+            _ => {}
+        }
+    }
+    (has_sc, has_non_sc)
+}
+
+fn classify_os2_codepage_region(os2_bytes: &[u8]) -> (bool, bool) {
+    if os2_bytes.len() < 82 {
+        return (false, false);
+    }
+    let version = u16::from_be_bytes([os2_bytes[0], os2_bytes[1]]);
+    if version < 1 {
+        return (false, false);
+    }
+    let cp1 = u32::from_be_bytes([os2_bytes[78], os2_bytes[79], os2_bytes[80], os2_bytes[81]]);
+    let has_sc = (cp1 & OS2_CP_SC) != 0;
+    let has_non_sc = (cp1 & (OS2_CP_JIS_JP | OS2_CP_KR | OS2_CP_TC)) != 0;
+    (has_sc, has_non_sc)
+}
+
+fn classify_cjk_region(os2_bytes: Option<&[u8]>, name_bytes: Option<&[u8]>) -> CjkFontRegion {
+    let (name_sc, name_non_sc) = name_bytes
+        .map(classify_name_table_region)
+        .unwrap_or((false, false));
+    if name_sc && !name_non_sc {
+        return CjkFontRegion::SimplifiedChinese;
+    }
+    if name_non_sc && !name_sc {
+        return CjkFontRegion::NonScCjk;
+    }
+    let (os2_sc, os2_non_sc) = os2_bytes
+        .map(classify_os2_codepage_region)
+        .unwrap_or((false, false));
+    if os2_sc {
+        CjkFontRegion::SimplifiedChinese
+    } else if os2_non_sc {
+        CjkFontRegion::NonScCjk
+    } else {
+        CjkFontRegion::Neutral
+    }
+}
+
+/// Returns the number of faces in raw TTF/OTF/TTC/OTC `bytes` (clamped to
+/// `MAX_COLLECTION_FACES` for collections, `1` for a valid single-face font,
+/// `0` if invalid).
+pub fn font_face_count(bytes: &[u8]) -> u32 {
+    if let Some(count) = ttf_parser::fonts_in_collection(bytes) {
+        return count.min(MAX_COLLECTION_FACES);
+    }
+    u32::from(ttf_parser::Face::parse(bytes, 0).is_ok())
+}
+
+/// Inspects `face_index` inside raw TTF/OTF/TTC/OTC `bytes` and returns its
+/// graded Simplified Chinese suitability assessment (core/extended `cmap`
+/// coverage + OpenType `OS/2`/`name` region classification).
+pub fn assess_sc_font_bytes(bytes: &[u8], face_index: u32) -> Option<ScFontAssessment> {
+    let face = ttf_parser::Face::parse(bytes, face_index).ok()?;
+    let core_covered = SC_CORE_COVERAGE_PROBE
+        .iter()
+        .filter(|&&ch| face.glyph_index(ch).is_some_and(|id| id.0 != 0))
+        .count();
+    let extended_covered = SC_EXTENDED_COVERAGE_PROBE
+        .iter()
+        .filter(|&&ch| face.glyph_index(ch).is_some_and(|id| id.0 != 0))
+        .count();
+    let raw = face.raw_face();
+    let os2 = raw.table(ttf_parser::Tag::from_bytes(b"OS/2"));
+    let name = raw.table(ttf_parser::Tag::from_bytes(b"name"));
+    let region = classify_cjk_region(os2, name);
+    Some(ScFontAssessment {
+        core_covered,
+        core_total: SC_CORE_COVERAGE_PROBE.len(),
+        extended_covered,
+        extended_total: SC_EXTENDED_COVERAGE_PROBE.len(),
+        region,
+    })
+}
+
+fn match_collection_face_index(font: &impl Font, bytes: &[u8]) -> u32 {
+    let Some(count) = ttf_parser::fonts_in_collection(bytes).filter(|&count| count > 1) else {
+        return 0;
+    };
+    const FINGERPRINT_CHARS: &[char] = &[
+        'A', '0', 'あ', '한', '骨', '直', '刃', '海', '复', '這', '门', '門',
+        '这', '们', '说', '没', '对', '让', '还', '进', '鲷', '邋', '遢', '骤',
+    ];
+    let font_glyphs = font.glyph_count();
+    let font_upem = font.units_per_em();
+    let font_ascent = font.ascent_unscaled();
+    let font_descent = font.descent_unscaled();
+    let mut best_match: Option<(usize, u32)> = None;
+    for index in 0..count.min(MAX_COLLECTION_FACES) {
+        let Ok(face) = ttf_parser::Face::parse(bytes, index) else {
+            continue;
+        };
+        if usize::from(face.number_of_glyphs()) != font_glyphs {
+            continue;
+        }
+        if font_upem.is_some_and(|u| (f32::from(face.units_per_em()) - u).abs() > 0.5) {
+            continue;
+        }
+        if (f32::from(face.ascender()) - font_ascent).abs() > 0.5
+            || (f32::from(face.descender()) - font_descent).abs() > 0.5
+        {
+            continue;
+        }
+        let mut all_match = true;
+        let mut score = 0usize;
+        for &ch in FINGERPRINT_CHARS {
+            let expected = font.glyph_id(ch);
+            let actual = face.glyph_index(ch).map_or(0, |id| id.0);
+            if expected.0 != actual {
+                all_match = false;
+                break;
+            }
+            if expected.0 != 0 {
+                let expected_adv = font.h_advance_unscaled(expected);
+                let actual_adv = face
+                    .glyph_hor_advance(ttf_parser::GlyphId(actual))
+                    .map(f32::from);
+                if let Some(actual_adv) = actual_adv {
+                    if (actual_adv - expected_adv).abs() > 0.5 {
+                        all_match = false;
+                        break;
+                    }
+                    score += 1;
+                }
+            }
+        }
+        if all_match {
+            if best_match.is_none_or(|(best_score, _)| score > best_score) {
+                best_match = Some((score, index));
+            }
+        }
+    }
+    best_match.map_or(0, |(_, index)| index)
+}
+
+/// Evaluates an already-loaded [`Font`] (standalone TTF/OTF or collection TTC/OTC
+/// face) using the graded Simplified Chinese probe + OpenType region classifier.
+pub fn assess_sc_font(font: &impl Font) -> ScFontAssessment {
+    let bytes = font.font_data();
+    let face_index = match_collection_face_index(font, bytes);
+    if let Some(assessment) = assess_sc_font_bytes(bytes, face_index) {
+        return assessment;
+    }
+    let core_covered = SC_CORE_COVERAGE_PROBE
+        .iter()
+        .filter(|&&ch| font.glyph_id(ch).0 != 0)
+        .count();
+    let extended_covered = SC_EXTENDED_COVERAGE_PROBE
+        .iter()
+        .filter(|&&ch| font.glyph_id(ch).0 != 0)
+        .count();
+    ScFontAssessment {
+        core_covered,
+        core_total: SC_CORE_COVERAGE_PROBE.len(),
+        extended_covered,
+        extended_total: SC_EXTENDED_COVERAGE_PROBE.len(),
+        region: CjkFontRegion::Neutral,
+    }
+}
+
+/// Returns `true` when `font` passes the graded Simplified Chinese core probe
+/// (20/20 [`SC_CORE_COVERAGE_PROBE`]) and is not explicitly tagged as a non-SC
+/// CJK region (JP/KR/TC/HK).
 pub fn font_supports_sc(font: &impl Font) -> bool {
-    SC_COVERAGE_PROBE.iter().all(|&ch| font.glyph_id(ch).0 != 0)
+    assess_sc_font(font).is_acceptable_sc()
 }
 
 /// How deep to descend into font directories. Distro layouts nest one or two
@@ -78,23 +542,56 @@ impl FontProvider {
         Ok(FontArc::new(font))
     }
 
-    /// Loads `bytes`, selecting the first collection face that satisfies
-    /// [`SC_COVERAGE_PROBE`] when `bytes` is a multi-face TTC/OTC, or face 0
-    /// otherwise.
-    pub fn load_bytes_preferring_sc(bytes: Vec<u8>) -> Result<FontArc> {
-        let face_index = ttf_parser::fonts_in_collection(&bytes)
+    /// Loads `bytes`, selecting the highest-ranked Simplified Chinese face
+    /// according to [`assess_sc_font_bytes`] when `bytes` is a multi-face
+    /// TTC/OTC (falling back to face 0 when no face is SC-acceptable), and
+    /// returning the loaded font together with its face index and assessment.
+    pub fn load_bytes_preferring_sc_assessed(
+        bytes: Vec<u8>,
+    ) -> Result<(FontArc, u32, ScFontAssessment)> {
+        let count = ttf_parser::fonts_in_collection(&bytes)
             .filter(|&count| count > 1)
-            .and_then(|count| {
-                (0..count.min(MAX_COLLECTION_FACES)).find(|&index| {
-                    ttf_parser::Face::parse(&bytes, index).is_ok_and(|face| {
-                        SC_COVERAGE_PROBE.iter().all(|&ch| {
-                            face.glyph_index(ch).is_some_and(|id| id.0 != 0)
-                        })
-                    })
-                })
-            })
-            .unwrap_or(0);
-        Self::load_bytes(bytes, face_index)
+            .map(|count| count.min(MAX_COLLECTION_FACES))
+            .unwrap_or(1);
+        let mut best: Option<((u8, usize), u32, ScFontAssessment)> = None;
+        let mut fallback_zero: Option<ScFontAssessment> = None;
+        for index in 0..count {
+            let Some(assessment) = assess_sc_font_bytes(&bytes, index) else {
+                continue;
+            };
+            if index == 0 {
+                fallback_zero = Some(assessment);
+            }
+            if let Some(rank) = assessment.sc_rank()
+                && best.is_none_or(|(best_rank, _, _)| rank > best_rank)
+            {
+                best = Some((rank, index, assessment));
+                if rank == (2, SC_EXTENDED_COVERAGE_PROBE.len()) {
+                    break;
+                }
+            }
+        }
+        let (face_index, assessment) = match best {
+            Some((_, index, assessment)) => (index, assessment),
+            None => (
+                0,
+                fallback_zero.unwrap_or(ScFontAssessment {
+                    core_covered: 0,
+                    core_total: SC_CORE_COVERAGE_PROBE.len(),
+                    extended_covered: 0,
+                    extended_total: SC_EXTENDED_COVERAGE_PROBE.len(),
+                    region: CjkFontRegion::Neutral,
+                }),
+            ),
+        };
+        let font = Self::load_bytes(bytes, face_index)?;
+        Ok((font, face_index, assessment))
+    }
+
+    /// Loads `bytes`, selecting the highest-ranked Simplified Chinese face
+    /// when `bytes` is a multi-face TTC/OTC, or face 0 otherwise.
+    pub fn load_bytes_preferring_sc(bytes: Vec<u8>) -> Result<FontArc> {
+        Self::load_bytes_preferring_sc_assessed(bytes).map(|(font, _, _)| font)
     }
 
     /// Unique missing printable codepoints, in deterministic order. This is a
@@ -121,6 +618,55 @@ impl FontProvider {
 
     pub fn load_system_cjk_font() -> Result<FontArc> {
         Self::load_system_for_text("A日本語中文")
+    }
+
+    /// Loads the highest-ranked Simplified Chinese system font using the graded
+    /// SC probe and OpenType region assessment (avoiding JP/KR/TC collection
+    /// faces such as face 0 of `NotoSansCJK.ttc`).
+    pub fn load_system_sc_font() -> Result<FontArc> {
+        let mut candidates: Vec<PathBuf> = super::SYSTEM_CJK_FONT_CANDIDATES
+            .iter()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+        let mut files_checked = 0usize;
+        let mut faces_checked = 0usize;
+        let mut best: Option<((u8, usize), PathBuf, u32)> = None;
+        let max_rank = (2u8, SC_EXTENDED_COVERAGE_PROBE.len());
+
+        let mut scan_paths = |paths: &[PathBuf]| -> bool {
+            for path in paths {
+                files_checked += 1;
+                if let Some((face, assessment)) = best_sc_face(path, &mut faces_checked)
+                    && let Some(rank) = assessment.sc_rank()
+                    && best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank)
+                {
+                    best = Some((rank, path.clone(), face));
+                    if rank == max_rank {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        if !scan_paths(&candidates) {
+            let mut discovered = discovered_font_files(&system_font_roots());
+            discovered.retain(|path| !candidates.contains(path));
+            candidates.clear();
+            let _ = scan_paths(&discovered);
+        }
+
+        if let Some((_, path, face)) = best {
+            let bytes = std::fs::read(&path)?;
+            if assess_sc_font_bytes(&bytes, face).is_some_and(|a| a.is_acceptable_sc()) {
+                let font = Self::load_bytes(bytes, face)?;
+                tracing::debug!(path = %path.display(), face, "loaded system SC font");
+                return Ok(font);
+            }
+        }
+        Err(EthornellError::Other(format!(
+            "no usable system Simplified Chinese font (tried {faces_checked} faces in {files_checked} files; set ETHORNELL_FONT to an SC-capable font file)"
+        )))
     }
 
     /// Hosts should pass their own required SJIS/GBK repertoire/sample here,
@@ -344,6 +890,76 @@ fn is_font_file(path: &Path) -> bool {
                 "ttf" | "otf" | "ttc" | "otc"
             )
         })
+}
+
+/// Best SC-acceptable face in `path` according to [`ScFontAssessment::sc_rank`],
+/// reading only collection headers, `cmap`, and (for core-passing faces) `OS/2`
+/// and `name` tables.
+fn best_sc_face(path: &Path, faces: &mut usize) -> Option<(u32, ScFontAssessment)> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let header = read_at(&mut file, len, 0, 12)?;
+    let offsets: Vec<u64> = match ttf_parser::fonts_in_collection(&header) {
+        Some(count) => read_at(
+            &mut file,
+            len,
+            12,
+            count.min(MAX_COLLECTION_FACES) as usize * 4,
+        )?
+        .chunks_exact(4)
+        .map(|offset| u64::from(be_u32(offset)))
+        .collect(),
+        None => vec![0],
+    };
+    let mut best: Option<((u8, usize), u32, ScFontAssessment)> = None;
+    for (face, offset) in offsets.into_iter().enumerate() {
+        let Some(tables) = table_directory(&mut file, len, offset) else {
+            continue;
+        };
+        let Some(cmap_loc) = table_location(&tables, b"cmap") else {
+            continue;
+        };
+        *faces += 1;
+        let Some(cmap_data) = read_at(&mut file, len, cmap_loc.0, cmap_loc.1 as usize) else {
+            continue;
+        };
+        let Some(cmap) = ttf_parser::cmap::Table::parse(&cmap_data) else {
+            continue;
+        };
+        let has_char = |ch: char| {
+            cmap.subtables
+                .into_iter()
+                .any(|sub| sub.is_unicode() && sub.glyph_index(u32::from(ch)).is_some())
+        };
+        if !has_char('A') || !SC_CORE_COVERAGE_PROBE.iter().all(|&ch| has_char(ch)) {
+            continue;
+        }
+        let extended_covered = SC_EXTENDED_COVERAGE_PROBE
+            .iter()
+            .filter(|&&ch| has_char(ch))
+            .count();
+        let os2 = table_location(&tables, b"OS/2")
+            .and_then(|(at, size)| read_at(&mut file, len, at, size.min(256) as usize));
+        let name = table_location(&tables, b"name")
+            .and_then(|(at, size)| read_at(&mut file, len, at, size.min(1024 * 1024) as usize));
+        let region = classify_cjk_region(os2.as_deref(), name.as_deref());
+        let assessment = ScFontAssessment {
+            core_covered: SC_CORE_COVERAGE_PROBE.len(),
+            core_total: SC_CORE_COVERAGE_PROBE.len(),
+            extended_covered,
+            extended_total: SC_EXTENDED_COVERAGE_PROBE.len(),
+            region,
+        };
+        if let Some(rank) = assessment.sc_rank()
+            && best.is_none_or(|(best_rank, _, _)| rank > best_rank)
+        {
+            best = Some((rank, u32::try_from(face).ok()?, assessment));
+            if rank == (2, SC_EXTENDED_COVERAGE_PROBE.len()) {
+                break;
+            }
+        }
+    }
+    best.map(|(_, face, assessment)| (face, assessment))
 }
 
 /// The first face of the font file at `path` whose `cmap` maps every char of
@@ -661,7 +1277,12 @@ mod tests {
         assert!(FontProvider::load_bytes(bytes, u32::MAX).is_err());
     }
 
-    fn build_synthetic_ttf(chars: &str, advance_width: u16) -> Vec<u8> {
+    fn build_synthetic_ttf_with_meta(
+        chars: &str,
+        advance_width: u16,
+        os2_cp1: Option<u32>,
+        family_name: Option<&str>,
+    ) -> Vec<u8> {
         let mut unique: Vec<u32> = chars
             .chars()
             .map(u32::from)
@@ -740,7 +1361,7 @@ mod tests {
         let mut post = vec![0u8; 32];
         post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
 
-        let tables: [(&[u8; 4], Vec<u8>); 8] = [
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
             (b"cmap", cmap),
             (b"glyf", glyf),
             (b"head", head),
@@ -750,6 +1371,16 @@ mod tests {
             (b"maxp", maxp),
             (b"post", post),
         ];
+        if let Some(cp1) = os2_cp1 {
+            let mut os2 = vec![0u8; 96];
+            os2[0..2].copy_from_slice(&3u16.to_be_bytes()); // OS/2 version 3
+            os2[78..82].copy_from_slice(&cp1.to_be_bytes());
+            tables.push((b"OS/2", os2));
+        }
+        if let Some(name) = family_name {
+            tables.push((b"name", name_table(&[(0x409, 1, name), (0x409, 4, name)])));
+        }
+        tables.sort_by_key(|(tag, _)| **tag);
 
         let num_tables = tables.len() as u16;
         let mut out = Vec::new();
@@ -774,6 +1405,10 @@ mod tests {
             }
         }
         out
+    }
+
+    fn build_synthetic_ttf(chars: &str, advance_width: u16) -> Vec<u8> {
+        build_synthetic_ttf_with_meta(chars, advance_width, None, None)
     }
 
     fn build_synthetic_ttc(faces: &[Vec<u8>]) -> Vec<u8> {
@@ -810,41 +1445,139 @@ mod tests {
     }
 
     #[test]
-    fn sc_coverage_probe_accepts_full_sc_and_rejects_subset_and_jp_fonts() {
+    fn graded_sc_probe_and_region_assessment_handle_partial_jp_and_ttc_correctly() {
+        assert_eq!(SC_CORE_COVERAGE_PROBE.len(), 20);
+        assert_eq!(SC_EXTENDED_COVERAGE_PROBE.len(), 4);
         assert_eq!(SC_COVERAGE_PROBE.len(), 24);
+        let core_str: String = SC_CORE_COVERAGE_PROBE.iter().collect();
         let probe_str: String = SC_COVERAGE_PROBE.iter().collect();
 
+        // 1. Neutral synthetic full SC (20/20 core + 4/4 extended) passes.
         let full_sc = FontProvider::load_bytes(
             build_synthetic_ttf(&format!("A{probe_str}鱼烧"), 900),
             0,
         )
         .unwrap();
+        let full_assess = assess_sc_font(&full_sc);
         assert!(font_supports_sc(&full_sc));
+        assert_eq!(full_assess.region, CjkFontRegion::Neutral);
+        assert_eq!(full_assess.sc_rank(), Some((1, 4)));
 
-        // Covers common SC chars + 鱼烧, but missing 鲷 (U+9CB7) and 邋 (U+908B).
-        let subset_str: String = SC_COVERAGE_PROBE
-            .iter()
-            .copied()
-            .filter(|&ch| ch != '鲷' && ch != '邋')
-            .collect();
-        let subset_sc = FontProvider::load_bytes(
-            build_synthetic_ttf(&format!("A{subset_str}鱼烧"), 850),
+        // 2. Graded probe: 20/20 core SC + missing rare extended chars (鲷/邋)
+        // STILL PASSES (fallback handles rare glyphs cleanly with zero tofu!).
+        let partial_sc = FontProvider::load_bytes(
+            build_synthetic_ttf(&format!("A{core_str}遢骤鱼烧"), 850),
             0,
         )
         .unwrap();
-        assert!(!font_supports_sc(&subset_sc));
+        let partial_assess = assess_sc_font(&partial_sc);
+        assert!(font_supports_sc(&partial_sc));
+        assert_eq!(partial_assess.core_covered, 20);
+        assert_eq!(partial_assess.extended_covered, 2);
+        assert_eq!(partial_assess.sc_rank(), Some((1, 2)));
+        assert!(full_assess.sc_rank() > partial_assess.sc_rank());
 
+        // 3. Missing ANY core SC char (e.g. '这') MUST FAIL.
+        let missing_core_str: String = SC_COVERAGE_PROBE
+            .iter()
+            .copied()
+            .filter(|&ch| ch != '这')
+            .collect();
+        let missing_core = FontProvider::load_bytes(
+            build_synthetic_ttf(&format!("A{missing_core_str}"), 840),
+            0,
+        )
+        .unwrap();
+        assert!(!font_supports_sc(&missing_core));
+        assert_eq!(assess_sc_font(&missing_core).sc_rank(), None);
+
+        // 4. JP-only cmap fails.
         let jp_only =
             FontProvider::load_bytes(build_synthetic_ttf("A日本語あいう漢字", 800), 0).unwrap();
         assert!(!font_supports_sc(&jp_only));
 
-        // Multi-face TTC: face 0 is JP-only, face 1 is full SC -> prefers face 1.
+        // 5. JP OS/2 codepage bit (CP932 without CP936) MUST BE REJECTED even when
+        // all 24 SC probe codepoints are present in cmap!
+        let jp_os2_all24_bytes = build_synthetic_ttf_with_meta(
+            &format!("A{probe_str}"),
+            810,
+            Some(OS2_CP_JIS_JP),
+            None,
+        );
+        let jp_os2_all24 = FontProvider::load_bytes(jp_os2_all24_bytes, 0).unwrap();
+        assert_eq!(assess_sc_font(&jp_os2_all24).region, CjkFontRegion::NonScCjk);
+        assert!(!font_supports_sc(&jp_os2_all24));
+
+        // 6. JP-named pan-CJK face (like Noto Sans CJK JP, which sets BOTH JP and SC
+        // OS/2 bits and covers all 24 codepoints!) MUST BE REJECTED as SC primary!
+        let noto_jp_bytes = build_synthetic_ttf_with_meta(
+            &format!("A{probe_str}"),
+            820,
+            Some(OS2_CP_JIS_JP | OS2_CP_SC | OS2_CP_KR),
+            Some("Noto Sans CJK JP"),
+        );
+        let noto_jp = FontProvider::load_bytes(noto_jp_bytes.clone(), 0).unwrap();
+        assert_eq!(assess_sc_font(&noto_jp).region, CjkFontRegion::NonScCjk);
+        assert!(!font_supports_sc(&noto_jp));
+
+        // 7. KR and TC named faces covering all 24 chars are also rejected.
+        for non_sc_name in ["Noto Sans CJK KR", "Noto Sans CJK TC", "MS Gothic", "Yu Gothic"] {
+            let bytes = build_synthetic_ttf_with_meta(
+                &format!("A{probe_str}"),
+                825,
+                Some(OS2_CP_JIS_JP | OS2_CP_SC),
+                Some(non_sc_name),
+            );
+            let font = FontProvider::load_bytes(bytes, 0).unwrap();
+            assert!(
+                !font_supports_sc(&font),
+                "{non_sc_name} must not be accepted as SC primary"
+            );
+        }
+
+        // 8. SC-tagged face outranks Neutral face even with fewer extended glyphs,
+        // and SC-tagged full extended beats SC-tagged partial extended.
+        let sc_partial_bytes = build_synthetic_ttf_with_meta(
+            &format!("A{core_str}"),
+            910,
+            Some(OS2_CP_SC),
+            Some("Custom SC Font"),
+        );
+        let sc_full_bytes = build_synthetic_ttf_with_meta(
+            &format!("A{probe_str}"),
+            940,
+            Some(OS2_CP_JIS_JP | OS2_CP_SC | OS2_CP_KR),
+            Some("Noto Sans CJK SC"),
+        );
+        assert!(
+            assess_sc_font_bytes(&sc_full_bytes, 0).unwrap().sc_rank()
+                > assess_sc_font_bytes(&sc_partial_bytes, 0).unwrap().sc_rank()
+        );
+        assert!(
+            assess_sc_font_bytes(&sc_partial_bytes, 0).unwrap().sc_rank()
+                > full_assess.sc_rank()
+        );
+
+        // 9. Multi-face TTC mimicking NotoSansCJK.ttc:
+        // face 0 = Noto Sans CJK JP (covers all 24 chars!),
+        // face 1 = Neutral partial SC,
+        // face 2 = Noto Sans CJK SC (covers all 24 chars) -> MUST select face 2!
         let ttc_bytes = build_synthetic_ttc(&[
-            build_synthetic_ttf("A日本語あいう", 800),
-            build_synthetic_ttf(&format!("A{probe_str}"), 920),
+            noto_jp_bytes,
+            build_synthetic_ttf(&format!("A{core_str}"), 880),
+            sc_full_bytes,
         ]);
-        let selected = FontProvider::load_bytes_preferring_sc(ttc_bytes).unwrap();
+        let (selected, selected_index, selected_assess) =
+            FontProvider::load_bytes_preferring_sc_assessed(ttc_bytes).unwrap();
+        assert_eq!(selected_index, 2);
+        assert_eq!(selected_assess.region, CjkFontRegion::SimplifiedChinese);
+        assert_eq!(selected_assess.sc_rank(), Some((2, 4)));
         assert!(font_supports_sc(&selected));
-        assert_eq!(selected.h_advance_unscaled(selected.glyph_id('鲷')), 920.0);
+        assert_eq!(selected.h_advance_unscaled(selected.glyph_id('鲷')), 940.0);
+
+        // 10. System SC font search succeeds on host with CJK fonts and selects an SC-acceptable face.
+        if let Ok(sys_sc) = FontProvider::load_system_sc_font() {
+            assert!(font_supports_sc(&sys_sc));
+        }
     }
 }

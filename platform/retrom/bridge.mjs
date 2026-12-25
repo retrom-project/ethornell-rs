@@ -87,14 +87,18 @@ async function openDirectSyncGroups(options, files, overlayRoots) {
 function normalizeTextHook(raw) {
   if (raw == null) return null;
   if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === "[object ArrayBuffer]") {
-    if (raw.byteLength === 0) return null;
+    if (raw.byteLength === 0) {
+      throw new Error("BGI_TEXT_HOOK_INVALID: RTXTTHK1 payload size 0 is out of bounds");
+    }
     return new Uint8Array(raw).slice().buffer;
   }
   if (ArrayBuffer.isView(raw)) {
-    if (raw.byteLength === 0) return null;
+    if (raw.byteLength === 0) {
+      throw new Error("BGI_TEXT_HOOK_INVALID: RTXTTHK1 payload size 0 is out of bounds");
+    }
     return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
   }
-  throw new Error("BGI_TEXT_HOOK_INVALID");
+  throw new Error("BGI_TEXT_HOOK_INVALID: RTXTTHK1 textHook must be a Uint8Array, ArrayBufferView, or ArrayBuffer");
 }
 async function readOverlayFont(files, readFile, overlayFontPath) {
   if (overlayFontPath == null || overlayFontPath === "") return null;

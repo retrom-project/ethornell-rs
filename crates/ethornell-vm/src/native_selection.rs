@@ -1,10 +1,11 @@
 //! BP pointer bridge for CProcSelect; see src/engine/selection.c.
-use crate::{GraphApi, NativeOpcode, Value, Vm, VmError, VmResult};
+use crate::{GraphApi, NativeOpcode, TextSource, Value, Vm, VmError, VmResult};
 
 #[derive(Debug, Clone)]
 pub enum NativeSelectionData {
     Items {
         text: Vec<String>,
+        text_sources: Vec<Option<TextSource>>,
         columns: i32,
         centered: bool,
         color: i32,
@@ -76,9 +77,11 @@ impl Vm {
             return fatal("無効なウィンドウハンドルが指定されました".into());
         }
         let data = if items {
-            let text = self.read_counted_string_pointer_list(a[2] as u32, count as usize)?;
+            let (text, text_sources) =
+                self.read_counted_string_pointer_list_with_sources(a[2] as u32, count as usize)?;
             NativeSelectionData::Items {
                 text,
+                text_sources,
                 columns: a[3],
                 centered: a[4] != 0,
                 color: a[5],

@@ -168,7 +168,7 @@ impl Vm {
                 for index in 1..=count {
                     let packed = immediate(ins, index)? as u32;
                     let ptr = self.modern_frame_offset(packed & 0x3fff)?;
-                    let value = self.read_value(ptr, width(packed >> 14))?;
+                    let value = self.read_value_tracking_source(ptr, width(packed >> 14))?;
                     self.push_value(value);
                 }
             }
@@ -198,7 +198,7 @@ impl Vm {
                 if let Some(destination) = destination {
                     self.write_value(destination, selector, &Value::Int(value))?;
                 } else {
-                    let loaded = self.read_value(value as u32, selector)?;
+                    let loaded = self.read_value_tracking_source(value as u32, selector)?;
                     self.push_value(loaded);
                 }
             }

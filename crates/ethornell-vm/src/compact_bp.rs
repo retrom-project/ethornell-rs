@@ -98,13 +98,14 @@ impl Vm {
             }
             0x18 => {
                 let packed = immediate(ins, 0)? as u32;
-                let value = self.read_value(packed & 0x3fff_ffff, width(packed >> 30))?;
+                let value =
+                    self.read_value_tracking_source(packed & 0x3fff_ffff, width(packed >> 30))?;
                 self.push_value(value);
             }
             0x19..=0x1e => {
                 let packed = immediate(ins, 0)? as u32;
                 let ptr = self.compact_frame_address(packed)?;
-                let value = self.read_value(ptr, width(packed >> 14))?;
+                let value = self.read_value_tracking_source(ptr, width(packed >> 14))?;
                 if code == 0x19 {
                     self.push_value(value);
                     return Ok(None);
@@ -128,7 +129,7 @@ impl Vm {
             0x1f => {
                 let packed = immediate(ins, 0)?;
                 let ptr = self.pop_ptr()?.wrapping_add((packed >> 2) as u32);
-                let value = self.read_value(ptr, width(packed as u32 & 3))?;
+                let value = self.read_value_tracking_source(ptr, width(packed as u32 & 3))?;
                 self.push_value(value);
             }
             0x2c..=0x2f => {

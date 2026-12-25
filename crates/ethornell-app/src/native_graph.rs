@@ -4925,12 +4925,16 @@ impl RuntimeTraceApi {
         Some(Ok(value))
     }
 
-    pub(super) fn render_native_text_args(&mut self, args: &[ethornell_vm::Value]) {
+    pub(super) fn render_native_text_args(
+        &mut self,
+        args: &[ethornell_vm::Value],
+        text_source: Option<&ethornell_vm::TextSource>,
+    ) {
         if args
             .iter()
             .any(|value| matches!(value, ethornell_vm::Value::Str(text) if !text.is_empty()))
         {
-            self.render_graph_text(args);
+            self.render_graph_text_with_source(args, text_source);
         }
     }
 

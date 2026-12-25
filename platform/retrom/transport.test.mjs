@@ -203,14 +203,16 @@ test('forwards and transfers cloned Uint8Array subarray and ArrayBuffer textHook
   await game2.close();
 
   const e3=environment(t,async()=>new Uint8Array(4),{textHook:new Uint8Array(0)});
-  const game3=await create(e3.options);
-  const startMsg3=e3.worker().messages.find(m=>m.type==='start');
-  assert.equal(startMsg3.textHook,null);
-  await game3.close();
+  await assert.rejects(()=>create(e3.options),/RTXTTHK1 payload size 0 is out of bounds/);
+
+  const e4=environment(t,async()=>new Uint8Array(4),{textHook:new ArrayBuffer(0)});
+  await assert.rejects(()=>create(e4.options),/RTXTTHK1 payload size 0 is out of bounds/);
 });
 test('rejects invalid textHook option type before starting worker',async t=>{
   const e=environment(t,async()=>new Uint8Array(4),{textHook:'RTXTTHK1'});
-  await assert.rejects(()=>create(e.options),/BGI_TEXT_HOOK_INVALID/);
+  await assert.rejects(()=>create(e.options),/BGI_TEXT_HOOK_INVALID.*RTXTTHK1/);
+  const e2=environment(t,async()=>new Uint8Array(4),{textHook:{}});
+  await assert.rejects(()=>create(e2.options),/BGI_TEXT_HOOK_INVALID.*RTXTTHK1/);
 });
 test('accepts cross-realm Uint8Array and ArrayBuffer textHook payloads',async t=>{
   const foreignU8=vm.runInNewContext('new Uint8Array([0x52,0x54,0x58,0x54,0x54,0x48,0x4b,0x31])');

@@ -533,7 +533,9 @@ impl Vm {
                 // 494DD0 returns success; 1400EC6F0 returns the payload
                 // length and additionally accepts UTF-16 (mode 2).
                 let mode = self.pop_int()?;
-                let source = self.pop_guest_string()?;
+                let source_val = self.pop_value()?;
+                let source_prov = self.resolve_value_string_provenance(&source_val);
+                let source = self.guest_string_value(source_val)?;
                 let output = self.pop_ptr()?;
                 if !matches!(mode, -1..=1) && !(modern && mode == 2) {
                     Value::Int(0)
@@ -579,6 +581,11 @@ impl Vm {
                         {
                             self.remember_guest_string(output, bytes.len(), encoding);
                         }
+                        if target.is_some()
+                            && let Some(prov) = source_prov
+                        {
+                            self.remember_guest_string_source(output, bytes.len(), prov);
+                        }
                     }
                     Value::Int(if modern { length as i32 } else { 1 })
                 }
@@ -587,7 +594,9 @@ impl Vm {
                 // 494E20 -> 49ECC0 / 1400EC6B0 -> F7D30 explicitly converts legacy text to UTF-8.
                 // Localized UTF-8 overlays pass already-UTF-8 BCS strings through `0x00F9` ->
                 // `scrctrl._bp` -> `81:21`; avoid double-decoding valid UTF-8 bytes as CP932.
-                let source = self.pop_guest_string()?;
+                let source_val = self.pop_value()?;
+                let source_prov = self.resolve_value_string_provenance(&source_val);
+                let source = self.guest_string_value(source_val)?;
                 let output = self.pop_ptr()?;
                 let encoding = match source.encoding {
                     Some(enc) if enc == UTF_8 && std::str::from_utf8(&source.bytes).is_err() => {
@@ -605,6 +614,9 @@ impl Vm {
                 let text = self.decode_bytes_with_encoding(&source.bytes, encoding);
                 if output != 0 {
                     self.write_version_utf8(output, &text)?;
+                    if let Some(prov) = source_prov {
+                        self.remember_guest_string_source(output, text.len() + 1, prov);
+                    }
                 }
                 Value::None
             }
@@ -650,7 +662,11 @@ impl Vm {
             }
             (0x81, 0xda) => {
                 // 4A3100 / 1400FDA40 normalize both lookup keys to UTF-8.
-                let key = self.pop_guest_string()?.decode(probe_limit, self.system_encoding());
+                let key_val = self.pop_value()?;
+                let key_prov = self.resolve_value_string_provenance(&key_val);
+                let key = self
+                    .guest_string_value(key_val)?
+                    .decode(probe_limit, self.system_encoding());
                 let group = self.pop_guest_string()?.decode(probe_limit, self.system_encoding());
                 let output = self.pop_ptr()?;
                 let text = self
@@ -661,8 +677,27 @@ impl Vm {
                     .get(&group, &key)
                     .map(str::to_owned);
                 if let Some(text) = text {
+                    let prov = key_prov.or_else(|| {
+                        (!group.is_empty() && !key.is_empty()).then(|| crate::TextSource {
+                            script: Arc::from(group.as_str()),
+                            explicit_id: Some(Arc::from(key.as_str())),
+                            string_offset: key.parse::<u32>().ok(),
+                            relative_offset: None,
+                            opcode_ip: None,
+                        })
+                    });
+                    tracing::debug!(
+                        group = group.as_str(),
+                        key = key.as_str(),
+                        output = format_args!("0x{output:08X}"),
+                        ?prov,
+                        "Sys81_DA_SentenceLookup"
+                    );
                     if output != 0 {
                         self.write_version_utf8(output, &text)?;
+                        if let Some(prov) = prov {
+                            self.remember_guest_string_source(output, text.len() + 1, prov);
+                        }
                     }
                     Value::Int(text.len() as i32)
                 } else {

@@ -4,7 +4,11 @@ mod font_fallback;
 #[cfg(target_os = "ios")]
 mod ios_font;
 mod shared;
-pub use font::{FontProvider, SC_COVERAGE_PROBE, font_supports_sc};
+pub use font::{
+    CjkFontRegion, FontProvider, SC_CORE_COVERAGE_PROBE, SC_COVERAGE_PROBE,
+    SC_EXTENDED_COVERAGE_PROBE, ScFontAssessment, assess_sc_font, assess_sc_font_bytes,
+    font_face_count, font_supports_sc,
+};
 pub use font_fallback::{FontFallback, ResolvedGlyph};
 pub(crate) use shared::SYSTEM_CJK_FONT_CANDIDATES;
 pub use shared::{
