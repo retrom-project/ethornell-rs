@@ -2,6 +2,7 @@
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
 import {showDialog} from "./dialogs.mjs";
+import {createInputGate} from "./io-guard.mjs";
 export const abi = "ethornell-host-v1";
 const SYNC_GROUP_MAX_FILES = 128;
 const SYNC_MAX_GROUPS = 4;
@@ -191,7 +192,8 @@ export async function create(options) {
     ]);
     untransferredPorts = directSync.syncGroups.map(group => group.port).filter(Boolean);
     audio = await openAudio(options.audioWorkletURL);
-    disposeInput = attachInput(canvas, values => notify("input", {values}), () => audio.resume().catch(failure), () => size);
+    const inputGate = createInputGate(state);
+    disposeInput = attachInput(canvas, values => notify("input", {values, ioEpoch: inputGate.epoch()}), () => audio.resume().catch(failure), () => size, inputGate);
     const offscreen = canvas.transferControlToOffscreen();
     const transfer = [offscreen, font, ...(overlayFont ? [overlayFont] : []), ...(textHook ? [textHook] : []), audio.port, ...untransferredPorts];
     untransferredPorts = [];
